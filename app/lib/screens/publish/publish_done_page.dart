@@ -7,6 +7,7 @@ import '../../services/share_service.dart';
 import '../../state/app_state.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/controls.dart';
+import '../../widgets/export_size.dart';
 import '../../widgets/icons.dart';
 
 enum DoneResult { finish, next, again }
@@ -61,11 +62,11 @@ class _PublishDonePageState extends State<PublishDonePage> {
   Widget build(BuildContext context) {
     final c = context.c;
     final mq = MediaQuery.of(context);
-    final footer = math.max(mq.padding.bottom, 16.0);
+    final footer = math.max(math.max(mq.padding.bottom, mq.systemGestureInsets.bottom), 16.0);
     final title = widget.fallback ? '已存入相册' : '已交给$_appName';
     final ratio = widget.ratio == 'orig' ? '原比例' : widget.ratio;
     final steps = <String>[
-      '已导出 ${widget.count} 张 · $ratio · 长边 ${widget.size} px',
+      '已导出 ${widget.count} 张 · $ratio · ${exportSizeName(widget.size)}',
       if (widget.fallback) '已存入相册「Dapple」' else '已交给$_appName',
       if (_opened) '已打开$_appName',
     ];
@@ -86,8 +87,13 @@ class _PublishDonePageState extends State<PublishDonePage> {
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 440),
             child: Padding(
-              padding: EdgeInsets.fromLTRB(24, mq.padding.top + 24, 24, footer),
-              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              padding: const EdgeInsets.symmetric(horizontal: 24),
+              // small windows: the page scrolls instead of overflowing; with room the spacers still centre the content
+              child: LayoutBuilder(builder: (context, box) => SingleChildScrollView(
+                  padding: EdgeInsets.only(top: mq.padding.top + 24, bottom: footer),
+                  child: ConstrainedBox(
+                constraints: BoxConstraints(minHeight: math.max(0.0, box.maxHeight - (mq.padding.top + 24) - footer)),
+                child: IntrinsicHeight(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 const Spacer(),
                 Container(
                     width: 56,
@@ -104,12 +110,12 @@ class _PublishDonePageState extends State<PublishDonePage> {
                     child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
                       DIcon(DI.check, size: 18, color: c.okIcon, stroke: 2.4),
                       const SizedBox(width: 12),
-                      Expanded(child: Text(s, style: T.body(c.text))),
+                      Expanded(child: Text(s, style: T.bodyL(c.text))),
                     ]),
                   ),
                 const Spacer(),
                 for (var i = 0; i < buttons.length; i++) ...[if (i > 0) const SizedBox(height: 12), buttons[i]],
-              ]),
+              ]))))),
             ),
           ),
         ),

@@ -1,5 +1,14 @@
-/tools/
 /.worktrees/
+/tools/*
+!/tools/check-all.sh
+!/tools/emu.sh
+!/tools/env.sh
+!/tools/env.ps1
+!/tools/shaderc/
+!/tools/ffmpeg/
+/tools/ffmpeg/*
+!/tools/ffmpeg/*.sh
+!/tools/ffmpeg/*.py
 /build*/
 /out/
 /.cache/
@@ -18,3 +27,12 @@ compile_commands.json
 
 # generated prototype screenshots
 /design/prototype/shots/
+
+# local Claude Code settings
+/.claude/settings.local.json
+__pycache__/
+*.pyc
+
+# Android release signing (keystore + passwords): never commit
+/app/android/key.properties
+/app/android/build/

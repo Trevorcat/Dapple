@@ -1,13 +1,17 @@
 import 'package:flutter/material.dart';
 
 import '../../models.dart';
+import '../../services/detection.dart';
 import '../../services/tool_models.dart';
 import '../../state/app_state.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/controls.dart';
+import '../../widgets/float_bar.dart';
 import '../../widgets/icons.dart';
 import '../../widgets/photo_art.dart';
+import 'capture_flow.dart';
 import 'conn_card.dart';
+import 'import_flow.dart';
 import '../tools/launcher.dart';
 import 'photo_tile.dart';
 
@@ -80,15 +84,17 @@ class _HomePageState extends State<HomePage> {
 
   Widget _body(BuildContext context) {
     final groups = app.groups;
-    final bottomPad = widget.wide ? 24.0 : 120.0;
+    // the floating capsule (tabs, or the selection actions) covers the bottom edge: the last row ends above it
+    final bottomPad = widget.wide && !app.selectMode ? 24.0 : floatBarClearance(context);
     return CustomScrollView(
       key: const ValueKey('home-scroll'),
       controller: _scroll,
       slivers: [
         const SliverToBoxAdapter(child: SizedBox(height: Sp.s)),
         // wide layouts show the status in the title row; the card only appears when something needs attention
-        if (!widget.wide || app.connState != ConnState.connected) SliverToBoxAdapter(child: ConnCard(app: app)),
+        if (!widget.wide || app.connState != ConnState.connected || app.usbCardActive) SliverToBoxAdapter(child: ConnCard(app: app, compact: app.selectMode)),
         if (app.hasBackgroundJob) SliverToBoxAdapter(child: _TaskBar(job: app.job!)),
+        if (app.importing) const SliverToBoxAdapter(child: _ImportBar()),
         if (!app.isEmpty && !app.selectMode) SliverToBoxAdapter(child: _EntryCards(app: app)),
         if (app.isEmpty)
           SliverFillRemaining(hasScrollBody: false, child: _Empty(app: app))
@@ -153,6 +159,15 @@ class _TopBar extends StatelessWidget {
               style: T.body(c.text2, tabular: true)),
           const SizedBox(width: 8),
         ],
+        if (app.isDemo || app.captureBackend.available)
+          KeyedSubtree(
+            key: const ValueKey('capture-button'),
+            child: DIconButton(DI.camera, label: '拍照', onPressed: () => captureAndEdit(context, app)),
+          ),
+        KeyedSubtree(
+          key: const ValueKey('import-button'),
+          child: DIconButton(DI.plus, label: '导入照片…', onPressed: () => importMenu(context, app)),
+        ),
         if (!app.isEmpty)
           KeyedSubtree(
             key: const ValueKey('select-toggle'),
@@ -185,9 +200,9 @@ class _NewPill extends StatelessWidget {
           decoration: BoxDecoration(
             color: c.accentBtn,
             borderRadius: BorderRadius.circular(22),
-            boxShadow: const [BoxShadow(color: Color(0x40000000), blurRadius: 8, offset: Offset(0, 3))],
+            boxShadow: Fx.shadowFloat,
           ),
-          child: Text('新到 $count 张', style: T.body(Colors.white, w: FontWeight.w500, tabular: true)),
+          child: Text('新到 $count 张', style: T.body(context.c.onAccent, w: FontWeight.w500, tabular: true)),
         ),
       ),
     );
@@ -252,17 +267,54 @@ class _TaskBar extends StatelessWidget {
   }
 }
 
-/// Composite entry cards: detected HDR sets / panorama sequences and the latest video (requirements 4.2.4).
-class _EntryCards extends StatelessWidget {
+/// Shown while picked originals are copied into the app (a large RAW takes a few seconds).
+class _ImportBar extends StatelessWidget {
+  const _ImportBar();
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.c;
+    return Semantics(
+      liveRegion: true,
+      container: true,
+      label: '正在导入',
+      child: Container(
+        key: const ValueKey('import-bar'),
+        constraints: const BoxConstraints(minHeight: 44),
+        margin: const EdgeInsets.fromLTRB(Sp.l, Sp.s, Sp.l, 0),
+        padding: const EdgeInsets.symmetric(horizontal: Sp.l, vertical: Sp.s),
+        decoration: BoxDecoration(color: c.secContainer, borderRadius: BorderRadius.circular(Rd.card)),
+        child: Row(children: [
+          Spinner(size: 18, color: c.onSecContainer),
+          const SizedBox(width: Sp.m),
+          Expanded(child: Text('正在导入', style: T.body(c.onSecContainer, w: FontWeight.w500))),
+        ]),
+      ),
+    );
+  }
+}
+
+/// Composite entry cards: detected HDR sets / panorama sequences and the latest video (requirements 4.2.4). Every card can be closed (and
+/// stays closed for the same photos); one shows at a time and the rest fold into one line, "还有 N 个可合成", so the grid is not pushed down.
+class _EntryCards extends StatefulWidget {
   const _EntryCards({required this.app});
   final AppState app;
 
   @override
+  State<_EntryCards> createState() => _EntryCardsState();
+}
+
+class _EntryCardsState extends State<_EntryCards> {
+  bool _more = false;
+
+  @override
   Widget build(BuildContext context) {
-    final cards = app.detectedCards;
-    final v = app.latestVideo;
-    if (cards.isEmpty && v == null) return const SizedBox.shrink();
-    return Column(key: const ValueKey('entry-cards'), children: [
+    final app = widget.app;
+    final c = context.c;
+    // Merge cards need the engine's merge build; the video card needs the platform's video layer (iOS has neither today).
+    final cards = app.engine.available ? app.detectedCards : const <DetectedGroup>[];
+    final v = app.videoCard;
+    final rows = <Widget>[
       for (final g in cards)
         _EntryRow(
           key: ValueKey('entry-${g.kind}-${g.photoIds.first}'),
@@ -270,6 +322,8 @@ class _EntryCards extends StatelessWidget {
           subtitle: g.subtitle,
           photos: [for (final id in g.photoIds) ?app.photoById(id)],
           onTap: () => openMergeTool(context, app, app.draftForGroup(g)),
+          // a wrong detection is corrected here (not a group: gone, remembered for this group) or inside the tool (从全部照片中选…)
+          onDismiss: () => app.dismissDetected(g),
         ),
       if (v != null)
         _EntryRow(
@@ -278,22 +332,46 @@ class _EntryCards extends StatelessWidget {
           subtitle: '${LiveDraft.clock(v.seconds)} · 截取 3 秒',
           photos: const [],
           onTap: () => openLiveTool(context, app, video: v),
+          onDismiss: () => app.dismissVideo(v),
+        ),
+    ];
+    if (rows.isEmpty) return const SizedBox.shrink();
+    final shown = _more ? rows : rows.take(1).toList();
+    final rest = rows.length - shown.length;
+    return Column(key: const ValueKey('entry-cards'), children: [
+      ...shown,
+      if (rest > 0)
+        Semantics(
+          button: true,
+          label: '还有 $rest 个可合成',
+          excludeSemantics: true,
+          child: InkWell(
+            key: const ValueKey('entry-more'),
+            onTap: () => setState(() => _more = true),
+            child: Container(
+              constraints: const BoxConstraints(minHeight: kHit),
+              padding: const EdgeInsets.symmetric(horizontal: Sp.l),
+              alignment: Alignment.centerLeft,
+              child: Text('还有 $rest 个可合成', style: T.small(c.accent, w: FontWeight.w500)),
+            ),
+          ),
         ),
     ]);
   }
 }
 
 class _EntryRow extends StatelessWidget {
-  const _EntryRow({super.key, required this.title, required this.subtitle, required this.photos, required this.onTap});
+  const _EntryRow({super.key, required this.title, required this.subtitle, required this.photos, required this.onTap, this.onDismiss});
   final String title;
   final String subtitle;
   final List<Photo> photos;
   final VoidCallback onTap;
+  final VoidCallback? onDismiss;
 
   @override
   Widget build(BuildContext context) {
     final c = context.c;
-    return Semantics(
+    final main = Semantics(
       button: true,
       label: '$title，$subtitle',
       excludeSemantics: true,
@@ -342,6 +420,12 @@ class _EntryRow extends StatelessWidget {
         ),
       ),
     );
+    if (onDismiss == null) return main;
+    return Row(children: [
+      Expanded(child: main),
+      KeyedSubtree(key: const ValueKey('entry-dismiss'), child: DIconButton(DI.close, label: '不是一组', color: c.text2, onPressed: onDismiss)),
+      const SizedBox(width: Sp.xs),
+    ]);
   }
 }
 
@@ -352,18 +436,29 @@ class _Empty extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.c;
+    // access allowed and the first scan (last 7 days only) came back empty: say so instead of "no photos"
+    final recent = !app.isDemo && app.mediaPermitted && app.scanDone;
     return Center(
       child: Column(mainAxisSize: MainAxisSize.min, children: [
         DIcon(DI.camera, size: 48, color: c.text2, stroke: 1.6),
         const SizedBox(height: Sp.m),
-        Text('还没有照片', style: T.body17(c.text, w: FontWeight.w500)),
+        Text(recent ? '最近 7 天没有新照片' : '还没有照片', style: T.body17(c.text, w: FontWeight.w500)),
         const SizedBox(height: Sp.l),
         SizedBox(
-          width: 160,
+          width: 200,
           child: KeyedSubtree(
-              key: const ValueKey('empty-connect'),
-              child: PrimaryButton('连接相机', height: 44, onPressed: () => app.connectAction())),
+              key: const ValueKey('empty-import'),
+              child: PrimaryButton('从相册选…', height: 48, onPressed: () => importAndEdit(context, app))),
         ),
+        // one main action: connecting the camera lives on the connection card and the top bar's camera icon, not a third time here
+        if (app.mediaLimited)
+          KeyedSubtree(
+              key: const ValueKey('empty-more'),
+              child: TextAction('选择更多照片…', onPressed: () => app.chooseMorePhotos())),
+        if (canPickFiles)
+          KeyedSubtree(
+              key: const ValueKey('empty-import-files'),
+              child: TextAction('从文件选…', onPressed: () => importAndEdit(context, app, source: 'files'))),
         const SizedBox(height: 96),
       ]),
     );

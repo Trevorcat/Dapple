@@ -8,8 +8,10 @@ import '../../services/share_service.dart';
 import '../../state/app_state.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/controls.dart';
+import '../../widgets/export_size.dart';
 import '../../widgets/icons.dart';
 import '../../widgets/photo_art.dart';
+import '../../widgets/tile_grid.dart';
 import 'publish_done_page.dart';
 
 /// Opens the publish sheet for [ids] (in order). Resolves when the whole flow closes; true when the
@@ -51,9 +53,54 @@ class _PublishPageState extends State<PublishPage> {
   Preset _preset = presets[0];
   late String _ratio = _preset.defRatio;
   late int _size = _preset.longEdge ?? widget.app.settings.exportLongEdge;
-  late bool _strip = widget.app.settings.stripLocation; // TODO: honour "保留" (engine writes no EXIF today)
+  late bool _strip = widget.app.settings.stripLocation; // "去除位置信息": reaches the export call; GPS is written only when kept and the original has a fix
   bool _split = false;
   int _batch = 0;
+  // "HDR 照片" (Ultra HDR gain-map JPEG): offered only when at least one photo has highlights worth encoding; off by default.
+  bool _hdr = false;
+  bool _moreOpen = false;
+  bool _hdrAvailable = false;
+  String _hdrFor = '';
+  // "色彩空间": sRGB (default) or 广色域 P3; offered only when at least one photo has colour outside sRGB worth keeping (AppState.wideGamutOf).
+  bool _p3 = false;
+  bool _p3Available = false;
+
+  @override
+  void initState() {
+    super.initState();
+    app.exportSheetOpened();
+    _probeHdr();
+  }
+
+  @override
+  void dispose() {
+    app.exportSheetClosed();
+    super.dispose();
+  }
+
+  void _probeHdrSoon() => Future.microtask(_probeHdr);
+
+  Future<void> _probeHdr() async {
+    final ids = List<String>.of(_ids);
+    final key = ids.join(',');
+    if (key == _hdrFor) return;
+    _hdrFor = key;
+    var any = false, wide = false;
+    for (final id in ids) {
+      final ph = app.photoById(id);
+      if (ph == null) continue;
+      if (!any && await app.hdrHeadroomOf(ph) > 0) any = true;
+      if (!wide && await app.wideGamutOf(ph) >= AppState.wideGamutMinShare) wide = true;
+      if (any && wide) break;
+    }
+    if (!mounted || _hdrFor != key) return;
+    setState(() {
+      _hdrAvailable = any;
+      if (!any) _hdr = false;
+      _p3Available = wide;
+      if (!wide) _p3 = false;
+    });
+  }
 
   AppState get app => widget.app;
 
@@ -67,6 +114,9 @@ class _PublishPageState extends State<PublishPage> {
   }
 
   List<Photo> get _photos => [for (final id in _cur) if (app.photoById(id) != null) app.photoById(id)!];
+
+  @visibleForTesting
+  void debugSetPresetForTest(Preset p) => _pick(p);
 
   void _pick(Preset p) => setState(() {
         _preset = p;
@@ -82,6 +132,7 @@ class _PublishPageState extends State<PublishPage> {
       Navigator.of(context).pop(false);
       return;
     }
+    _probeHdrSoon();
     setState(() {
       _ids = List.of(_ids)..remove(id);
       if (_split && _batch >= _batches) _batch = _batches - 1;
@@ -105,7 +156,20 @@ class _PublishPageState extends State<PublishPage> {
   String get _title => _split ? '第 ${_batch + 1}/$_batches 篇 · ${_cur.length} 张' : '发布 ${_ids.length} 张';
 
   // ------------------------------------------------------------ share
+  bool _handoffOpen = false;
+
   Future<void> _chooseHandoff() async {
+    // one tap = one sheet: a second tap while the sheet is opening or open, or while the export runs, does nothing
+    if (_handoffOpen) return;
+    _handoffOpen = true;
+    try {
+      await _chooseHandoffSheet();
+    } finally {
+      _handoffOpen = false;
+    }
+  }
+
+  Future<void> _chooseHandoffSheet() async {
     final c = context.c;
     final choice = await showModalBottomSheet<String>(
       context: context,
@@ -148,7 +212,8 @@ class _PublishPageState extends State<PublishPage> {
       paths = await _export(photos, fallback, progress, () => cancelled);
     } catch (_) {
       paths = null;
-      if (mounted) app.showToast('导出失败');
+      // what happened plus the step that can help (audit F20)
+      if (mounted) app.showToast('没导出成功', actionLabel: '重试', onAction: () => _run(fallback));
     }
     if (!mounted) return;
     Navigator.of(context).pop(); // dialog
@@ -185,12 +250,12 @@ class _PublishPageState extends State<PublishPage> {
     for (var i = 0; i < photos.length; i++) {
       if (cancelled()) return null;
       final ph = photos[i];
-      if (app.isDemo) {
-        out.add('/demo/${ph.id}.jpg');
-      } else if (fallback) {
-        await app.saveToGallery([ph], longEdge: _size, cropOverride: _ratio);
+      if (fallback) {
+        await app.saveToGallery([ph],
+            longEdge: _size, cropOverride: _ratio, hdr: _hdr && _hdrAvailable, stripLocation: _strip, wideGamut: _p3 && _p3Available);
       } else {
-        out.add(await app.exportJpeg(ph, longEdge: _size, cropOverride: _ratio));
+        out.add(await app.exportJpeg(ph,
+            longEdge: _size, cropOverride: _ratio, hdr: _hdr && _hdrAvailable, stripLocation: _strip, wideGamut: _p3 && _p3Available));
       }
       progress.value = (i + 1) / photos.length;
     }
@@ -215,62 +280,87 @@ class _PublishPageState extends State<PublishPage> {
     return w;
   }
 
+  /// Height of the thumbnail strip: 104, or 72 on a short window (landscape phone) so the presets and the options stay in view.
+  double _stripH = 104;
+
   @override
   Widget build(BuildContext context) {
     final c = context.c;
     final mq = MediaQuery.of(context);
-    final wide = mq.size.width >= 600;
-    final footer = math.max(mq.padding.bottom, 16.0);
+    final size = mq.size;
+    final wide = size.width >= 600;
+    // landscape phone / unfolded inner screen: two columns (photos and presets | options and the button), audit F45
+    final twoCol = size.width >= 720 && size.width >= size.height;
+    _stripH = size.height < 480 ? 72 : 104;
+    // the system gesture / navigation zone counts as well as the reported inset: the button stays clear of where the system takes touches
+    final footer = math.max(math.max(mq.padding.bottom, mq.systemGestureInsets.bottom), 16.0);
     final top = wide ? 48.0 : mq.padding.top;
+    final header = Column(mainAxisSize: MainAxisSize.min, children: [
+      // Material sheet header: drag handle, close icon, left-aligned title.
+      Padding(
+        padding: const EdgeInsets.only(top: 8),
+        child: Center(child: Container(width: 32, height: 4, decoration: BoxDecoration(color: c.track, borderRadius: BorderRadius.circular(2)))),
+      ),
+      SizedBox(
+        height: 56,
+        child: Row(children: [
+          const SizedBox(width: 4),
+          DIconButton(DI.close, key: const ValueKey('publish-close'), label: '关闭', onPressed: () => Navigator.of(context).pop(false)),
+          const SizedBox(width: 4),
+          Expanded(child: Text(_title, key: const ValueKey('publish-title'), maxLines: 1, overflow: TextOverflow.ellipsis, style: T.body17(c.text, w: FontWeight.w500))),
+          const SizedBox(width: 16),
+        ]),
+      ),
+    ]);
+    final where = <Widget>[
+      _strip_(),
+      const SizedBox(height: Sp.xl),
+      Text('发到哪里', style: T.small(c.accent, w: FontWeight.w500)),
+      const SizedBox(height: 8),
+      _presetGrid(),
+    ];
+    final how = <Widget>[
+      _infoCard(),
+      for (final w in _warnings()) ...[const SizedBox(height: 12), _WarnCard(w)],
+    ];
+    Widget button({bool line = true}) => Container(
+          decoration: BoxDecoration(border: line ? Border(top: BorderSide(color: c.sep)) : null),
+          padding: EdgeInsets.fromLTRB(16, 8, 16, twoCol ? 16 : footer),
+          child: PrimaryButton('分享…', onPressed: _overLimit ? null : _chooseHandoff, key: const ValueKey('publish-share')),
+        );
+    final Widget body;
+    if (twoCol) {
+      body = Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Expanded(child: ListView(padding: const EdgeInsets.fromLTRB(16, 4, 8, 16), children: where)),
+        Expanded(
+          child: Column(children: [
+            Expanded(child: ListView(padding: const EdgeInsets.fromLTRB(8, 4, 16, 8), children: how)),
+            button(line: false),
+          ]),
+        ),
+      ]);
+    } else {
+      body = Column(children: [
+        Expanded(child: ListView(padding: const EdgeInsets.fromLTRB(16, 4, 16, 16), children: [...where, const SizedBox(height: 16), ...how])),
+        button(),
+      ]);
+    }
     Widget sheet = Material(
       color: c.bg,
       borderRadius: BorderRadius.vertical(top: const Radius.circular(Rd.sheet), bottom: Radius.circular(wide ? Rd.sheet : 0)),
       clipBehavior: Clip.antiAlias,
       child: Stack(children: [
-        Column(children: [
-          // Material sheet header: drag handle, close icon, left-aligned title.
-          Padding(
-            padding: const EdgeInsets.only(top: 8),
-            child: Center(child: Container(width: 32, height: 4, decoration: BoxDecoration(color: c.track, borderRadius: BorderRadius.circular(2)))),
-          ),
-          SizedBox(
-            height: 56,
-            child: Row(children: [
-              const SizedBox(width: 4),
-              DIconButton(DI.close,
-                  key: const ValueKey('publish-close'), label: '关闭', onPressed: () => Navigator.of(context).pop(false)),
-              const SizedBox(width: 4),
-              Expanded(
-                  child: Text(_title,
-                      key: const ValueKey('publish-title'),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: T.body17(c.text, w: FontWeight.w500))),
-              const SizedBox(width: 16),
-            ]),
-          ),
-          Expanded(
-            child: ListView(padding: const EdgeInsets.fromLTRB(16, 4, 16, 16), children: [
-              _strip_(),
-              const SizedBox(height: 24),
-              Text('发到哪里', style: T.small(c.accent, w: FontWeight.w500)),
-              const SizedBox(height: 8),
-              _presetGrid(),
-              const SizedBox(height: 16),
-              _infoCard(),
-              for (final w in _warnings()) ...[const SizedBox(height: 12), _WarnCard(w)],
-            ]),
-          ),
-          Container(
-            decoration: BoxDecoration(border: Border(top: BorderSide(color: c.sep))),
-            padding: EdgeInsets.fromLTRB(16, 8, 16, footer),
-            child: PrimaryButton('分享…', onPressed: _overLimit ? null : _chooseHandoff, key: const ValueKey('publish-share')),
-          ),
-        ]),
+        Column(children: [header, Expanded(child: body)]),
         ToastLayer(app: app, bottom: 8 + 52 + footer + 12),
       ]),
     );
-    if (wide) {
+    if (twoCol) {
+      final pad = mq.padding;
+      sheet = Padding(
+        padding: EdgeInsets.fromLTRB(math.max(pad.left, 16), math.max(pad.top, 8), math.max(pad.right, 16), math.max(pad.bottom, 8)),
+        child: Center(child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 880), child: sheet)),
+      );
+    } else if (wide) {
       sheet = Center(child: ConstrainedBox(constraints: BoxConstraints(maxWidth: 440, maxHeight: mq.size.height - 96), child: sheet));
     } else {
       sheet = Padding(padding: EdgeInsets.only(top: top), child: sheet);
@@ -281,19 +371,19 @@ class _PublishPageState extends State<PublishPage> {
   Widget _strip_() {
     final ps = _photos;
     return SizedBox(
-      height: 104,
+      height: _stripH,
       child: ListView.separated(
         scrollDirection: Axis.horizontal,
         itemCount: ps.length,
         separatorBuilder: (_, _) => const SizedBox(width: 12),
         itemBuilder: (_, i) {
           final ph = ps[i];
-          final w = 104 * _ratioOf(_ratio, ph);
+          final w = math.max(56.0, _stripH * _ratioOf(_ratio, ph));
           return SizedBox(
             width: w,
-            height: 104,
+            height: _stripH,
             child: Stack(children: [
-              Positioned.fill(child: ClipRRect(borderRadius: BorderRadius.circular(8), child: PhotoArt(ph, cacheWidth: 400))),
+              Positioned.fill(child: ClipRRect(borderRadius: BorderRadius.circular(Rd.thumb), child: PhotoArt(ph, cacheWidth: 400))),
               Positioned(
                   left: 6,
                   top: 6,
@@ -302,7 +392,7 @@ class _PublishPageState extends State<PublishPage> {
                       height: 22,
                       alignment: Alignment.center,
                       decoration: const BoxDecoration(color: Fx.overlay55, shape: BoxShape.circle),
-                      child: Text('${i + 1}', style: T.cap(Colors.white, w: FontWeight.w500)))),
+                      child: Text('${i + 1}', style: T.cap(Fx.onPhoto, w: FontWeight.w500)))),
               Positioned(
                   right: -4,
                   top: -4,
@@ -334,71 +424,169 @@ class _PublishPageState extends State<PublishPage> {
       label: '平台预设',
       container: true,
       child: LayoutBuilder(builder: (context, cons) {
-        const gap = 8.0;
-        final w = (cons.maxWidth - gap * 2) / 3;
-        return Wrap(spacing: gap, runSpacing: gap, children: [
+        final w = TileGrid.tileWidth(cons.maxWidth, 3, max: double.infinity);
+        // the shared tile (audit U7): text tiles, the chosen preset = soft fill + accent border
+        return TileGrid(alignment: WrapAlignment.start, children: [
           for (final p in presets)
-            Semantics(
-              inMutuallyExclusiveGroup: true,
-              checked: p == _preset,
-              label: '${p.name}，${p.spec}',
-              excludeSemantics: true,
-              child: GestureDetector(
-                key: ValueKey('preset-${p.id}'),
-                behavior: HitTestBehavior.opaque,
-                onTap: () => _pick(p),
-                child: Container(
-                  width: w,
-                  constraints: const BoxConstraints(minHeight: 64),
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: p == _preset ? c.accentSoft : c.surface,
-                    borderRadius: BorderRadius.circular(Rd.card),
-                    border: Border.all(color: p == _preset ? c.accent : c.sep, width: p == _preset ? 2 : 1),
-                  ),
-                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisAlignment: MainAxisAlignment.center, children: [
-                    Text(p.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: T.body(c.text, w: FontWeight.w500)),
-                    const SizedBox(height: 2),
-                    Text(p.spec, maxLines: 1, overflow: TextOverflow.ellipsis, style: T.mini(c.text2)),
-                  ]),
-                ),
-              ),
+            DTile(
+              key: ValueKey('preset-${p.id}'),
+              label: p.name,
+              // one item (the ratio), not the whole spec: a long second item was cut off on a small phone
+              note: p.spec.split(' · ').first,
+              alignStart: true,
+              fill: c.surface,
+              width: w,
+              height: 64,
+              state: p == _preset ? TileState.selected : TileState.normal,
+              semantics: '${p.name}，${p.spec}',
+              onTap: () => _pick(p),
             ),
         ]);
       }),
     );
   }
 
+  /// "6336 × 4224 · 2680 万像素" for a single photo whose size is known.
+  String? _sizeDims() {
+    if (_photos.length != 1 || _ratio != 'orig') return null;
+    final d = exportDims(_photos.first, _size);
+    return d == null ? null : exportDimsText(d);
+  }
+
+  Future<String?> _showRatioSheet() {
+    final c = context.c;
+    return showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: c.surface,
+      showDragHandle: true,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(Rd.sheet))),
+      constraints: const BoxConstraints(maxWidth: 480),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(Sp.l, 0, Sp.l, Sp.s),
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+            for (final r in _preset.ratios)
+              Semantics(
+                button: true,
+                checked: r == _ratio,
+                label: ratioName(r),
+                excludeSemantics: true,
+                child: InkWell(
+                  key: ValueKey('ratio-$r'),
+                  onTap: () => Navigator.pop(ctx, r),
+                  child: Container(
+                    constraints: const BoxConstraints(minHeight: 56),
+                    child: Row(children: [
+                      Expanded(child: Text(ratioName(r), style: T.body17(c.text))),
+                      if (r == _ratio) DIcon(DI.check, size: 22, color: c.accent),
+                    ]),
+                  ),
+                ),
+              ),
+          ]),
+        ),
+      ),
+    );
+  }
+
   Widget _infoCard() {
     final c = context.c;
-    Widget row(String key, String label, String value, VoidCallback onTap, {bool last = false}) => GestureDetector(
-          key: ValueKey(key),
-          behavior: HitTestBehavior.opaque,
-          onTap: onTap,
-          child: Container(
-            height: 56,
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            decoration: BoxDecoration(border: last ? null : Border(bottom: BorderSide(color: c.sep))),
-            child: Row(children: [
-              Expanded(child: Text(label, style: T.body17(c.text))),
-              Text(value, key: ValueKey('$key-value'), style: T.body17(c.text2, w: FontWeight.w400)),
-              const SizedBox(width: 4),
-              DIcon(DI.forward, size: 18, color: c.text2),
-            ]),
-          ),
-        );
+    // Rows after the first get a top hairline; every row is at least 56 dp tall.
+    var n = 0;
+    Widget shell(String key, Widget child, {VoidCallback? onTap}) {
+      final first = n++ == 0;
+      return GestureDetector(
+        key: ValueKey(key),
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: Container(
+          constraints: const BoxConstraints(minHeight: 56),
+          padding: const EdgeInsets.symmetric(horizontal: Sp.l, vertical: Sp.s),
+          decoration: BoxDecoration(border: first ? null : Border(top: BorderSide(color: c.sep))),
+          child: child,
+        ),
+      );
+    }
+
+    // "opens a sheet" row: value and a chevron (the chevron only ever means a sheet opens)
+    Widget sheetRow(String key, String label, String value, VoidCallback onTap, {String? sub}) => shell(
+        key,
+        Row(children: [
+          Expanded(
+              child: Column(mainAxisAlignment: MainAxisAlignment.center, crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(label, style: T.body17(c.text)),
+            if (sub != null) Text(sub, key: ValueKey('$key-sub'), maxLines: 1, overflow: TextOverflow.ellipsis, style: T.small(c.text2)),
+          ])),
+          Text(value, key: ValueKey('$key-value'), style: T.body17(c.text2, w: FontWeight.w400)),
+          const SizedBox(width: 4),
+          DIcon(DI.forward, size: 18, color: c.text2),
+        ]),
+        onTap: onTap);
+
+    // two values: a switch, the whole row toggles it
+    Widget switchRow(String key, String swKey, String label, bool value, ValueChanged<bool> set) => shell(
+        key,
+        Row(children: [
+          Expanded(child: Text(label, style: T.body17(c.text))),
+          const SizedBox(width: Sp.m),
+          DSwitch(key: ValueKey(swKey), value: value, label: label, onChanged: set),
+        ]),
+        onTap: () => set(!value));
+
+    final ratios = _preset.ratios;
     return Container(
       decoration: BoxDecoration(color: c.surface, borderRadius: BorderRadius.circular(Rd.card)),
       clipBehavior: Clip.antiAlias,
       child: Column(children: [
-        row('row-ratio', '比例', ratioName(_ratio), () {
-          final l = _preset.ratios;
-          setState(() => _ratio = l[(l.indexOf(_ratio) + 1) % l.length]);
-        }),
-        row('row-size', '尺寸', '长边 $_size px', () {
-          setState(() => _size = exportSizes[(exportSizes.indexOf(_size) + 1) % exportSizes.length]);
-        }),
-        row('row-loc', '位置信息', _strip ? '已去除' : '保留', () => setState(() => _strip = !_strip), last: true),
+        if (ratios.length == 1)
+          shell(
+              'row-ratio',
+              Row(children: [
+                Expanded(child: Text('比例', style: T.body17(c.text))),
+                Text(ratioName(ratios.first), key: const ValueKey('row-ratio-value'), style: T.body17(c.text2, w: FontWeight.w400)),
+              ]))
+        else if (ratios.length <= 3)
+          shell(
+              'row-ratio',
+              Row(children: [
+                Expanded(child: Text('比例', style: T.body17(c.text))),
+                const SizedBox(width: Sp.m),
+                SizedBox(
+                  width: 64.0 * ratios.length + 40,
+                  child: DSegmented(
+                    key: const ValueKey('seg-ratio'),
+                    semanticsLabel: '比例',
+                    labels: [for (final r in ratios) ratioName(r)],
+                    index: math.max(0, ratios.indexOf(_ratio)),
+                    onChanged: (i) => setState(() => _ratio = ratios[i]),
+                  ),
+                ),
+              ]))
+        else
+          sheetRow('row-ratio', '比例', ratioName(_ratio), () async {
+            final v = await _showRatioSheet();
+            if (v != null && mounted) setState(() => _ratio = v);
+          }),
+        sheetRow('row-size', '尺寸', exportSizeName(_size), () async {
+          final v = await showExportSizeSheet(context, current: _size, photo: _photos.length == 1 ? _photos.first : null);
+          if (v != null && mounted) setState(() => _size = v);
+        }, sub: _sizeDims()),
+        switchRow('row-loc', 'switch-loc', '去除位置信息', _strip, (v) => setState(() => _strip = v)),
+        // the two output options are for people who know what they want: behind one 更多 row (it says which are on)
+        if (_p3Available || _hdrAvailable)
+          shell(
+              'row-more',
+              Row(children: [
+                Expanded(child: Text('更多', style: T.body17(c.text))),
+                if (!_moreOpen && (_p3 && _p3Available || _hdr && _hdrAvailable))
+                  Text([if (_p3 && _p3Available) '广色域', if (_hdr && _hdrAvailable) 'HDR'].join(' · '),
+                      key: const ValueKey('row-more-value'), style: T.body17(c.text2, w: FontWeight.w400)),
+                const SizedBox(width: 4),
+                DIcon(_moreOpen ? DI.up : DI.down, size: 18, color: c.text2),
+              ]),
+              onTap: () => setState(() => _moreOpen = !_moreOpen)),
+        if (_moreOpen && _p3Available) switchRow('row-cs', 'switch-cs', '广色域（P3）', _p3, (v) => setState(() => _p3 = v)),
+        if (_moreOpen && _hdrAvailable) switchRow('row-hdr', 'switch-hdr', 'HDR 输出', _hdr, (v) => setState(() => _hdr = v)),
       ]),
     );
   }
@@ -423,7 +611,7 @@ class _WarnCard extends StatelessWidget {
       child: Row(children: [
         DIcon(DI.warn, size: 20, color: c.warn),
         const SizedBox(width: 12),
-        Expanded(child: Text(w.text, style: T.small(c.warn))),
+        Expanded(child: Text(w.text, style: T.smallL(c.warn))),
         if (w.actionLabel != null)
           GestureDetector(
             key: const ValueKey('warn-split'),
@@ -464,7 +652,7 @@ class _MiniBtn extends StatelessWidget {
               height: 26,
               decoration: const BoxDecoration(color: Fx.overlay55, shape: BoxShape.circle),
               alignment: Alignment.center,
-              child: DIcon(icon, size: 14, color: Colors.white, stroke: 2.4),
+              child: DIcon(icon, size: 14, color: Fx.onPhoto, stroke: 2.4),
             ),
           ),
         ),

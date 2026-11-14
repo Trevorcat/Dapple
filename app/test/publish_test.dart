@@ -1,8 +1,12 @@
+import 'dart:convert';
+
+import 'package:dapple/model/catalog.dart';
 import 'package:dapple/models.dart';
 import 'package:dapple/screens/publish/publish_page.dart';
 import 'package:dapple/services/share_service.dart';
 import 'package:dapple/state/app_state.dart';
 import 'package:dapple/theme/tokens.dart';
+import 'package:dapple/widgets/controls.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -65,6 +69,45 @@ class _ThemedHost extends StatelessWidget {
   Widget build(BuildContext context) => MaterialApp(debugShowCheckedModeBanner: false, theme: buildTheme(Brightness.light), home: child);
 }
 
+/// Demo app whose photos report a fixed highlight headroom (the real probe needs the native library).
+class _HdrApp extends AppState {
+  _HdrApp(this.stops) : super.demo();
+  final double stops;
+  @override
+  Future<double> hdrHeadroomOf(Photo ph) async => stops;
+}
+
+/// Demo app whose photos report a fixed share of colour outside sRGB (the real probe needs the native library); records the colour space asked for.
+class _WideApp extends AppState {
+  _WideApp(this.share) : super.demo();
+  final double share;
+  final wide = <bool>[];
+  @override
+  Future<double> wideGamutOf(Photo ph) async => share;
+  @override
+  Future<String> exportJpeg(Photo ph, {int? longEdge, String? cropOverride, bool hdr = false, bool? stripLocation, bool wideGamut = false}) async {
+    wide.add(wideGamut);
+    return '/demo/${ph.id}.jpg';
+  }
+}
+
+/// Demo app that records how the publish page calls the export functions.
+class _SpyApp extends AppState {
+  _SpyApp() : super.demo();
+  final calls = <({String kind, bool strip})>[];
+  @override
+  Future<String> exportJpeg(Photo ph, {int? longEdge, String? cropOverride, bool hdr = false, bool? stripLocation, bool wideGamut = false}) async {
+    calls.add((kind: 'export', strip: stripLocation ?? settings.stripLocation));
+    return '/demo/${ph.id}.jpg';
+  }
+
+  @override
+  Future<int> saveToGallery(List<Photo> list, {int? longEdge, String? cropOverride, bool hdr = false, bool? stripLocation, bool wideGamut = false}) async {
+    calls.add((kind: 'gallery', strip: stripLocation ?? settings.stripLocation));
+    return list.length;
+  }
+}
+
 List<String> idsOf(AppState app, int n) =>
     app.editable.where((p) => p.status == PhotoStatus.done).take(n).map((e) => e.id).toList();
 
@@ -73,6 +116,10 @@ Future<void> step(WidgetTester t) async {
   await t.pump(const Duration(milliseconds: 400));
   await t.pump(const Duration(milliseconds: 400));
 }
+
+int segIndex(WidgetTester t) => (t.widget(find.byKey(const ValueKey('seg-ratio'))) as DSegmented).index;
+bool locOn(WidgetTester t) => (t.widget(find.byKey(const ValueKey('switch-loc'))) as DSwitch).value;
+bool csOn(WidgetTester t) => (t.widget(find.byKey(const ValueKey('switch-cs'))) as DSwitch).value;
 
 String valueOf(WidgetTester t, String key) => (t.widget(find.byKey(ValueKey('$key-value'))) as Text).data!;
 
@@ -87,19 +134,27 @@ void main() {
     final app = AppState.demo();
     await open(tester, app, idsOf(app, 2));
     expect(find.text('发布 2 张'), findsOneWidget);
-    expect(valueOf(tester, 'row-ratio'), '原比例');
-    expect(valueOf(tester, 'row-size'), '长边 1440 px');
+    expect(find.byKey(const ValueKey('seg-ratio')), findsOneWidget);
+    expect(valueOf(tester, 'row-size'), '适合社交平台');
     await shot(tester, 'publish_phone');
     await tester.tap(find.byKey(const ValueKey('preset-xhs')));
     await tester.pump();
-    expect(valueOf(tester, 'row-ratio'), '3:4');
-    expect(valueOf(tester, 'row-size'), '长边 2048 px');
-    await tester.tap(find.byKey(const ValueKey('row-ratio')));
+    expect(find.byKey(const ValueKey('seg-ratio')), findsOneWidget);
+    expect(valueOf(tester, 'row-size'), '适合社交平台');
+    await tester.tap(find.byKey(const ValueKey('row-size')));
     await tester.pump();
-    expect(valueOf(tester, 'row-ratio'), '原比例');
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.tap(find.byKey(const ValueKey('export-size-opt-0')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(valueOf(tester, 'row-size'), '原图大小');
+    expect(segIndex(tester), 0);
+    await tester.tap(find.descendant(of: find.byKey(const ValueKey('seg-ratio')), matching: find.text('原比例')));
+    await tester.pump();
+    expect(segIndex(tester), 2); // xhs ratios: 3:4, 1:1, orig
     await tester.tap(find.byKey(const ValueKey('row-loc')));
     await tester.pump();
-    expect(valueOf(tester, 'row-loc'), '保留');
+    expect(locOn(tester), isFalse);
     await tester.tap(find.byKey(const ValueKey('preset-xhs')));
     await tester.pump();
     await shot(tester, 'publish_phone_xhs');
@@ -142,7 +197,7 @@ void main() {
     await step(tester);
     expect(fake.shared!.length, 9);
     expect(find.text('已交给微信'), findsNWidgets(2)); // title + step
-    expect(find.text('已导出 9 张 · 原比例 · 长边 1440 px'), findsOneWidget);
+    expect(find.text('已导出 9 张 · 原比例 · 适合社交平台'), findsOneWidget);
     expect(find.byKey(const ValueKey('done-open')), findsNothing);
     await shot(tester, 'publish_done_phone');
     await tester.tap(find.byKey(const ValueKey('done-next')));
@@ -183,5 +238,157 @@ void main() {
     await open(tester, app, idsOf(app, 2), size: foldSize);
     await shot(tester, 'publish_fold');
     expect(find.text('分享…'), findsOneWidget);
+  });
+
+  testWidgets('HDR 照片 option is hidden when no photo has highlight headroom', (tester) async {
+    final app = _HdrApp(0);
+    await open(tester, app, idsOf(app, 2));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byKey(const ValueKey('row-hdr')), findsNothing);
+    expect(find.byKey(const ValueKey('row-more')), findsNothing, reason: 'nothing to put behind 更多');
+    expect(find.text('HDR 输出'), findsNothing);
+  });
+
+  testWidgets('HDR (HDR 输出) option: off by default, plain words without an explanation, switch toggles', (tester) async {
+    final app = _HdrApp(1.5);
+    await open(tester, app, idsOf(app, 2));
+    await tester.pump(const Duration(milliseconds: 50));
+    // the output options sit behind one 更多 row
+    expect(find.byKey(const ValueKey('row-hdr')), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('row-more')));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('row-hdr')), findsOneWidget);
+    expect(find.text('HDR 输出'), findsOneWidget);
+    expect(find.byKey(const ValueKey('row-hdr-sub')), findsNothing);
+    expect((tester.widget(find.byKey(const ValueKey('switch-hdr'))) as DSwitch).value, isFalse);
+    await tester.tap(find.byKey(const ValueKey('switch-hdr')));
+    await tester.pump();
+    expect((tester.widget(find.byKey(const ValueKey('switch-hdr'))) as DSwitch).value, isTrue);
+    await shot(tester, 'publish_phone_hdr');
+  });
+
+  testWidgets('色彩空间 option is hidden when no photo has colour outside sRGB', (tester) async {
+    final app = _WideApp(0.0);
+    await open(tester, app, idsOf(app, 2));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byKey(const ValueKey('row-cs')), findsNothing);
+    expect(find.byKey(const ValueKey('switch-cs')), findsNothing);
+  });
+
+  testWidgets('colour space option (颜色): 标准 (sRGB) by default, no explanation, tap switches to 更鲜艳 (P3) and reaches the export', (tester) async {
+    final app = _WideApp(0.2);
+    await open(tester, app, idsOf(app, 2));
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tap(find.byKey(const ValueKey('row-more')));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('row-cs')), findsOneWidget);
+    expect(csOn(tester), isFalse);
+    expect(find.text('广色域（P3）'), findsOneWidget);
+    expect(find.byKey(const ValueKey('row-cs-sub')), findsNothing);
+    await shot(tester, 'publish_phone_p3');
+    await tester.tap(find.byKey(const ValueKey('row-cs')));
+    await tester.pump();
+    expect(csOn(tester), isTrue);
+    await tester.tap(find.byKey(const ValueKey('publish-share')));
+    await step(tester);
+    await tester.tap(find.byKey(const ValueKey('handoff-system')));
+    await step(tester);
+    expect(app.wide, [true, true]);
+  });
+
+  test('export options JSON: sRGB by default, p3 for the wide-gamut choice', () {
+    expect((jsonDecode(AppState.exportMetaJson(original: 'x', stripLocation: true)) as Map)['colorSpace'], 'srgb');
+    expect((jsonDecode(AppState.exportMetaJson(original: 'x', stripLocation: true, wideGamut: true)) as Map)['colorSpace'], 'p3');
+  });
+
+  testWidgets('去除位置信息 reaches the export call (share and gallery paths)', (tester) async {
+    final app = _SpyApp();
+    await open(tester, app, idsOf(app, 2));
+    expect(locOn(tester), isTrue); // the setting's default: strip
+    await tester.tap(find.byKey(const ValueKey('publish-share')));
+    await step(tester);
+    await tester.tap(find.byKey(const ValueKey('handoff-system')));
+    await step(tester);
+    expect(app.calls, [(kind: 'export', strip: true), (kind: 'export', strip: true)]);
+    app.calls.clear();
+    // keep the location: the switch value follows to the call
+    await tester.tap(find.byKey(const ValueKey('done-again')));
+    await step(tester);
+    await tester.tap(find.byKey(const ValueKey('row-loc')));
+    await tester.pump();
+    expect(locOn(tester), isFalse);
+    await tester.tap(find.byKey(const ValueKey('publish-share')));
+    await step(tester);
+    await tester.tap(find.byKey(const ValueKey('handoff-system')));
+    await step(tester);
+    expect(app.calls, [(kind: 'export', strip: false), (kind: 'export', strip: false)]);
+  });
+
+  testWidgets('去除位置信息 reaches the gallery fallback', (tester) async {
+    final app = _SpyApp();
+    await open(tester, app, idsOf(app, 1));
+    await tester.tap(find.byKey(const ValueKey('row-loc'))); // keep
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('publish-share')));
+    await step(tester);
+    await tester.tap(find.byKey(const ValueKey('handoff-gallery')));
+    await step(tester);
+    expect(app.calls, [(kind: 'gallery', strip: false)]);
+  });
+
+  test('export options JSON carries the location choice and colour space', () {
+    final a = jsonDecode(AppState.exportMetaJson(original: '/a/b.heic', stripLocation: true)) as Map;
+    expect(a, {'metaSource': '/a/b.heic', 'stripLocation': true, 'colorSpace': 'srgb'});
+    expect((jsonDecode(AppState.exportMetaJson(original: 'x', stripLocation: false)) as Map)['stripLocation'], isFalse);
+  });
+
+  testWidgets('no row cycles: <= 3 ratios give a segmented control, tapping a segment picks it', (tester) async {
+    final app = AppState.demo();
+    await open(tester, app, idsOf(app, 2));
+    await tester.tap(find.byKey(const ValueKey('preset-ig')));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('seg-ratio')), findsOneWidget);
+    expect(segIndex(tester), 0);
+    await tester.tap(find.byKey(const ValueKey('row-ratio'))); // the row itself does nothing
+    await tester.pump();
+    expect(segIndex(tester), 0);
+    await tester.tap(find.text('1:1'));
+    await tester.pump();
+    expect(segIndex(tester), 1);
+  });
+
+  testWidgets('more than 3 ratios: the row opens a sheet with radio rows', (tester) async {
+    const four = Preset('four', '四种', '', null, 'orig', ['orig', '1:1', '4:5', '3:4'], null, null);
+    final app = AppState.demo();
+    await open(tester, app, idsOf(app, 1));
+    final st = tester.state(find.byType(PublishPage)) as dynamic;
+    st.debugSetPresetForTest(four);
+    await tester.pump();
+    expect(find.byKey(const ValueKey('seg-ratio')), findsNothing);
+    expect(valueOf(tester, 'row-ratio'), '原比例');
+    await tester.tap(find.byKey(const ValueKey('row-ratio')));
+    await step(tester);
+    expect(find.byKey(const ValueKey('ratio-4:5')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('ratio-4:5')));
+    await step(tester);
+    expect(find.byKey(const ValueKey('ratio-4:5')), findsNothing);
+    expect(valueOf(tester, 'row-ratio'), '4:5');
+  });
+
+  test('platform presets: ids, open-app data, Instagram limits', () {
+    expect([for (final p in presets) p.id], ['wechat', 'xhs', 'weibo', 'douyin', 'ig', 'other']);
+    for (final p in presets.where((p) => p.id != 'other')) {
+      expect(p.package, isNotEmpty);
+      expect(p.iosScheme, endsWith('://'), reason: p.id);
+    }
+    final ig = presets.firstWhere((p) => p.id == 'ig');
+    expect(ig.maxCount, 20); // carousel limit since August 2024
+    expect(ig.defRatio, '4:5'); // inside 1.91:1 .. 4:5, so the feed does not crop
+    expect(presets.firstWhere((p) => p.id == 'wechat').maxCount, 9);
+    // 小红书 accepts 3:4, 1:1 and 4:3 (several independent secondary sources); 4:3 is not in cropRatios.
+    expect(presets.firstWhere((p) => p.id == 'xhs').ratios, containsAll(['3:4', '1:1']));
+    for (final p in presets) {
+      expect(p.ratios, contains(p.defRatio), reason: p.id);
+    }
   });
 }

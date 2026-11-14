@@ -1,0 +1,151 @@
+// JNI glue for com.dapple.dapple.SwVideo (the Kotlin face of core/video; all decoding goes through it)
+#include <jni.h>
+
+#include <cstdio>
+#include <string>
+
+#include "dapple_video.h"
+
+namespace {
+std::string jstr(JNIEnv* e, jstring s) {
+  const char* c = e->GetStringUTFChars(s, nullptr);
+  std::string r = c;
+  e->ReleaseStringUTFChars(s, c);
+  return r;
+}
+std::string esc(const char* s) {
+  std::string r;
+  for (; *s; s++) {
+    if (*s == '"' || *s == '\\') r += '\\';
+    if ((unsigned char)*s >= 32) r += *s;
+  }
+  return r;
+}
+}  // namespace
+
+// No av_jni_set_java_vm(): without a JavaVM FFmpeg's MediaCodec decoders use the NDK AMediaCodec API (same code path the
+// native tests run). With the JavaVM registered, FFmpeg's JNI MediaCodec path returned no frame for some seeks on the
+// emulator (measured), so the NDK path is used on purpose.
+
+extern "C" {
+
+// Returns the stream description as JSON ({"error":...} on failure); the handle goes into handleOut[0] (0 on failure).
+JNIEXPORT jstring JNICALL Java_com_dapple_dapple_SwVideo_nativeOpen(JNIEnv* e, jclass, jstring url, jint hwPref, jint source, jstring nativeDecoder, jlongArray handleOut) {
+  DvInfo info{};
+  char err[256] = {0};
+  std::string nd = nativeDecoder ? jstr(e, nativeDecoder) : std::string();
+  DvOpenOptions o{hwPref, source, nd.empty() ? nullptr : nd.c_str()};
+  DvVideo* v = dv_open(jstr(e, url).c_str(), &o, &info, err, sizeof err);
+  jlong h = (jlong)(intptr_t)v;
+  e->SetLongArrayRegion(handleOut, 0, 1, &h);
+  if (!v) return e->NewStringUTF((std::string("{\"error\":\"") + esc(err) + "\"}").c_str());
+  char b[1400];
+  std::snprintf(b, sizeof b,
+                "{\"width\":%d,\"height\":%d,\"rotation\":%d,\"fps\":%.4f,\"durationUs\":%lld,\"bitDepth\":%d,\"chroma\":%d,"
+                "\"primaries\":%d,\"trc\":%d,\"matrix\":%d,\"range\":%d,\"hdr\":%d,\"codec\":\"%s\",\"profile\":%d,"
+                "\"hardware\":%d,\"decoder\":\"%s\",\"colorKind\":%d,\"slogDetected\":%d,\"captureGamma\":\"%s\","
+                "\"capturePrimaries\":\"%s\",\"audioCodec\":\"%s\",\"audioRate\":%d,\"audioChannels\":%d,\"audioBits\":%d,"
+                "\"audioDecodable\":%d}",
+                info.width, info.height, info.rotation, info.fps, (long long)info.durationUs, info.bitDepth, info.chroma,
+                info.primaries, info.trc, info.matrix, info.range, info.hdr, info.codec, info.profile, info.hardware,
+                info.decoder, info.colorKind, info.slogDetected, esc(info.captureGamma).c_str(), esc(info.capturePrimaries).c_str(),
+                info.audioCodec, info.audioRate, info.audioChannels, info.audioBits, info.audioDecodable);
+  return e->NewStringUTF(b);
+}
+
+JNIEXPORT void JNICALL Java_com_dapple_dapple_SwVideo_nativeClose(JNIEnv*, jclass, jlong h) { dv_close((DvVideo*)(intptr_t)h); }
+
+JNIEXPORT jintArray JNICALL Java_com_dapple_dapple_SwVideo_nativeBegin(JNIEnv* e, jclass, jlong h, jlong startUs, jlong endUs,
+                                                                       jint maxEdge, jdouble maxFps, jint format, jint fast) {
+  int w = 0, hh = 0;
+  int r = dv_begin((DvVideo*)(intptr_t)h, startUs, endUs, maxEdge, maxFps, format, fast, &w, &hh);
+  jint out[3] = {r, w, hh};
+  jintArray a = e->NewIntArray(3);
+  e->SetIntArrayRegion(a, 0, 3, out);
+  return a;
+}
+
+JNIEXPORT jlong JNICALL Java_com_dapple_dapple_SwVideo_nativeNext(JNIEnv* e, jclass, jlong h, jobject buf) {
+  auto* p = (uint8_t*)e->GetDirectBufferAddress(buf);
+  jlong cap = e->GetDirectBufferCapacity(buf);
+  if (!p) return -2;
+  return dv_next((DvVideo*)(intptr_t)h, p, cap);
+}
+
+// {primaries, trc, matrix, range, decoderIsHardware}
+JNIEXPORT jintArray JNICALL Java_com_dapple_dapple_SwVideo_nativeTags(JNIEnv* e, jclass, jlong h) {
+  int p = 1, t = 1, m = 1, r = 1;
+  dv_output_tags((DvVideo*)(intptr_t)h, &p, &t, &m, &r);
+  jint out[4] = {p, t, m, r};
+  jintArray a = e->NewIntArray(4);
+  e->SetIntArrayRegion(a, 0, 4, out);
+  return a;
+}
+
+JNIEXPORT jbyteArray JNICALL Java_com_dapple_dapple_SwVideo_nativeHdrInfo(JNIEnv* e, jclass, jlong h) {
+  uint8_t b[25];
+  if (!dv_hdr_static_info((DvVideo*)(intptr_t)h, b)) return nullptr;
+  jbyteArray a = e->NewByteArray(25);
+  e->SetByteArrayRegion(a, 0, 25, (const jbyte*)b);
+  return a;
+}
+
+// {rate, channels} or null when there is no decodable audio
+JNIEXPORT jintArray JNICALL Java_com_dapple_dapple_SwVideo_nativeAudioBegin(JNIEnv* e, jclass, jlong h, jlong startUs, jlong endUs) {
+  int rate = 0, ch = 0;
+  if (dv_audio_begin((DvVideo*)(intptr_t)h, startUs, endUs, &rate, &ch) != 0) return nullptr;
+  jint out[2] = {rate, ch};
+  jintArray a = e->NewIntArray(2);
+  e->SetIntArrayRegion(a, 0, 2, out);
+  return a;
+}
+
+// Fills buf (direct, interleaved int16) with up to maxFrames sample frames; returns {frames, ptsUs} packed as frames in
+// the low 32 bits ... simpler: ptsOut[0] receives the pts, the return value is the frame count (< 0 on error).
+JNIEXPORT jint JNICALL Java_com_dapple_dapple_SwVideo_nativeAudioNext(JNIEnv* e, jclass, jlong h, jobject buf, jint maxFrames, jlongArray ptsOut) {
+  auto* p = (int16_t*)e->GetDirectBufferAddress(buf);
+  if (!p) return -2;
+  int64_t pts = 0;
+  int n = dv_audio_next((DvVideo*)(intptr_t)h, p, maxFrames, &pts);
+  jlong v = pts;
+  e->SetLongArrayRegion(ptsOut, 0, 1, &v);
+  return n;
+}
+
+// Builds the Ultra HDR pair from a half-float linear frame. sdr: direct buffer w*h*4; gain: direct buffer >= (w+1)/2*(h+1)/2.
+// Returns {gw, gh} (and meta[5]) or null on failure.
+JNIEXPORT jintArray JNICALL Java_com_dapple_dapple_SwVideo_nativeUltraHdr(JNIEnv* e, jclass, jobject hdr, jint w, jint hh, jobject sdr,
+                                                                          jobject gain, jfloatArray meta) {
+  auto* ph = (const uint16_t*)e->GetDirectBufferAddress(hdr);
+  auto* ps = (uint8_t*)e->GetDirectBufferAddress(sdr);
+  auto* pg = (uint8_t*)e->GetDirectBufferAddress(gain);
+  if (!ph || !ps || !pg) return nullptr;
+  float m[5];
+  int gw = 0, gh = 0;
+  if (dv_make_ultrahdr(ph, w, hh, ps, pg, &gw, &gh, m) != 0) return nullptr;
+  e->SetFloatArrayRegion(meta, 0, 5, m);
+  jint out[2] = {gw, gh};
+  jintArray a = e->NewIntArray(2);
+  e->SetIntArrayRegion(a, 0, 2, out);
+  return a;
+}
+
+JNIEXPORT void JNICALL Java_com_dapple_dapple_SwVideo_nativeSetCodecReport(JNIEnv* e, jclass, jstring json) { dv_set_codec_report(json ? jstr(e, json).c_str() : ""); }
+
+JNIEXPORT jstring JNICALL Java_com_dapple_dapple_SwVideo_nativeCodecReport(JNIEnv* e, jclass) {
+  int n = dv_codec_report(nullptr, 0);
+  std::string b((size_t)n + 1, '\0');
+  dv_codec_report(&b[0], n + 1);
+  b.resize((size_t)n);
+  return e->NewStringUTF(b.c_str());
+}
+
+JNIEXPORT jstring JNICALL Java_com_dapple_dapple_SwVideo_nativeDecoderNow(JNIEnv* e, jclass, jlong h) {
+  char n[48] = {0};
+  if (h) dv_decoder((const DvVideo*)(intptr_t)h, n, sizeof n);
+  return e->NewStringUTF(n);
+}
+
+JNIEXPORT jstring JNICALL Java_com_dapple_dapple_SwVideo_nativeVersion(JNIEnv* e, jclass) { return e->NewStringUTF(dv_version()); }
+
+}  // extern "C"

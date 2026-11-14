@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../editor/panel_layout.dart';
 import '../../services/ftp_ingest.dart';
 
 import '../../model/catalog.dart';
@@ -9,7 +10,11 @@ import '../../models.dart';
 import '../../state/app_state.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/controls.dart';
+import '../../widgets/float_bar.dart';
+import '../../widgets/export_size.dart';
 import '../../widgets/icons.dart';
+import 'codec_diagnostics_page.dart';
+import 'licenses_page.dart';
 import 'page_bar.dart';
 
 /// 设置 tab (requirements 4.13). Android: no cards, accent section titles. Wide: categories + detail.
@@ -22,7 +27,10 @@ class SettingsPage extends StatefulWidget {
   State<SettingsPage> createState() => _SettingsPageState();
 }
 
-const _cats = ['相机', '相机无线接收', '自动处理', '发布'];
+/// Shown on 关于 (keep in step with pubspec.yaml).
+const kAppVersion = '1.0.0';
+
+const _cats = ['相机', '相机无线接收', '自动处理', '发布', '编辑', '关于'];
 
 class _SettingsPageState extends State<SettingsPage> {
   int _cat = 0;
@@ -43,7 +51,11 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
-  Widget _phone(BuildContext context) => ListView(padding: const EdgeInsets.only(bottom: 120), children: [
+  void _openCodecDiagnostics() {
+    Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => CodecDiagnosticsPage(cableDiagnostics: app.isDemo ? null : app.usb.diagnostics)));
+  }
+
+  Widget _phone(BuildContext context) => ListView(padding: EdgeInsets.only(bottom: floatBarClearance(context)), children: [
         for (var i = 0; i < _cats.length; i++) ...[SectionTitle(_cats[i]), ..._section(context, i)],
       ]);
 
@@ -52,7 +64,8 @@ class _SettingsPageState extends State<SettingsPage> {
     return Row(children: [
       SizedBox(
         width: 240,
-        child: Column(children: [
+        // scrolls: on short (landscape) screens the six categories do not fit
+        child: ListView(key: const ValueKey('cat-list'), children: [
           for (var i = 0; i < _cats.length; i++)
             Semantics(
               button: true,
@@ -80,11 +93,27 @@ class _SettingsPageState extends State<SettingsPage> {
     ]);
   }
 
-  Widget _row(BuildContext context, String title, {String? sub, Widget? trailing, VoidCallback? onTap, Widget? leading, String? key}) {
+  /// A reset is quiet but never silent: the toast says what happened and 撤销 puts the learned values back.
+  void _resetHand() {
+    final hand = app.settings.handSide, layout = app.settings.editorLayout;
+    app.updateSettings((x) {
+      x.handSide = 1;
+      x.editorLayout = '';
+    });
+    app.showToast('已重置自动判断', actionLabel: '撤销', onAction: () {
+      app.updateSettings((x) {
+        x.handSide = hand;
+        x.editorLayout = layout;
+      });
+    });
+  }
+
+  Widget _row(BuildContext context, String title, {String? sub, Widget? trailing, VoidCallback? onTap, VoidCallback? onLongPress, Widget? leading, String? key}) {
     final c = context.c;
     return InkWell(
       key: key == null ? null : ValueKey(key),
       onTap: onTap,
+      onLongPress: onLongPress,
       child: Container(
         constraints: const BoxConstraints(minHeight: 56),
         padding: const EdgeInsets.symmetric(horizontal: Sp.l, vertical: Sp.s),
@@ -93,7 +122,7 @@ class _SettingsPageState extends State<SettingsPage> {
           Expanded(
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
               Text(title, style: T.body17(c.text)),
-              if (sub != null) Text(sub, style: T.small(c.text2)),
+              if (sub != null) Text(sub, style: T.smallL(c.text2)),
             ]),
           ),
           ?trailing,
@@ -161,13 +190,13 @@ class _SettingsPageState extends State<SettingsPage> {
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text('α7R V 的 FTP 设置', style: T.body17(c.text, w: FontWeight.w500)),
             const SizedBox(height: Sp.s),
-            Text('网络 › FTP 传输功能 › 服务器设置', style: T.small(c.text2)),
+            Text('网络 › FTP 传输功能 › 服务器设置', style: T.smallL(c.text2)),
             const SizedBox(height: 4),
             Text('主机名 $host　端口 ${s.ftpPort}', style: T.body(c.text, tabular: true)),
             Text('用户 ${s.ftpUser}　密码 ${s.ftpPass}', style: T.body(c.text, tabular: true)),
             Text('被动模式 开　安全协议 关', style: T.body(c.text)),
             const SizedBox(height: Sp.s),
-            Text('相机与手机连同一 Wi-Fi，或连手机热点', style: T.small(c.text2)),
+            Text('相机与手机连同一 Wi-Fi，或连手机热点', style: T.smallL(c.text2)),
           ]),
         ),
       ],
@@ -196,9 +225,12 @@ class _SettingsPageState extends State<SettingsPage> {
         if (!app.isDemo) {
           return [
             _row(context, '手机相册',
-                sub: app.mediaPermitted ? '当前照片来源' : '未允许访问照片',
+                key: 'photo-access',
+                sub: app.mediaLimited ? '只能读取你选的照片' : (app.mediaPermitted ? '当前照片来源' : '未允许访问照片'),
                 leading: Dot(app.mediaPermitted ? c.okIcon : c.track),
-                trailing: app.mediaPermitted ? null : ActionChip32('允许访问', onPressed: () => app.connectAction())),
+                trailing: app.mediaLimited
+                    ? ActionChip32('选择更多', onPressed: () => app.chooseMorePhotos())
+                    : (app.mediaPermitted ? null : ActionChip32(app.connAction ?? '允许访问', onPressed: () => app.connectAction()))),
             _row(context, '相机无线接收',
                 key: 'add-camera',
                 sub: app.ftpRunning ? (app.ftpClients > 0 ? '相机已连接' : '已开启 · 等待相机') : '未开启',
@@ -211,14 +243,13 @@ class _SettingsPageState extends State<SettingsPage> {
               sub: line,
               leading: Dot(dot),
               trailing: act == null ? null : ActionChip32(act, onPressed: () => app.connectAction())),
-          _row(context, '添加相机…', key: 'add-camera', onTap: () => app.showToast('待实现')),
         ];
             case 1:
         return _ftpSection(context);
       case 2:
         return [
           _row(context, '照片到达后自动处理',
-              sub: '先按明暗轻微增强，再套用默认风格',
+              sub: '自动增强，套用默认成像',
               onTap: () => app.updateSettings((x) => x.autoProcess = !x.autoProcess),
               trailing: DSwitch(
                   key: const ValueKey('sw-auto'),
@@ -240,16 +271,61 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
           ),
         ];
+      case 4:
+        return [
+          if (handSideMatters(MediaQuery.sizeOf(context)))
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: Sp.l, vertical: Sp.s),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text('惯用手', style: T.body17(c.text)),
+              const SizedBox(height: Sp.s),
+              DSegmented(
+                key: const ValueKey('seg-handedness'),
+                semanticsLabel: '惯用手',
+                labels: const ['自动', '左手', '右手'],
+                index: s.handedness,
+                onChanged: (i) => app.updateSettings((x) => x.handedness = i),
+              ),
+            ]),
+          ),
+          _row(context, '触感反馈',
+              onTap: () => app.updateSettings((x) => x.haptics = !x.haptics),
+              trailing: DSwitch(
+                  key: const ValueKey('sw-haptics'),
+                  label: '触感反馈',
+                  value: s.haptics,
+                  onChanged: (v) => app.updateSettings((x) => x.haptics = v))),
+          if (s.handedness == 0 && handSideMatters(MediaQuery.sizeOf(context)))
+            _row(context, '重置自动判断',
+                key: 'reset-hand',
+                sub: '清除已学到的左右手习惯，重新判断',
+                onTap: _resetHand,
+                trailing: ActionChip32('重置', onPressed: _resetHand)),
+        ];
+      case 5:
+        return [
+          _row(context, '开源许可',
+              key: 'licenses',
+              onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => LicensesPage(app: app))),
+              trailing: DIcon(DI.forward, size: 16, color: c.text2)),
+          // the diagnostics (codecs, the camera cable) are a support tool: only the long-press on the version opens them (audit F39)
+          _row(context, '版本',
+              key: 'about-version',
+              onLongPress: _openCodecDiagnostics,
+              trailing: Text(kAppVersion, key: const ValueKey('about-version-value'), style: T.body17(c.text2, w: FontWeight.w400))),
+        ];
       default:
         return [
-          _row(context, '默认导出尺寸',
+          _row(context, '保存大小',
               key: 'export-size',
-              onTap: () {
-                final k = (exportSizes.indexOf(s.exportLongEdge) + 1) % exportSizes.length;
-                app.updateSettings((x) => x.exportLongEdge = exportSizes[k]);
+              sub: exportSizeDesc(s.exportLongEdge),
+              onTap: () async {
+                final v = await showExportSizeSheet(context, current: s.exportLongEdge);
+                if (v != null) app.updateSettings((x) => x.exportLongEdge = v);
               },
               trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-                Text('长边 ${s.exportLongEdge} px', style: T.body17(c.text2, w: FontWeight.w400)),
+                Text(exportSizeName(s.exportLongEdge),
+                    key: const ValueKey('export-size-value'), style: T.body17(c.text2, w: FontWeight.w400)),
                 const SizedBox(width: 4),
                 DIcon(DI.forward, size: 16, color: c.text2),
               ])),
@@ -296,7 +372,7 @@ class PresetsPage extends StatelessWidget {
                 alignment: Alignment.centerLeft,
                 child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
                   Text(p.name, style: T.body17(c.text)),
-                  Text('${p.spec.split(' · ').first} · 长边 ${p.longEdge ?? app.settings.exportLongEdge} px',
+                  Text('${p.spec.split(' · ').first} · ${exportSizeName(p.longEdge ?? app.settings.exportLongEdge)}',
                       style: T.small(c.text2, tabular: true)),
                 ]),
               ),

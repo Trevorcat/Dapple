@@ -1,3 +1,5 @@
+import 'package:dapple/model/params.dart' show EditState;
+import 'package:dapple/services/merge_engine.dart';
 import 'package:dapple/state/app_state.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -7,9 +9,17 @@ import 'support/harness.dart';
 Future<AppState> _open(WidgetTester tester,
     {DemoScenario sc = DemoScenario.normal, Size size = phoneSize, bool dark = false}) async {
   useWindow(tester, size);
-  final app = AppState.demo(scenario: sc);
+  final app = AppState.demo(scenario: sc)..engine = _MergeBuild();
   await pumpDapple(tester, app, dark: dark);
   return app;
+}
+
+/// The merge entries only show when the engine has the merge build; this stub says it does.
+class _MergeBuild implements MergeEngine {
+  @override
+  bool get available => true;
+  @override
+  dynamic noSuchMethod(Invocation i) => super.noSuchMethod(i);
 }
 
 const _t = Duration(milliseconds: 100);
@@ -96,7 +106,9 @@ void main() {
     expect(find.text('Sony α7R V · 未连接'), findsOneWidget);
     expect(find.byKey(const ValueKey('select-toggle')), findsNothing);
     await shot(tester, 'home_phone_empty');
-    await tester.tap(find.byKey(const ValueKey('empty-connect')));
+    // one main button: connecting lives on the connection card (not a third time in the middle)
+    expect(find.byKey(const ValueKey('empty-connect')), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('conn-action')));
     await tester.pump(_t);
     expect(app.toast?.message, '已连接');
   });
@@ -126,19 +138,20 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('nav-1')));
     await tester.pump(_t);
     expect(app.tab, 1);
-    expect(find.text('新照片默认使用'), findsOneWidget);
+    expect(find.textContaining('新照片默认成像'), findsOneWidget);
     await shot(tester, 'styles_phone');
-    await tester.tap(find.byKey(const ValueKey('look-warm')));
+    await tester.tap(find.byKey(const ValueKey('base-modern_vivid')));
     await tester.pump(_t);
-    expect(app.settings.defaultLookId, 'warm');
-    expect(find.text('新照片默认使用「暖阳」'), findsOneWidget);
+    expect(app.settings.defaultBaseId, 'modern_vivid');
+    expect(find.text('新照片默认成像「鲜明」'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('toast-action')));
     await tester.pump(_t);
-    expect(app.settings.defaultLookId, 'std');
+    expect(app.settings.defaultBaseId, isNull);
+    EditState.defaultBase = null;
 
     await tester.tap(find.byKey(const ValueKey('nav-2')));
     await tester.pump(_t);
-    expect(find.text('先按明暗轻微增强，再套用默认风格'), findsOneWidget);
+    expect(find.text('自动增强，套用默认成像'), findsOneWidget);
     await shot(tester, 'settings_phone');
     await tester.tap(find.byKey(const ValueKey('sw-auto')));
     await tester.pump(_t);
@@ -146,9 +159,15 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('sw-strip')));
     await tester.pump(_t);
     expect(app.settings.stripLocation, isFalse);
+    expect(app.settings.exportLongEdge, 0);
     await tester.tap(find.byKey(const ValueKey('export-size')));
     await tester.pump(_t);
-    expect(app.settings.exportLongEdge, 3840);
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.tap(find.byKey(const ValueKey('export-size-opt-2048')));
+    await tester.pump(_t);
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(app.settings.exportLongEdge, 2048);
+    expect(find.text('适合社交平台'), findsWidgets);
     await tester.tap(find.byKey(const ValueKey('presets')));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 600));
@@ -170,5 +189,60 @@ void main() {
   testWidgets('fold dark', (tester) async {
     await _open(tester, size: foldSize, dark: true);
     await shot(tester, 'home_fold_dark');
+  });
+
+  test('no photo permission: the card says so instead of a lost link (state strings)', () {
+    final app = AppState()
+      ..ready = true
+      ..mediaPermitted = false;
+    expect(app.needsMediaPermission, isTrue);
+    expect(app.connTitle, '还不能读取照片');
+    expect(app.connLine, '', reason: 'the action says what to do; no explanation line');
+    expect(app.connAction, '允许访问');
+    app.mediaPermitted = true; // granted: the ordinary card texts take over again
+    expect(app.needsMediaPermission, isFalse);
+    expect(app.connTitle, isNot('还不能读取照片'));
+    expect(app.connAction, isNot('允许访问'));
+    // the demo app (widget tests, screenshots) is never in that state
+    final demo = AppState.demo()..mediaPermitted = false;
+    expect(demo.needsMediaPermission, isFalse);
+  });
+
+  testWidgets('no photo permission: the connection card shows the permission wording and the allow action', (tester) async {
+    useWindow(tester, phoneSize);
+    final app = AppState()
+      ..ready = true
+      ..mediaPermitted = false;
+    await pumpDapple(tester, app);
+    expect(find.text('还不能读取照片'), findsOneWidget);
+    expect(find.textContaining('允许后'), findsNothing);
+    expect(find.descendant(of: find.byKey(const ValueKey('conn-action')), matching: find.text('允许访问')), findsOneWidget);
+    expect(find.textContaining('已断开'), findsNothing);
+    await shot(tester, 'home_phone_no_permission');
+  });
+
+  testWidgets('the whole connection card taps like its action pill', (tester) async {
+    useWindow(tester, phoneSize);
+    final app = AppState.demo()..linkDown = true;
+    await pumpDapple(tester, app);
+    expect(app.connAction, isNotNull);
+    final card = tester.getRect(find.byKey(const ValueKey('conn-card')));
+    // away from the pill (which sits at the right end)
+    await tester.tapAt(Offset(card.left + 40, card.center.dy));
+    await tester.pump(_t);
+    expect(app.linkDown, isFalse, reason: 'the card did what the pill does');
+  });
+
+  testWidgets('the permission card is tappable as a whole, a card without an action is not', (tester) async {
+    useWindow(tester, phoneSize);
+    final app = AppState()
+      ..ready = true
+      ..mediaPermitted = false;
+    await pumpDapple(tester, app);
+    expect(tester.widget<InkWell>(find.byKey(const ValueKey('conn-card-tap'))).onTap, isNotNull);
+    final ok = AppState.demo();
+    await pumpDapple(tester, ok);
+    expect(ok.connAction, isNull);
+    expect(tester.widget<InkWell>(find.byKey(const ValueKey('conn-card-tap'))).onTap, isNull);
   });
 }

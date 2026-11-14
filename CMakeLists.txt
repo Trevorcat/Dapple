@@ -34,11 +34,27 @@ option(DAPPLE_BUILD_TESTS "Build unit tests" ON)
 option(DAPPLE_WITH_OPENCV "Build with OpenCV for HDR alignment and panorama stitching" ON)
 
 include(cmake/Dependencies.cmake)
+include(cmake/Jxl.cmake)
 if(DAPPLE_WITH_OPENCV)
   include(cmake/OpenCV.cmake)
 endif()
 
 add_subdirectory(core)
+include(core/video/host.cmake)  # desktop video core (only when tools/ffmpeg/build-host.sh has run)
+
+# Software video decoding for Motion Photos (FFmpeg, LGPL, dynamically linked; docs/legal/ffmpeg-lgpl.md). Android only.
+if(ANDROID)
+  add_subdirectory(core/video)
+endif()
+
+# GPU compute backend (docs/engine/gpu-backend.md). Off by default; adds the `dapple gpu-bench` command.
+option(DAPPLE_GPU "Build the GPU executor (Vulkan, + GLES 3.1 with DAPPLE_GLES) (core/gpu)" OFF)
+# GLES 3.1 compute backend (docs/engine/pipeline-architecture.md 6.3): linked into dapple_gpu as the fallback behind Vulkan, plus
+# dapple_gles_check and the ctest gles_* entries (skipped when ANGLE is absent).
+option(DAPPLE_GLES "Build the GLES 3.1 HAL backend, its check tool and GLES ctest entries" OFF)
+if(DAPPLE_GPU)
+  add_subdirectory(core/gpu)
+endif()
 
 if(DAPPLE_BUILD_CLI)
   add_subdirectory(cli)
@@ -47,4 +63,8 @@ endif()
 if(DAPPLE_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)
+endif()
+
+if(DAPPLE_GLES)
+  include(core/engine/hal/gles/gles_gpu.cmake)
 endif()

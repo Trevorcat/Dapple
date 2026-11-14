@@ -5,6 +5,8 @@
 #include <utility>
 #include <vector>
 
+#include "dapple/local_adjust.h"
+#include "dapple/modern.h"
 #include "dapple/result.h"
 
 namespace dapple {
@@ -42,6 +44,7 @@ struct EditParams {
   float shadows = 0.f;     // -100..100
   float whites = 0.f;      // -100..100
   float blacks = 0.f;      // -100..100
+  float hdr = 0.f;         // 0..100 single-image HDR (engine only: shadows lifted / highlights held on the scene-linear base layer, core/src/hdr_field.h)
 
   // Parametric curve (Lightroom "Region" curve)
   float parametricShadows = 0.f;     // -100..100
@@ -113,9 +116,46 @@ struct EditParams {
   int rotate = 0;             // 0, 90, 180, 270 (clockwise)
   bool flip = false;
 
+  // Spectral film simulation (film.h, docs/film/README.md). With a stock set, the film replaces the tone, colour
+  // and look stages (it takes linear ProPhoto after white balance and exposure, outputs display sRGB); curves,
+  // LUT, vignette, crop and the detail stages still apply. "" = off: the output is then identical to a build
+  // without the simulator.
+  std::string filmStock;       // stock id (FilmLibrary names, e.g. "kodak_portra_400"), "" = off
+  std::string filmPaper;       // print paper id; "" = default for the stock; "none" = scan the film itself
+  float filmStrength = 100.f;  // 0..100, blend of the finished film render against the normal pipeline
+  float filmExposure = 0.f;    // EV, -3..3, exposure at the camera on top of `exposure` (print not re-balanced)
+  float filmWarmth = 0.f;      // -100..100, print filtration (yellow): positive = warmer print
+  float filmTint = 0.f;        // -100..100, print filtration (magenta): positive = more magenta
+  float filmGrain = 100.f;     // 0..200, grain amount (100 = the stock's reference grain, 0 = none, 200 = twice the amplitude)
+  float filmHalation = 100.f;  // 0..200, halation amount (100 = reference; the scatter mix saturates at 100)
+  // Internal, not serialised and not a slider: EV the film is exposed on top of `exposure + filmExposure` so that its
+  // mid-tone lightness equals the normal develop render's (matchFilmExposure, film_match.h). Set by the C layer / CLI.
+  float filmKeyEv = 0.f;
+  // Internal, not serialised: print exposure in stops (positive = brighter print), the darkroom's brightness decision
+  // (film_match.h). Paper exposure 2^-EV; for a film with no print (slides) the scan / projection lamp gain 2^EV.
+  float filmPrintEv = 0.f;
+  // Automatic film exposure overrides (docs/engine/pipeline-architecture.md section 18), normalised -1..1, 0 = automatic:
+  // filmShoot moves the film EV between the under / over edge of the stock's usable range, filmPrint the print / scan exposure
+  // between a dark and a light median, filmBlack the paper black (-1 matte, 0 true Dmax, +1 display black), filmLatitude the
+  // in-range fraction the stock is rescued to (0.55 .. 0.80 .. 0.98).
+  float filmShoot = 0.f, filmPrint = 0.f, filmBlack = 0.f, filmLatitude = 0.f;
+  // Film white balance (胶片白平衡), 0..1: 0 = the digital white balance (the scene white reaches the film as its own reference white), 1 =
+  // the stock's own balance sees the scene's real light (degree of adaptation D = 1 - filmWb).
+  float filmWb = 0.f;
+  // Internal, not serialised: CIE xy of the scene's as-shot illuminant (the C layer sets it from the RAW's white balance; 0 = unknown).
+  float filmSceneX = 0.f, filmSceneY = 0.f;
+
+  // Internal, not serialised: the colour space the render is written in. 0 = sRGB (every preview and the default export), 1 = Display P3
+  // (export only; set by the C layer from the export option "colorSpace"). Part of every colour cache key.
+  int outputSpace = 0;
+
   // Optional creative look (3D LUT, .cube); applied in sRGB at the end.
   std::string lutPath;
   float lutAmount = 100.f;  // 0..100
+
+  // Local adjustments through masks (dapple/local_adjust.h, docs/engine/pipeline-architecture.md section 40): JSON key "local".
+  // Ignored by the old Renderer (DAPPLE_ENGINE=off).
+  std::vector<LocalAdjustment> local;
 
   // Brings every value into its legal range (NaN -> default, unknown crop -> "orig", rotate to a
   // multiple of 90, unknown look -> "std"). toJson/fromJson and the renderer call it.

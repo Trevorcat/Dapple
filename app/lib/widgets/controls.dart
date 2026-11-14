@@ -5,12 +5,28 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../services/edit_interaction.dart';
 import '../state/app_state.dart';
 import '../theme/tokens.dart';
 import 'icons.dart';
 
 /// Minimum touch target on Android.
 const double kHit = 48;
+
+/// The touch target of a control whose picture is smaller than [kHit] (guidelines 6, audit U10): the visual keeps its size and
+/// sits centred in a box of at least 48 x 48. Put it inside the GestureDetector (opaque), so the whole box takes the tap. Rows
+/// of such controls wrap when they do not fit; they never shrink the box.
+class HitBox extends StatelessWidget {
+  const HitBox({super.key, required this.child, this.minWidth = kHit, this.minHeight = kHit});
+  final Widget child;
+  final double minWidth, minHeight;
+
+  @override
+  Widget build(BuildContext context) => ConstrainedBox(
+        constraints: BoxConstraints(minWidth: minWidth, minHeight: minHeight),
+        child: Align(widthFactor: 1, heightFactor: 1, child: child),
+      );
+}
 
 // ---------------------------------------------------------------- buttons
 
@@ -434,6 +450,26 @@ class DSlider extends StatefulWidget {
 
 class _DSliderState extends State<DSlider> {
   double? _lastHaptic;
+  bool _dragging = false;
+
+  // Tells the editor engine a drag is in progress (interactive-quality frames, see EditInteraction).
+  void _dragBegin() {
+    if (_dragging) return;
+    _dragging = true;
+    EditInteraction.begin();
+  }
+
+  void _dragEnd() {
+    if (!_dragging) return;
+    _dragging = false;
+    EditInteraction.end();
+  }
+
+  @override
+  void dispose() {
+    _dragEnd();
+    super.dispose();
+  }
 
   bool get _changed => (widget.value - widget.def).abs() > 1e-9;
 
@@ -510,7 +546,12 @@ class _DSliderState extends State<DSlider> {
             final w = cons.maxWidth;
             final usable = w - thumb;
             double x(double v) => thumb / 2 + pos(v) * usable;
-            return GestureDetector(
+            return Listener(
+              behavior: HitTestBehavior.translucent,
+              onPointerDown: (_) => _dragBegin(),
+              onPointerUp: (_) => _dragEnd(),
+              onPointerCancel: (_) => _dragEnd(),
+              child: GestureDetector(
               key: widget.keyPrefix == null ? null : ValueKey('${widget.keyPrefix}-slider'),
               behavior: HitTestBehavior.opaque,
               onTapDown: (d) => _setFromDx(d.localPosition.dx - thumb / 2, usable),
@@ -565,7 +606,7 @@ class _DSliderState extends State<DSlider> {
                   ),
                 ]),
               ),
-            );
+            ));
           }),
         ]),
       ),
@@ -633,16 +674,20 @@ class _ToastLayerState extends State<ToastLayer> {
             label: t?.message,
             child: t == null
                 ? const SizedBox.shrink()
-                : Material(
-                    color: c.snackBg,
-                    elevation: 3,
-                    borderRadius: BorderRadius.circular(4),
+                // the floating capsule's surface (white / panel fill, hairline, soft shadow), not a hard dark bar
+                : Container(
+                    decoration: BoxDecoration(
+                      color: c.surface,
+                      borderRadius: BorderRadius.circular(Rd.chip),
+                      border: Border.all(color: c.sep),
+                      boxShadow: Fx.shadowPanel,
+                    ),
                     child: ConstrainedBox(
                       constraints: const BoxConstraints(minHeight: 48),
                       child: Padding(
                         padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
                         child: Row(children: [
-                          Expanded(child: Text(t.message, style: T.small(c.snackText))),
+                          Expanded(child: Text(t.message, style: T.smallL(c.text))),
                           if (t.actionLabel != null)
                             GestureDetector(
                               key: const ValueKey('toast-action'),
@@ -657,7 +702,7 @@ class _ToastLayerState extends State<ToastLayer> {
                                     widthFactor: 1,
                                     child: Padding(
                                         padding: const EdgeInsets.symmetric(horizontal: 12),
-                                        child: Text(t.actionLabel!, style: T.small(c.snackAct, w: FontWeight.w500)))),
+                                        child: Text(t.actionLabel!, style: T.small(c.accent, w: FontWeight.w500)))),
                               ),
                             ),
                         ]),

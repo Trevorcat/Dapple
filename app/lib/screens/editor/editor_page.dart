@@ -1,99 +1,463 @@
-// Viewer / editor (requirements 4.4-4.8, 4.14.1). Phone: stage + draggable two-detent sheet.
-// Width >= 600: photo-dominant stage, filmstrip and a right inspector with collapsible groups.
+// Viewer / editor, interaction v2 (requirements 4.15). The photo fills the screen; a floating top
+// bar, a category dock and up to two floating category windows sit on top. One pointer listener
+// ([EditorGestureSurface]) feeds a gesture state machine; the page itself never rebuilds per
+// pointer move: every moving part listens to its own small notifier.
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart';
 
+import '../../services/base_swatches.dart' show SwatchSource;
+import '../../editor/fold_layout.dart';
+import '../../editor/handedness.dart';
+import '../../editor/haptics.dart';
+import '../../editor/springs.dart';
+import '../../editor/panel_layout.dart';
+import '../../editor/window_manager.dart';
 import '../../model/catalog.dart';
+import '../../model/pad_model.dart';
 import '../../model/params.dart';
 import '../../models.dart';
 import '../../services/editor_engine.dart';
 import '../../state/app_state.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/controls.dart';
-import '../../widgets/icons.dart';
 import '../../widgets/photo_art.dart';
 import '../publish/publish_page.dart';
-import 'editor_panels.dart';
-import 'editor_widgets.dart';
+import 'fold_cluster.dart';
+import 'fold_panels.dart';
+import 'pad_dock.dart';
+import 'pad_panel.dart';
+import 'editor_controller.dart';
+import 'editor_overlays.dart';
+import 'gesture_surface.dart';
+import '../../services/local_ai.dart';
+import 'local_panel.dart' show LocalHeader, LocalToolStrip, actionsBodyNeed, localToolsShown, portraitBodyNeed, shapeCardBodyNeed, toolStripH;
+import 'local_layer.dart';
 import 'sync_dialog.dart';
+import 'zoom_view.dart';
+import '../../services/perf_probe.dart';
 
 /// Opens the viewer / editor on [photoId] (full-screen route; the global navigation is hidden).
-void openEditor(BuildContext context, AppState app, String photoId) {
-  Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => EditorPage(app: app, photoId: photoId)));
+void openEditor(BuildContext context, AppState app, String photoId, {EGroup? initialGroup, String? initialRow, bool initialCollapsed = false, String? initialHold, (double, double, double)? initialZoom}) {
+  OpenTiming.tap();
+  Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => EditorPage(app: app, photoId: photoId, initialGroup: initialGroup, initialRow: initialRow, initialCollapsed: initialCollapsed, initialHold: initialHold, initialZoom: initialZoom)));
 }
 
 class EditorPage extends StatefulWidget {
-  const EditorPage({super.key, required this.app, required this.photoId});
+  const EditorPage({super.key, required this.app, required this.photoId, this.resamplePointers = true, this.filmPadFetcher, this.lookSwatchSource, this.initialGroup, this.initialRow, this.initialCollapsed = false, this.initialHold, this.localAi, this.initialZoom});
   final AppState app;
   final String photoId;
+
+  /// Merge pointer events per frame (requirements 4.15.16). Tests switch it off.
+  final bool resamplePointers;
+
+  /// Opens with this category (and parameter row, folded or not) selected: debug deep link and tests.
+  final EGroup? initialGroup;
+  final String? initialRow;
+  final bool initialCollapsed;
+
+  /// Debug link / tests: shows the hold popup of this pad category (name) without a finger.
+  final String? initialHold;
+
+  /// Test hook: the AI masks service of 局部 (null = the engine's when the native library is there).
+  final LocalAi? localAi;
+
+  /// Debug link: (scale, x, y) zooms the photo to [scale] about the screen point (x, y as fractions of the screen) once it is shown.
+  final (double, double, double)? initialZoom;
+
+  /// Test hook: replaces the engine query for the film pads' effective ranges.
+  final Future<String?> Function(Map<String, dynamic> params)? filmPadFetcher;
+
+  /// Test hook: where the colour looks' swatches come from (photo id, current base id).
+  final SwatchSource Function(String photoId, String? baseId)? lookSwatchSource;
   @override
   State<EditorPage> createState() => _EditorPageState();
 }
 
-class _EditorPageState extends State<EditorPage> {
+class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, WidgetsBindingObserver {
   AppState get app => widget.app;
   late String id = widget.photoId;
   late final EditorEngine engine = EditorEngine(app);
-  final PanelUi ui = PanelUi();
+  final ZoomController zoom = ZoomController();
+  late final WindowManager wm;
+  late final EditorController ctl;
+  late final Haptics haptics = Haptics(enabled: app.settings.haptics);
+  /// Progress of the layout transition (photo region, panel and dock move from the previous geometry to the target).
+  late final SpringValue _t = SpringValue(this, initial: 1);
+  double _lastAspect = 0;
 
-  EGroup group = EGroup.style;
-  final Set<EGroup> expanded = {EGroup.style, EGroup.light};
-  bool largeSheet = false;
-  double? dragH;
-  bool dragging = false;
-  bool focus = false;
-  bool compare = false;
-  bool hold = false;
-  bool sideBySide = false;
+  /// The fold layout of this build (docs/design/foldables.md), the fold the window reports, the cluster's place along the holding edge.
+  FoldPlan _plan = FoldPlan.none;
+  final ValueNotifier<double> _ballT = ValueNotifier(0.5);
+  bool _lastPortrait = false, _lastPortraitKnown = false;
   bool menuOpen = false;
-  Timer? holdTimer;
-  bool holdFired = false;
   int lastRev = 0;
-
-  final ScrollController tabScroll = ScrollController();
-  final GlobalKey stripKey = GlobalKey();
-  final Map<EGroup, GlobalKey> tabKeys = {for (final g in EGroup.values) g: GlobalKey()};
+  bool _resampling = false;
 
   Photo get ph => app.photoById(id)!;
 
   @override
   void initState() {
     super.initState();
+    final s = app.settings;
+    final side = s.handedness == 1 ? Hand.left : (s.handedness == 2 ? Hand.right : (s.handSide == 0 ? Hand.left : Hand.right));
+    wm = WindowManager(side: side);
+    ctl = EditorController(
+      app: app,
+      photoId: () => id,
+      engine: engine,
+      zoom: zoom,
+      wm: wm,
+      haptics: haptics,
+      hand: HandednessInferrer(screenWidth: 412, initial: side),
+      analysis: () => _analysis(ph, false),
+      onSwipe: _go,
+      onToggleImmersive: () => ctl.immersive.value = !ctl.immersive.value,
+      filmPadFetcher: widget.filmPadFetcher,
+      lookSwatchSource: widget.lookSwatchSource,
+      localAi: widget.localAi ?? (app.sessions.available ? EngineLocalAi(app) : const NoLocalAi()),
+    );
     lastRev = app.editRevision;
+    WidgetsBinding.instance.addObserver(this);
     app.addListener(_onApp);
-    engine.addListener(_rebuild);
+    app.editTick.addListener(_onApp);
+    wm.addListener(_onWm);
+    ctl.edits.addListener(_onEdits);
+    ctl.local.addListener(_onEdits); // the tool strip's line is reserved only while a tool shows
+    ctl.dragging.addListener(_onDragging);
+    _t.addListener(() => _panelRect.value = _geoNow().panel);
     engine.attach(ph, neighbors: _neighborsOf(id));
-    engine.refreshTiles();
+    WidgetsBinding.instance.addPostFrameCallback((_) => OpenTiming.mark('editor_first_frame'));
+    if (widget.initialGroup != null || widget.initialHold != null) WidgetsBinding.instance.addPostFrameCallback((_) => _applyInitial());
+    final iz = widget.initialZoom;
+    if (iz != null) {
+      Future<void>.delayed(const Duration(milliseconds: 1500), () {
+        final s = _env?.size;
+        if (!mounted || s == null) return;
+        final f = Offset(s.width * iz.$2, s.height * iz.$3);
+        zoom.scaleStart(f);
+        zoom.scaleUpdate(f, iz.$1);
+        zoom.scaleEnd(Offset.zero);
+      });
+    }
+    if (widget.resamplePointers) {
+      GestureBinding.instance.resamplingEnabled = true;
+      _resampling = true;
+    }
   }
 
   @override
   void dispose() {
+    if (_resampling) GestureBinding.instance.resamplingEnabled = false;
+    WidgetsBinding.instance.removeObserver(this);
+    ctl.local.releaseAi(); // leaving the editor: the models and the tap encoder go
     app.removeListener(_onApp);
-    engine.removeListener(_rebuild);
-    holdTimer?.cancel();
+    app.editTick.removeListener(_onApp);
+    wm.removeListener(_onWm);
+    ctl.edits.removeListener(_onEdits);
+    ctl.local.removeListener(_onEdits);
+    ctl.dragging.removeListener(_onDragging);
     final p = app.photoById(id);
     if (p != null) Future.microtask(() => app.commitEdit(p));
+    zoom.dispose();
+    _t.dispose();
+    _geoRev.dispose();
+    _ballT.dispose();
+    _panelRect.dispose();
+    ctl.dispose();
+    wm.dispose();
     engine.dispose();
-    tabScroll.dispose();
     super.dispose();
   }
 
-  void _rebuild() {
-    if (mounted) setState(() {});
+  void _applyInitial() {
+    final g = widget.initialGroup;
+    final hold = PadCat.values.where((c) => c.name == widget.initialHold).firstOrNull;
+    if (mounted && hold != null) ctl.hold.value = HoldPopup(hold, _env == null ? 200 : _env!.size.width / 2);
+    if (!mounted || g == null) return;
+    ctl.showCategory(g);
+    // initialRow names the layer: items (分项), map (胶片地图), curve / hsl / grade / paper (the complex editors)
+    switch (widget.initialRow) {
+      case 'items':
+        ctl.setItemised(true);
+      case 'map':
+        ctl.setFilmMap(true);
+      case 'curve':
+        ctl.openExtra(PanelExtra.curve);
+      case 'hsl':
+        ctl.openExtra(PanelExtra.hsl);
+      case 'grade':
+        ctl.openExtra(PanelExtra.grade);
+      case 'paper':
+        ctl.openExtra(PanelExtra.paper);
+      case 'tone':
+        ctl.openExtra(PanelExtra.tone);
+    }
+    if (widget.initialCollapsed) wm.setCollapsed(g, true);
   }
 
-  bool get _styleVisible => group == EGroup.style || expanded.contains(EGroup.style);
+  /// The system is short of memory: the AI models (and the tap encoder) are freed now instead of after their idle time.
+  @override
+  void didHaveMemoryPressure() => ctl.local.releaseAi();
 
   void _onApp() {
     if (!mounted) return;
+    haptics.enabled = app.settings.haptics;
     if (app.editRevision != lastRev) {
       lastRev = app.editRevision;
       engine.edited();
-      if (_styleVisible) engine.refreshTiles();
+      // undo / redo / paste refresh the windows; a drag step is announced by the controller itself (first step only)
+      if (!ctl.dragging.value) ctl.edits.value++;
     }
-    setState(() {});
+  }
+
+  /// A new selection (or a changed crop) can change the controls the panel needs.
+  void _onEdits() {
+    if (mounted) WidgetsBinding.instance.addPostFrameCallback((_) => _retarget());
+  }
+
+  void _onDragging() {
+    if (!ctl.dragging.value && mounted) WidgetsBinding.instance.addPostFrameCallback((_) => _retarget());
+  }
+
+  EGroup? _toastGroup;
+  void _onWm() {
+    // a tab switch ends the "已复位光线" style toast: it is about the page the user just left
+    final g = wm.focused?.group;
+    if (g != _toastGroup) {
+      _toastGroup = g;
+      final t = app.toast;
+      if (t != null) app.clearToast(t.id);
+    }
+    if (mounted) WidgetsBinding.instance.addPostFrameCallback((_) => _retarget());
+  }
+
+  void _onViewport(Rect visible, double scale, Size frame) {
+    final t0 = PerfProbe.begin();
+    _onViewport2(visible, scale, frame);
+    PerfProbe.end('viewport', t0);
+  }
+
+  void _onViewport2(Rect visible, double scale, Size frame) {
+    final img = engine.image;
+    if (img == null || !engine.live) return;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    engine.setDisplayLongEdge((math.max(frame.width, frame.height) * dpr).round());
+    engine.setViewport(visible, scale * frame.width * dpr / img.width);
+  }
+
+  // ------------------------------------------------------------ adaptive panel layout (docs/design/editor-panel.md section 6)
+
+  /// The current target geometry of photo region, panel and dock, and the one animated from.
+  _PanelGeo? _to;
+  _PanelGeo _from = _PanelGeo.empty;
+  _Env? _env;
+  PanelPlace _place = PanelPlace.bottom;
+  String _placeKey = '';
+
+  final ValueNotifier<int> _geoRev = ValueNotifier(0);
+  final ValueNotifier<Rect> _panelRect = ValueNotifier(Rect.zero);
+
+  _PanelGeo _geoNow() => _PanelGeo.lerp(_from, _to ?? _PanelGeo.empty, _t.value);
+
+  /// Solves the layout for the open category (or the browse layout without one). The placement (bottom / side) is
+  /// chosen per category from its tallest control, so moving between its parameters never flips it; it is
+  /// re-evaluated when the photo, the screen size, the category or the hand side changes, never during a drag.
+  _PanelGeo _targetGeo() {
+    if (_plan.mode != FoldMode.none) return _foldGeo(_plan);
+    final e = _env!;
+    final w = wm.focused;
+    final dockH = padDockH(e.textScale);
+    final kb = e.keyboard > 0;
+    final size = kb ? Size(e.size.width, e.size.height - e.keyboard) : e.size;
+    final dockBottom = kb ? 8.0 : e.dockBottom;
+    final dockTop = size.height - dockBottom - dockH;
+    final full = Rect.fromLTWH(0, 0, e.size.width, e.size.height);
+    if (w == null) {
+      return _PanelGeo(
+        region: full,
+        panel: Rect.fromLTWH(e.marginL, dockTop - 8, e.size.width - e.marginL - e.marginR, 0),
+        dock: Rect.fromLTWH(e.marginL, dockTop, e.size.width - e.marginL - e.marginR, dockH),
+        place: PanelPlace.bottom,
+        open: false,
+        group: null,
+        collapsed: false,
+      );
+    }
+    final regionTop = e.topBarBottom + 8;
+    final aspect = _frameRatio(ph, false);
+    final trailing = wm.side == Hand.right;
+    final sw = sidePaneWidth(size.width);
+    PanelLayout solve(PanelNeeds n, {PanelPlace? force}) => solvePanelLayout(
+          size: size,
+          regionTop: regionTop,
+          paneTop: e.pad.top + 8,
+          dockH: dockH,
+          dockBottom: dockBottom,
+          aspect: aspect,
+          needBottom: n.bottom,
+          needSide: n.side,
+          needSideMin: n.sideMin,
+          growBottom: n.growBottom,
+          growSide: n.growSide,
+          growMin: n.growMin,
+          trailing: trailing,
+          photoInsetH: e.photoPad.horizontal / 2,
+          margin: e.marginL,
+          force: force,
+          // beside the pane the top bar is a vertical rail on the photo column's outer edge: the photo takes the full height
+          sideTop: e.pad.top + 8,
+          sideLead: (trailing ? e.marginL : e.marginR) + kTopRailW + 8,
+        );
+    // The panel is as tall as its category needs and never changes height within it; the placement (bottom / side) is
+    // decided per category, screen, photo and hand side, never during a drag.
+    final region = dockTop - 8 - regionTop;
+    // 局部's header lines under the title (the area chips, and the 光线 / 颜色 / 质地 switch where it has no room beside them): sized for the width
+    // of the panel where it stands now (the placement is decided per category and screen, above), and the header builds with the same width,
+    // so the panel height and the header agree
+    var localHeaderExtra = 0.0;
+    if (w.group == EGroup.local) {
+      final panelW = _place == PanelPlace.side ? sw - e.marginL : math.min(size.width - 2 * e.marginL, kPanelMaxW);
+      final inner = panelW - 2 * Sp.l;
+      ctl.local.headerInnerW = inner;
+      localHeaderExtra = LocalHeader.belowLinesFor(ctl.local, inner, e.textScale) * kHeaderH;
+    }
+    PanelNeeds needsFor({required bool collapsed, required bool itemised, double? bodyNeed, bool shortBody = false}) => panelNeeds(
+        screenW: size.width, paneW: sw - e.marginL, screenH: e.size.height, region: region, photoW: size.width - e.photoPad.horizontal, aspect: aspect,
+        textScale: e.textScale, collapsed: collapsed, itemised: itemised, headerExtra: localHeaderExtra, bodyNeed: bodyNeed, shortBody: shortBody);
+    // heights follow the content of the layer (guidelines 15.1-7); a change between layers is animated by _retarget
+    final bodyW = math.min(size.width - 2 * e.marginL, kPanelMaxW) - 2 * Sp.m;
+    final localFlat = w.group == EGroup.local && !ctl.itemised;
+    final portraitNeed = localFlat ? portraitBodyNeed(ctl.local, bodyW, e.textScale) : null;
+    // the action card is as tall as its tiles, hung under the chips: no empty band where the pad was
+    final actionsNeed = localFlat && portraitNeed == null ? actionsBodyNeed(ctl.local, bodyW, TextScaler.linear(e.textScale)) : null;
+    // the shape card shows all three of its groups when the window has the room (its own scroll is for the rest)
+    final cardNeed = localFlat && portraitNeed == null && actionsNeed == null ? shapeCardBodyNeed(ctl.local, bodyW, TextScaler.linear(e.textScale)) : null;
+    PanelNeeds needs() => needsFor(
+        collapsed: w.collapsed,
+        itemised: ctl.itemised && (PadCatX.ofGroup(w.group) != null || w.group == EGroup.local),
+        // the portrait chips are shorter than a pad: the panel is as tall as they are, no empty band under them
+        bodyNeed: portraitNeed ?? actionsNeed ?? cardNeed,
+        shortBody: actionsNeed != null);
+    final key = '${w.group.name}|${size.width.round()}x${size.height.round()}|${aspect.toStringAsFixed(3)}|$trailing|$id';
+    if (key != _placeKey && !ctl.dragging.value) {
+      _placeKey = key;
+      _place = solve(needsFor(collapsed: false, itemised: false)).place;
+    }
+    final l = solve(needs(), force: _place);
+    // a wide screen (the unfolded inner screen, a tablet) does not stretch the panel into a long strip
+    var panel = l.panel;
+    if (l.place == PanelPlace.bottom && panel.width > kPanelMaxW) panel = Rect.fromCenter(center: panel.center, width: kPanelMaxW, height: panel.height);
+    // 局部: the tool strip (brush, ranges, 点选, 点一下祛斑, the parts) has a line under the photo while a tool that uses it is showing:
+    // the region ends above it, the strip never lies over the photo, and with no tool the photo gets the line back (animated)
+    var photoRegion = l.photoRegion;
+    // a window too low for photo + panel (flip cover, wide-fold cover): the photo keeps a minimum visible height and the panel gives
+    // way (its body shrinks / scrolls), so the panel never reaches up under the top bar or over the photo
+    if (l.place == PanelPlace.bottom && !w.collapsed) {
+      final regionBottom = dockTop - 8;
+      // 分项 is the precise layer and takes what the window has: only the top bar stays clear of it, no photo minimum
+      final maxH = ctl.itemised ? regionBottom - regionTop : regionBottom - regionTop - 8 - kMinPhotoH;
+      final minH = panelCollapsedH(e.textScale) + (w.group == EGroup.local ? kHeaderH : 0);
+      if (panel.height > maxH && panel.height > minH) {
+        final h = math.min(panel.height, math.max(maxH, minH));
+        panel = Rect.fromLTWH(panel.left, regionBottom - h, panel.width, h);
+        photoRegion = Rect.fromLTRB(photoRegion.left, regionTop, photoRegion.right, math.max(regionTop, panel.top - 8));
+      }
+    }
+    if (w.group == EGroup.local && localToolsShown(ctl)) photoRegion = Rect.fromLTRB(photoRegion.left, photoRegion.top, photoRegion.right, math.max(photoRegion.top, photoRegion.bottom - toolStripH(photoRegion.width)));
+    return _PanelGeo(
+        region: photoRegion,
+        panel: panel,
+        dock: l.dock,
+        place: l.place,
+        open: true,
+        group: w.group,
+        collapsed: w.collapsed);
+  }
+
+  /// The fold layouts: the photo region from the plan (the workbench, the column and the cluster are their own widgets); below the fold the
+  /// ordinary panel and dock are laid into the area under it.
+  _PanelGeo _foldGeo(FoldPlan p) {
+    final e = _env!;
+    final w = wm.focused;
+    var region = p.photo;
+    var panel = Rect.zero;
+    // the dock keeps its phone place in every layout (not drawn in the workbench and the column), so the geometry never animates it from nothing
+    final dockH = padDockH(e.textScale);
+    final dockTop = e.size.height - e.dockBottom - dockH;
+    final dock = Rect.fromLTWH(e.marginL, dockTop, e.size.width - e.marginL - e.marginR, dockH);
+    if (p.mode == FoldMode.half) {
+      final cw = math.min(p.controls.width - e.marginL - e.marginR, kPanelMaxW);
+      final left = p.controls.left + (p.controls.width - cw) / 2;
+      panel = Rect.fromLTWH(left, p.controls.top, cw, math.max(0.0, dockTop - 8 - p.controls.top));
+      ctl.local.headerInnerW = cw - 2 * Sp.l;
+    }
+    // 局部's tool strip hangs under the photo, as on the phone
+    if (w?.group == EGroup.local && localToolsShown(ctl)) region = Rect.fromLTRB(region.left, region.top, region.right, math.max(region.top, region.bottom - toolStripH(region.width)));
+    return _PanelGeo(region: region, panel: panel, dock: dock, place: PanelPlace.bottom, open: w != null, group: w?.group, collapsed: false);
+  }
+
+  /// The grip moved the cluster by [dy] along the edge.
+  void _slideCluster(double dy) {
+    final pr = _photoRect();
+    if (pr.isEmpty) return;
+    final (lo, hi) = BallGeo.range(pr);
+    if (hi > lo) _ballT.value = (_ballT.value + dy / (hi - lo)).clamp(0.0, 1.0);
+  }
+
+  /// The grip was let go at [gx]: past the middle of the photo the cluster changes sides.
+  void _dropCluster(double gx) => _setHand(gx < _photoRect().center.dx ? Hand.left : Hand.right);
+
+  /// A hand side chosen by hand (the grip past the middle, the column's button): kept for the session and the next editor; the passive
+  /// inference stops moving it.
+  void _setHand(Hand side) {
+    ctl.handPinned = true;
+    if (side == wm.side) return;
+    wm.setSide(side, manual: true);
+    final s = app.settings;
+    s.handSide = side == Hand.left ? 0 : 1;
+    if (s.handedness != 0) s.handedness = side == Hand.left ? 1 : 2;
+    app.updateSettings((_) {});
+  }
+
+  /// What the fold layout was computed from: the page body is not rebuilt by the panel's own notifications, so a change here rebuilds it.
+  String _foldSig = '';
+
+  String _foldSigNow() {
+    final g = wm.focused?.group;
+    final lines = _plan.mode == FoldMode.bench && g == EGroup.local && _env != null ? foldHeaderLines(ctl, _plan.info.width - 2 * Sp.l, _env!.textScale) : 0;
+    return '${wm.side.name}|${g?.name}|$lines|${_frameRatio(ph, false).toStringAsFixed(3)}';
+  }
+
+  void _retarget() {
+    if (!mounted || _env == null) return;
+    if (_foldSigNow() != _foldSig) setState(() {});
+    final next = _targetGeo();
+    if (next == _to) return;
+    _from = _to == null ? next : _geoNow();
+    _to = next;
+    _t.jumpTo(0);
+    _t.animateTo(1, spring: SpringTier.medium.opacity);
+    _panelRect.value = _geoNow().panel;
+    _geoRev.value++;
+  }
+
+  /// Insets that fit the photo view into [_PanelGeo.region]; the view itself keeps its symmetric system insets
+  /// (its zoom maths centres the frame), so the rest is applied as padding around it.
+  EdgeInsets _regionInset() {
+    final e = _env;
+    if (e == null) return EdgeInsets.zero;
+    final r = _geoNow().region, b = e.photoPad;
+    return EdgeInsets.fromLTRB(
+      math.max(0.0, r.left - b.left),
+      math.max(0.0, r.top - b.top),
+      math.max(0.0, e.size.width - r.right - b.right),
+      math.max(0.0, e.size.height - r.bottom - b.bottom),
+    );
   }
 
   // ------------------------------------------------------------ navigation
@@ -112,45 +476,23 @@ class _EditorPageState extends State<EditorPage> {
     if (list.isEmpty) return;
     var i = list.indexWhere((p) => p.id == id);
     if (i < 0) i = 0;
-    final next = list[(i + delta) % list.length < 0 ? 0 : (i + delta + list.length) % list.length];
+    final next = list[(i + delta + list.length) % list.length];
+    _switchTo(next, announce: '${(i + delta + list.length) % list.length + 1} / ${list.length}');
+  }
+
+  void _switchTo(Photo next, {String? announce}) {
     final prev = ph;
     Future.microtask(() => app.commitEdit(prev));
-    setState(() {
-      id = next.id;
-      compare = false;
-      hold = false;
-    });
+    zoom.reset();
+    ctl.compare.value = false;
+    setState(() => id = next.id);
+    ctl.local.photoChanged();
     engine.attach(next, neighbors: _neighborsOf(next.id));
-    if (_styleVisible) engine.refreshTiles();
-  }
-
-  void _setGroup(EGroup g) {
-    setState(() => group = g);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      final ctx = tabKeys[g]!.currentContext;
-      final strip = stripKey.currentContext;
-      if (ctx == null || strip == null || !tabScroll.hasClients) return;
-      final box = ctx.findRenderObject() as RenderBox;
-      final stripBox = strip.findRenderObject() as RenderBox;
-      final left = box.localToGlobal(Offset.zero, ancestor: stripBox).dx;
-      final to = (tabScroll.offset + left + box.size.width / 2 - stripBox.size.width / 2)
-          .clamp(0.0, tabScroll.position.maxScrollExtent);
-      tabScroll.animateTo(to, duration: const Duration(milliseconds: 200), curve: Curves.ease);
-    });
-    if (g == EGroup.style) engine.refreshTiles();
-  }
-
-  void _jump(EGroup g, bool large) {
-    if (large) {
-      setState(() => expanded.add(g));
-    } else {
-      _setGroup(g);
-    }
+    ctl.edits.value++;
+    if (announce != null) ctl.showText(announce);
   }
 
   // ------------------------------------------------------------ derived data
-
-  bool get _showOriginal => compare || hold;
 
   Analysis _analysis(Photo p, bool original) {
     if (engine.live) {
@@ -170,10 +512,12 @@ class _EditorPageState extends State<EditorPage> {
 
   double _frameRatio(Photo p, bool original) {
     if (engine.live) {
+      final ga = original ? null : engine.gpuAspect;
+      if (ga != null) return ga;
       final img = original ? (engine.original ?? engine.image) : engine.image;
       if (img != null) return img.width / img.height;
-      final ph = engine.placeholder;
-      if (ph != null && p.ratio == null) return ph.width / ph.height;
+      final pl = engine.placeholder;
+      if (pl != null && p.ratio == null) return pl.width / pl.height;
     }
     final pr = _photoRatio(p);
     if (original) return pr;
@@ -186,22 +530,31 @@ class _EditorPageState extends State<EditorPage> {
     return (e.rot ~/ 90).isOdd ? 1 / pr : pr;
   }
 
-  // ------------------------------------------------------------ photo frame
+  /// The photo's picture; on a live photo the placeholder -> engine frame swap is a short cross-fade.
+  Widget _art(Photo p, bool original) {
+    final inner = _artNow(p, original);
+    if (!engine.live) return inner;
+    final real = original || engine.image != null || engine.gpuTextureId != null;
+    return OpenTiming.legacy ? inner : ArtCrossFade(real: real, child: inner);
+  }
 
-  Widget _art(Photo p, bool original, double frameRatio) {
+  Widget _artNow(Photo p, bool original) {
     if (engine.live) {
+      final tex = original ? null : engine.gpuTextureId; // zero-copy texture (stage d) while it is live
+      if (tex != null) return Texture(textureId: tex, filterQuality: FilterQuality.medium);
       final img = original ? (engine.original ?? engine.image) : engine.image;
       if (img != null) return RawImage(image: img, fit: BoxFit.cover);
-      // A developed photo already has its processed JPEG; otherwise the camera's embedded one.
       final pl = engine.placeholder;
-      if (pl != null && !(p.status == PhotoStatus.done && p.previewPath != null)) {
+      if (pl != null && (engine.placeholderDeveloped || !(p.status == PhotoStatus.done && p.previewPath != null))) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => OpenTiming.mark('first_pixels', extra: engine.placeholderDeveloped ? 'developed_1280' : 'embedded'));
         return RawImage(image: pl, fit: BoxFit.cover);
       }
-      return PhotoArt(p);
+      // the grid's own 400 px decode (same image-cache entry): on screen at once, sharper placeholder follows
+      return PhotoArt(p, cacheWidth: OpenTiming.legacy ? null : 400, onShown: () => OpenTiming.mark('first_pixels', extra: 'thumbnail'));
     }
     final pr = _photoRatio(p);
     final e = p.edit;
-    Widget art = PhotoArt(p, demoEdit: p.demo != null ? DemoEdit.of(app, p) : null, original: original);
+    final Widget art = PhotoArt(p, demoEdit: p.demo != null ? DemoEdit.of(app, p) : null, original: original);
     Widget inner = SizedBox(width: pr * 100, height: 100, child: art);
     if (!original) {
       if ((e.rot ~/ 90) % 2 == 1) inner = RotatedBox(quarterTurns: e.rot ~/ 90, child: inner);
@@ -209,71 +562,10 @@ class _EditorPageState extends State<EditorPage> {
       if (e.flip) inner = Transform.flip(flipX: true, child: inner);
       final s = e.value('straighten');
       if (s != 0) {
-        inner = Transform.rotate(
-            angle: s * math.pi / 180, child: Transform.scale(scale: 1 + s.abs() / 45 * 0.7, child: inner));
+        inner = Transform.rotate(angle: s * math.pi / 180, child: Transform.scale(scale: 1 + s.abs() / 45 * 0.7, child: inner));
       }
     }
     return FittedBox(fit: BoxFit.cover, clipBehavior: Clip.hardEdge, child: inner);
-  }
-
-  Widget _frame(Photo p, bool original, double pad, {bool grid = false}) {
-    return Padding(
-      padding: EdgeInsets.all(pad),
-      child: LayoutBuilder(builder: (context, cons) {
-        final r = _frameRatio(p, original);
-        var w = cons.maxWidth, h = w / r;
-        if (h > cons.maxHeight) {
-          h = cons.maxHeight;
-          w = h * r;
-        }
-        if (w <= 0 || h <= 0) return const SizedBox.shrink();
-        return Center(
-          child: SizedBox(
-            width: w,
-            height: h,
-            child: Stack(fit: StackFit.expand, children: [
-              ClipRect(child: _art(p, original, r)),
-              if (grid && !original) const IgnorePointer(child: CustomPaint(painter: _ThirdsPainter())),
-            ]),
-          ),
-        );
-      }),
-    );
-  }
-
-  // ------------------------------------------------------------ gestures
-
-  Widget _gestureLayer({required Widget child, bool holdEnabled = true}) {
-    return Listener(
-      onPointerDown: (_) {
-        holdFired = false;
-        if (!holdEnabled) return;
-        holdTimer?.cancel();
-        holdTimer = Timer(const Duration(milliseconds: 220), () {
-          if (!mounted) return;
-          holdFired = true;
-          setState(() => hold = true);
-        });
-      },
-      onPointerUp: (_) => _endHold(),
-      onPointerCancel: (_) => _endHold(),
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: () {
-          if (holdFired) {
-            holdFired = false;
-            return;
-          }
-          setState(() => focus = !focus);
-        },
-        child: child,
-      ),
-    );
-  }
-
-  void _endHold() {
-    holdTimer?.cancel();
-    if (hold) setState(() => hold = false);
   }
 
   // ------------------------------------------------------------ build
@@ -282,332 +574,372 @@ class _EditorPageState extends State<EditorPage> {
   Widget build(BuildContext context) {
     final c = context.c;
     return Scaffold(
-      backgroundColor: c.bg,
+      backgroundColor: c.stage,
       resizeToAvoidBottomInset: false,
-      body: PopScope(
-        canPop: !(focus || menuOpen),
-        onPopInvokedWithResult: (didPop, _) {
-          if (didPop) return;
-          setState(() {
+      body: ListenableBuilder(
+        listenable: Listenable.merge([wm, zoom, ctl.immersive, ctl.editingRow, ctl.edits, ctl.local]),
+        builder: (context, child) => PopScope(
+          canPop: !menuOpen && ctl.canPop,
+          onPopInvokedWithResult: (didPop, _) {
+            if (didPop) return;
             if (menuOpen) {
-              menuOpen = false;
-            } else {
-              focus = false;
+              setState(() => menuOpen = false);
+            } else if (!ctl.handleBack()) {
+              Navigator.of(context).pop(); // canPop was stale: nothing transient is open, so back leaves
             }
-          });
-        },
-        child: LayoutBuilder(builder: (context, cons) {
-          final large = cons.maxWidth >= 600;
-          return large ? _largeBody(cons) : _phoneBody(cons);
-        }),
+          },
+          child: child!,
+        ),
+        child: LayoutBuilder(builder: (context, cons) => _body(context, cons)),
       ),
     );
   }
 
-  EditorCtx _ctx(bool large) => EditorCtx(
-        app: app,
-        photo: ph,
-        engine: engine,
-        large: large,
-        analysis: _analysis(ph, _showOriginal),
-        ui: ui,
-        jump: (g) => _jump(g, large),
-        rebuild: _rebuild,
-      );
-
-  // ------------------------------------------------------------ phone
-
-  Widget _phoneBody(BoxConstraints cons) {
-    final c = context.c;
+  Widget _body(BuildContext context, BoxConstraints cons) {
     final mq = MediaQuery.of(context);
-    final H = cons.maxHeight;
-    final topH = mq.padding.top + 48;
-    final small = H * 0.45, big = H * 0.62;
-    final target = focus ? 0.0 : (dragH ?? (largeSheet ? big : small));
-    final p = ph;
-    final list = app.editable;
-    final idx = math.max(0, list.indexWhere((e) => e.id == id));
-    return TweenAnimationBuilder<double>(
-      tween: Tween(end: target),
-      duration: dragging ? Duration.zero : const Duration(milliseconds: 200),
-      curve: Curves.ease,
-      builder: (context, sheetH, _) {
-        final stageTop = focus ? 0.0 : topH;
-        final stageH = math.max(60.0, H - stageTop - sheetH);
-        final showArrows = stageH >= 150 && !focus;
-        return Stack(children: [
-          Positioned(
-            left: 0,
-            right: 0,
-            top: stageTop,
-            height: stageH,
-            child: ColoredBox(
-              color: focus ? c.focusStage : c.stage,
-              child: Stack(children: [
-                Positioned.fill(
-                  child: Semantics(
-                    label: '照片。按住查看原片，轻点进入或退出全屏',
-                    child: _gestureLayer(child: _frame(p, _showOriginal, 12, grid: group == EGroup.crop)),
-                  ),
-                ),
-                if (_showOriginal) Positioned(top: 12, left: 0, right: 0, child: Center(child: _originalPill())),
-                if (engine.previewOnly && !_showOriginal)
-                  Positioned(top: 12, left: 0, right: 0, child: Center(child: _previewPill())),
-                if (!focus)
-                  Positioned(
-                    right: 16,
-                    bottom: 16,
-                    child: Semantics(
-                      button: true,
-                      toggled: compare,
-                      label: '对比',
-                      excludeSemantics: true,
-                      child: GestureDetector(
-                        key: const ValueKey('compare-toggle'),
-                        onTap: () => setState(() => compare = !compare),
-                        child: Container(
-                          width: 48,
-                          height: 48,
-                          decoration: BoxDecoration(color: compare ? c.accentBtn : Fx.overlay45, shape: BoxShape.circle),
-                          alignment: Alignment.center,
-                          child: const DIcon(DI.compare, size: 24, color: Colors.white),
-                        ),
-                      ),
-                    ),
-                  ),
-                if (!focus)
-                  Positioned(
-                    left: 8,
-                    bottom: 16,
-                    child: Container(
-                      decoration: BoxDecoration(color: Fx.overlay45, borderRadius: BorderRadius.circular(24)),
-                      child: Row(mainAxisSize: MainAxisSize.min, children: [
-                        _undoButton(color: Colors.white),
-                        _redoButton(color: Colors.white),
-                      ]),
-                    ),
-                  ),
-                if (showArrows) ...[
-                  Positioned(left: 8, top: stageH / 2 - 24, child: _circleNav(DI.back, '上一张', () => _go(-1), 'prev-photo')),
-                  Positioned(right: 8, top: stageH / 2 - 24, child: _circleNav(DI.forward, '下一张', () => _go(1), 'next-photo')),
-                ],
-              ]),
+    final size = Size(cons.maxWidth, cons.maxHeight);
+    final textScale = mq.textScaler.scale(15) / 15;
+    ctl.hand.screenWidth = size.width;
+    ctl.exploring = mq.accessibleNavigation;
+    final pad = mq.padding;
+    final gi = mq.systemGestureInsets;
+    final marginL = math.max(12.0, gi.left), marginR = math.max(12.0, gi.right);
+    final topBarTop = pad.top + 8;
+    final topBarBottom = topBarTop + 48;
+    // the system gesture / navigation zone counts as well as the reported inset (some devices report one without the other): the
+    // dock and the controls above it never lie where the system takes the touch (guidelines 15.6)
+    final dockBottom = math.max(math.max(pad.bottom, gi.bottom), 16.0) + 8;
+    final dockTop = size.height - dockBottom - padDockH(textScale);
+    final keyboard = mq.viewInsets.bottom;
+    ctl.availableHeight = size.height - pad.vertical;
+    ctl.readoutArea = Rect.fromLTWH(size.width / 2 - 130, topBarBottom + 8, 260, 96);
+    // the fold layouts (docs/design/foldables.md): chosen by window size class and posture, never by device model
+    final crease = creaseOf(mq.displayFeatures, size);
+    final grp = wm.focused?.group;
+    final realAspect = _frameRatio(ph, false);
+    if (grp != EGroup.crop) {
+      _lastPortrait = realAspect < 1;
+      _lastPortraitKnown = true;
+    }
+    // while cropping the photo's orientation is the one it had: choosing a ratio does not turn the layout over
+    final modeAspect = grp == EGroup.crop && _lastPortraitKnown ? (_lastPortrait ? 0.75 : 1.5) : realAspect;
+    final foldBottom = math.max(math.max(pad.bottom, gi.bottom), 8.0);
+    final mode = foldModeOf(size, crease, modeAspect);
+    FoldPlan plan({double extra = 0}) => FoldPlan.compute(mode: mode, size: size, pad: pad, bottomInset: foldBottom, crease: crease, aspect: realAspect, hand: wm.side, textScale: textScale, benchExtra: extra);
+    var fp = plan();
+    if (mode == FoldMode.bench && grp == EGroup.local) {
+      final lines = foldHeaderLines(ctl, fp.info.width - 2 * Sp.l, textScale);
+      if (lines > 0) fp = plan(extra: lines * kHeaderH);
+    }
+    _plan = fp;
+    ctl.controlsHome = mode != FoldMode.none;
+    final fold = mode != FoldMode.none;
+    // in the fold layouts the photo's region already excludes the system insets: the zoom view needs none of its own
+    final photoPad = fold ? EdgeInsets.zero : EdgeInsets.symmetric(vertical: math.max(pad.top, pad.bottom), horizontal: math.max(pad.left, pad.right));
+    final c = context.c;
+    // The controls are always the panel (docked under the photo or as a side pane, whichever leaves the larger photo).
+    ctl.docked = true;
+    _env = _Env(size, pad, marginL, marginR, topBarBottom, dockBottom, keyboard, textScale, photoPad);
+    _foldSig = _foldSigNow();
+    if (_to == null) {
+      _to = _targetGeo();
+      _from = _to!;
+      _panelRect.value = _to!.panel;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) => _retarget());
+    final wide = size.width >= 600 && !fold;
+    if (fold) WidgetsBinding.instance.addPostFrameCallback((_) { if (mounted && _plan.mode != FoldMode.none) foldSync(ctl); });
+
+    return Stack(children: [
+      // 0 photo + the single gesture surface
+      Positioned.fill(
+        child: EditorGestureSurface(
+          sink: ctl,
+          child: ColoredBox(
+            color: c.stage,
+            child: Semantics(
+              label: '照片。双指缩放，双击放大，按住查看原片',
+              customSemanticsActions: {
+                const CustomSemanticsAction(label: '显示原片 / 恢复成片'): ctl.toggleCompareA11y,
+                const CustomSemanticsAction(label: '放大 / 适合'): () => ctl.doubleTap(size.width / 2, size.height / 2),
+              },
+              child: _photoStage(),
             ),
           ),
-          if (!focus)
-            Positioned(left: 0, right: 0, top: 0, height: topH, child: _phoneTopBar(p, idx + 1, list.length, topH)),
-          Positioned(left: 0, right: 0, bottom: 0, height: sheetH, child: sheetH <= 0.5 ? const SizedBox.shrink() : _sheet(H, small, big, mq.padding.bottom)),
-          ToastLayer(app: app, bottom: (focus ? mq.padding.bottom : sheetH) + 12),
-          if (menuOpen) _menu(topH, 224),
-        ]);
+        ),
+      ),
+      // 局部: the tool strip on its reserved line under the photo
+      AnimatedBuilder(
+        animation: _t,
+        builder: (context, _) {
+          final g = _geoNow();
+          if (g.group != EGroup.local || !localToolsShown(ctl)) return const SizedBox.shrink();
+          final r = g.region;
+          // photo and strip are one group: the strip hangs directly under the photo's lower edge (the photo is centred in the region
+          // that already excludes the strip's line, so the group is centred); a second line grows upward from the line's bottom
+          final pr = _photoRect();
+          final photoBottom = pr.isEmpty ? r.bottom : pr.bottom;
+          return Positioned(left: r.left + 8, width: math.max(0.0, r.width - 16), top: photoBottom + toolStripH(r.width) - 2 * kHit, height: 2 * kHit, child: LocalToolStrip(ctl: ctl));
+        },
+      ),
+      // browse-mode filmstrip on wide screens
+      if (wide) _filmstrip(bottom: dockBottom + padDockH(textScale) + 12, left: marginL, right: marginR),
+      // 1 the control panel: under the photo or beside it
+      ListenableBuilder(
+        listenable: Listenable.merge([wm, ctl.edits, _geoRev]),
+        builder: (context, _) {
+          // everything the panel shows comes from the same snapshot as its size, so a frame never mixes old and new
+          final to = _to!;
+          return DockedPanelHost(
+            controller: ctl,
+            rect: _panelRect,
+            contentSize: to.panel.size,
+            group: to.group,
+            collapsed: to.collapsed,
+            side: to.place == PanelPlace.side,
+          );
+        },
+      ),
+      // the workbench under a landscape photo, the column beside a portrait one
+      if (fp.mode == FoldMode.bench) FoldBench(ctl: ctl, plan: fp, textScale: textScale),
+      if (fp.mode == FoldMode.column) FoldColumn(ctl: ctl, plan: fp, textScale: textScale, hand: wm.side, onSwap: () => _setHand(otherHand(wm.side))),
+      // the one-thumb cluster: over the photo only
+      if (fp.mode == FoldMode.bench)
+        AnimatedBuilder(
+          animation: Listenable.merge([_t, _ballT, wm]),
+          builder: (context, _) {
+            final pr = _photoRect();
+            if (pr.isEmpty) return const SizedBox.shrink();
+            return Positioned.fill(child: FoldCluster(ctl: ctl, geo: BallGeo.of(pr, wm.side, _ballT.value), onSlide: _slideCluster, onDrop: _dropCluster));
+          },
+        ),
+      // 2 readout: counters and the original pill; for a 2D value driven by the photo, the live readout too
+      ListenableBuilder(
+        listenable: ctl.readout,
+        builder: (context, _) {
+          final show = ctl.readout.compare || ctl.readout.name.isNotEmpty;
+          return Positioned(
+            left: 0,
+            right: 0,
+            top: fold ? _photoRect().top + 8 : topBarBottom + 8,
+            child: Center(
+              child: Visibility(
+                visible: show,
+                maintainState: true,
+                maintainAnimation: true,
+                child: ReadoutOverlay(controller: ctl),
+              ),
+            ),
+          );
+        },
+      ),
+      ListenableBuilder(
+        listenable: engine,
+        // one position in every layout: the photo's top leading corner, inside the photo
+        builder: (context, _) => engine.previewOnly
+            ? AnimatedBuilder(
+                animation: _t,
+                builder: (context, _) {
+                  final ph = _photoRect();
+                  return Positioned(left: ph.left + 8, top: ph.top + 8, child: _previewPill());
+                },
+              )
+            : const SizedBox.shrink(),
+      ),
+      // 3 top bar and dock (hidden in immersive mode)
+      ValueListenableBuilder<bool>(
+        valueListenable: ctl.immersive,
+        builder: (context, imm, _) => IgnorePointer(
+          ignoring: imm,
+          child: AnimatedOpacity(
+            opacity: imm ? 0 : 1,
+            duration: const Duration(milliseconds: 150),
+            child: Stack(children: [
+              // beside the photo the top bar keeps to the photo's column
+              ListenableBuilder(
+                listenable: _geoRev,
+                builder: (context, _) {
+                  final to = _to!;
+                  if (fold) {
+                    // back and the rest float on the photo's corners: no separate top bar
+                    return AnimatedBuilder(
+                      animation: _t,
+                      builder: (context, _) {
+                        final pr = _photoRect();
+                        return Positioned(top: pr.top + 8, left: pr.left + 8, width: math.max(0.0, pr.width - 16), child: EditorTopBar(app: app, photoId: () => id, onBack: () => Navigator.of(context).maybePop(), onMore: _toggleMenu));
+                      },
+                    );
+                  }
+                  final sideOpen = to.open && to.place == PanelPlace.side;
+                  final bar = EditorTopBar(app: app, photoId: () => id, onBack: () => Navigator.of(context).maybePop(), onMore: _toggleMenu, vertical: sideOpen);
+                  if (sideOpen) {
+                    // a rail on the photo column's outer edge (the pane is on the other side): the photo keeps the full height
+                    final paneLeading = to.panel.center.dx < size.width / 2;
+                    return Positioned(top: topBarTop, left: paneLeading ? null : marginL, right: paneLeading ? marginR : null, child: bar);
+                  }
+                  return Positioned(top: topBarTop, left: marginL, right: marginR, child: bar);
+                },
+              ),
+              if (fp.mode == FoldMode.none || fp.mode == FoldMode.half)
+                AnimatedBuilder(
+                animation: _t,
+                builder: (context, _) => Positioned.fromRect(
+                  rect: _geoNow().dock,
+                  child: Align(alignment: Alignment.center, child: PadDock(ctl: ctl)),
+                ),
+              ),
+            ]),
+          ),
+        ),
+      ),
+      // on the photo, just above its lower edge: never over the pad, the dock or the join of photo and panel
+      AnimatedBuilder(
+        animation: _t,
+        builder: (context, _) => ToastLayer(app: app, bottom: size.height - _geoNow().region.bottom + 8, maxWidth: 480),
+      ),
+            HoldPopupLayer(ctl: ctl, dockTop: dockTop, screenW: size.width),
+      if (menuOpen) _menu(size, fold && fp.mode != FoldMode.half ? Rect.fromLTRB(_photoRect().left, _photoRect().bottom, _photoRect().right - 8, _photoRect().bottom) : _geoNow().dock, const []),
+    ]);
+  }
+
+  /// The photo at fit zoom inside the animated photo region.
+  Rect _photoRect() {
+    var r = _geoNow().region;
+    // the zoom view keeps the symmetric system insets of the stage (photoPad): where the region reaches into them the photo is fitted in
+    // less (the side pane on the unfolded inner screen: ~24 dp less at the bottom); the tool strip and the preview pill follow the real photo
+    final e = _env;
+    if (e != null) {
+      final b = e.photoPad;
+      r = Rect.fromLTRB(math.max(r.left, b.left), math.max(r.top, b.top), math.min(r.right, e.size.width - b.right), math.min(r.bottom, e.size.height - b.bottom));
+    }
+    if (r.isEmpty) return Rect.zero;
+    final a = _frameRatio(ph, false);
+    final h = math.min(r.width / a, r.height);
+    return Rect.fromCenter(center: r.center, width: h * a, height: h);
+  }
+
+  /// Progress hint while the placeholder is still on screen: only appears after [hintDelay] (a quick open
+  /// never shows it), a spinner without words (guidelines 10.13), fixed in the photo's top leading corner.
+  Widget _previewPill() => OpenTiming.legacy ? const DelayedBusy(key: ValueKey('preview-busy'), delay: Duration.zero) : const DelayedBusy(key: ValueKey('preview-busy'));
+
+  Widget _photoStage() {
+    return ListenableBuilder(
+      listenable: Listenable.merge([engine, ctl.compare, ctl.edits, wm, _t, _geoRev]),
+      builder: (context, _) {
+        final p = ph;
+        PerfProbe.count('photoStage');
+        final original = ctl.compare.value;
+        final focusGroup = wm.focused?.group;
+        final showGrid = focusGroup == EGroup.crop && !original;
+        final fine = showGrid && ctl.dragging.value;
+        final aspect = _frameRatio(p, original);
+        if ((aspect - _lastAspect).abs() > 1e-3) {
+          _lastAspect = aspect;
+          WidgetsBinding.instance.addPostFrameCallback((_) => _retarget());
+        }
+        return Padding(
+          padding: _regionInset(),
+          child: ZoomView(
+          key: const ValueKey('zoom-stage'),
+          controller: zoom,
+          aspect: aspect,
+          padding: _env?.photoPad ?? const EdgeInsets.all(12),
+          onViewport: _onViewport,
+          builder: (context, frame) {
+            final showDetail = !original && engine.live && engine.detail != null && engine.detailRect != null;
+            final r = engine.detailRect;
+            return Stack(fit: StackFit.expand, children: [
+              ClipRect(child: _art(p, original)),
+              if (showDetail)
+                Positioned(
+                  left: r!.left * frame.width,
+                  top: r.top * frame.height,
+                  width: r.width * frame.width,
+                  height: r.height * frame.height,
+                  child: RawImage(image: engine.detail, fit: BoxFit.fill, filterQuality: FilterQuality.medium),
+                ),
+              if (showGrid) IgnorePointer(child: CustomPaint(painter: _ThirdsPainter(fine ? 6 : 3))),
+              // 局部: the area's handles, painting and its red overlay, in the frame's own space (zoom / pan apply to it)
+              if (focusGroup == EGroup.local && !original) Positioned.fill(child: LocalPhotoLayer(lc: ctl.local, zoom: zoom)),
+            ]);
+          },
+        ),
+        );
       },
     );
   }
 
-  Widget _originalPill() => Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-        decoration: BoxDecoration(color: Fx.overlay55, borderRadius: BorderRadius.circular(14)),
-        child: Text('原片', key: const ValueKey('original-pill'), style: T.small(Colors.white, w: FontWeight.w500)),
-      );
+  // ------------------------------------------------------------ filmstrip (large, browse mode)
 
-  Widget _previewPill() => Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-        decoration: BoxDecoration(color: Fx.overlay55, borderRadius: BorderRadius.circular(14)),
-        child: Text('预览', key: const ValueKey('preview-pill'), style: T.small(Colors.white, w: FontWeight.w500)),
-      );
+  final ScrollController _filmScroll = ScrollController();
 
-  Widget _circleNav(DI icon, String label, VoidCallback onTap, String key) => Semantics(
-        button: true,
-        label: label,
-        excludeSemantics: true,
-        child: GestureDetector(
-          key: ValueKey(key),
-          onTap: onTap,
-          child: Container(
-            width: 48,
-            height: 48,
-            decoration: const BoxDecoration(color: Fx.overlay55, shape: BoxShape.circle),
-            alignment: Alignment.center,
-            child: DIcon(icon, size: 24, color: Colors.white),
-          ),
-        ),
-      );
-
-  Widget _doneButton() {
-    final c = context.c;
-    return Semantics(
-      button: true,
-      label: '完成',
-      excludeSemantics: true,
-      child: GestureDetector(
-        key: const ValueKey('done'),
-        onTap: () => Navigator.of(context).maybePop(),
-        child: SizedBox(
-          height: 48,
+  Widget _filmstrip({required double bottom, required double left, required double right}) {
+    return ListenableBuilder(
+      listenable: wm,
+      builder: (context, _) {
+        if (wm.adjustMode) return const SizedBox.shrink();
+        final c = context.c;
+        final list = app.editable;
+        final idx = list.indexWhere((e) => e.id == id);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!_filmScroll.hasClients || idx < 0) return;
+          final target = (idx * 62.0 - (_filmScroll.position.viewportDimension / 2 - 28)).clamp(0.0, _filmScroll.position.maxScrollExtent);
+          _filmScroll.animateTo(target, duration: const Duration(milliseconds: 200), curve: Curves.ease);
+        });
+        return Positioned(
+          left: left,
+          right: right,
+          bottom: bottom,
+          height: 64,
           child: Center(
-            child: Container(
-              height: 40,
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              alignment: Alignment.center,
-              decoration: BoxDecoration(color: c.accentBtn, borderRadius: BorderRadius.circular(20)),
-              child: Text('完成', style: T.body(Colors.white, w: FontWeight.w500)),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _undoButton({Color? color}) => DIconButton(DI.undo, color: color,
-      key: const ValueKey('toolbar-undo'), label: '撤销', onPressed: app.canUndo(id) ? () => app.undo(id) : null);
-  Widget _redoButton({Color? color}) => DIconButton(DI.redo, color: color,
-      key: const ValueKey('toolbar-redo'), label: '重做', onPressed: app.canRedo(id) ? () => app.redo(id) : null);
-
-  /// Undo / redo sit in the bar on large layouts; on the phone they float over the stage so the
-  /// title keeps its room.
-  List<Widget> _toolButtons({bool undoRedo = true}) => [
-        if (undoRedo) ...[_undoButton(), _redoButton()],
-        DIconButton(DI.share, key: const ValueKey('toolbar-share'), label: '分享', onPressed: () => openPublish(context, app, [id])),
-        DIconButton(DI.more, key: const ValueKey('toolbar-more'), label: '更多', onPressed: () => setState(() => menuOpen = !menuOpen)),
-      ];
-
-  Widget _phoneTopBar(Photo p, int n, int total, double topH) {
-    final c = context.c;
-    return Container(
-      color: c.bg,
-      padding: EdgeInsets.only(top: MediaQuery.paddingOf(context).top),
-      child: Row(children: [
-        DIconButton(DI.back, key: const ValueKey('toolbar-back'), label: '返回', onPressed: () => Navigator.of(context).maybePop()),
-        Expanded(
-          child: Column(mainAxisAlignment: MainAxisAlignment.center, crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(p.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: T.body(c.text, w: FontWeight.w500)),
-            Text('$n / $total${engine.previewOnly ? ' · 预览' : ''}', key: const ValueKey('counter'), style: T.mini(c.text2)),
-          ]),
-        ),
-        ..._toolButtons(undoRedo: false),
-        _doneButton(),
-        const SizedBox(width: 12),
-      ]),
-    );
-  }
-
-  Widget _sheet(double H, double small, double big, double bottomSafe) {
-    final c = context.c;
-    final x = _ctx(false);
-    return Container(
-      decoration: BoxDecoration(
-        color: c.surface,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(Rd.sheet)),
-        boxShadow: [BoxShadow(color: c.sep, offset: const Offset(0, -1)), const BoxShadow(color: Color(0x14000000), blurRadius: 16, offset: Offset(0, -4))],
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: Column(children: [
-        Semantics(
-          button: true,
-          label: largeSheet ? '缩小面板' : '放大面板',
-          excludeSemantics: true,
-          onTap: () => setState(() => largeSheet = !largeSheet),
-          child: GestureDetector(
-            key: const ValueKey('sheet-grabber'),
-            behavior: HitTestBehavior.opaque,
-            onTap: () => setState(() => largeSheet = !largeSheet),
-            onVerticalDragStart: (_) => setState(() {
-              dragging = true;
-              dragH = largeSheet ? big : small;
-            }),
-            onVerticalDragUpdate: (d) => setState(() {
-              dragH = ((dragH ?? small) - d.delta.dy).clamp(small - 40, big);
-            }),
-            onVerticalDragEnd: (_) => setState(() {
-              largeSheet = (dragH ?? small) >= (small + big) / 2;
-              dragH = null;
-              dragging = false;
-            }),
-            child: SizedBox(
-              height: 24,
-              width: double.infinity,
-              child: Center(
-                child: Container(width: 32, height: 4, decoration: BoxDecoration(color: c.track, borderRadius: BorderRadius.circular(2))),
-              ),
-            ),
-          ),
-        ),
-        _tabStrip(),
-        Expanded(
-          child: ListView(
-            key: ValueKey('panel-$id-${group.name}'),
-            padding: EdgeInsets.fromLTRB(16, 8, 16, bottomSafe + 8),
-            children: [buildGroup(context, group, x)],
-          ),
-        ),
-      ]),
-    );
-  }
-
-  Widget _tabStrip() {
-    final c = context.c;
-    final ed = ph.edit;
-    return SizedBox(
-      key: stripKey,
-      height: 48,
-      child: ShaderMask(
-        shaderCallback: (r) => const LinearGradient(
-          colors: [Color(0x00FFFFFF), Colors.white, Colors.white, Color(0x00FFFFFF)],
-          stops: [0, 0.03, 0.97, 1],
-        ).createShader(r),
-        blendMode: BlendMode.dstIn,
-        child: SingleChildScrollView(
-          controller: tabScroll,
-          scrollDirection: Axis.horizontal,
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          child: Row(children: [
-            for (final g in EGroup.values)
-              Semantics(
-                selected: g == group,
-                button: true,
-                label: groupLabels[g]! + (ed.groupAdjusted(g) ? '，已调整' : ''),
-                excludeSemantics: true,
-                child: GestureDetector(
-                  key: ValueKey('group-tab-${g.name}'),
-                  behavior: HitTestBehavior.opaque,
-                  onTap: () => _setGroup(g),
-                  child: Container(
-                    key: tabKeys[g],
-                    constraints: const BoxConstraints(minWidth: 60),
-                    height: 48,
-                    margin: const EdgeInsets.symmetric(horizontal: 2),
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                    decoration: BoxDecoration(
-                        color: g == group ? c.accentSoft : null, borderRadius: BorderRadius.circular(16)),
-                    child: Stack(alignment: Alignment.center, children: [
-                      Column(mainAxisSize: MainAxisSize.min, mainAxisAlignment: MainAxisAlignment.center, children: [
-                        DIcon(groupIcons[g]!, size: 20, color: g == group ? c.accent : c.text2, stroke: 1.9),
-                        const SizedBox(height: 3),
-                        Text(groupLabels[g]!, style: T.mini(g == group ? c.accent : c.text2, w: g == group ? FontWeight.w500 : FontWeight.w400)),
-                      ]),
-                      if (ed.groupAdjusted(g))
-                        Positioned(
-                          right: 0,
-                          top: 6,
-                          child: Container(
-                              key: ValueKey('dot-${g.name}'),
-                              width: 6,
-                              height: 6,
-                              decoration: BoxDecoration(color: c.accent, shape: BoxShape.circle)),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 560),
+              child: GlassCapsule(
+                radius: 16,
+                child: ListView.separated(
+                  key: const ValueKey('filmstrip'),
+                  controller: _filmScroll,
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.all(4),
+                  itemCount: list.length,
+                  separatorBuilder: (_, _) => const SizedBox(width: 6),
+                  itemBuilder: (context, i) {
+                    final e = list[i];
+                    final cur = e.id == id;
+                    return Semantics(
+                      button: true,
+                      selected: cur,
+                      label: e.title,
+                      excludeSemantics: true,
+                      child: GestureDetector(
+                        key: ValueKey('film-${e.id}'),
+                        onTap: () {
+                          if (!cur) _switchTo(e);
+                        },
+                        child: Container(
+                          width: 56,
+                          height: 56,
+                          padding: EdgeInsets.all(cur ? 2 : 0),
+                          decoration: cur ? BoxDecoration(borderRadius: BorderRadius.circular(10), border: Border.all(color: c.accentBtn, width: 2)) : null,
+                          child: ClipRRect(borderRadius: BorderRadius.circular(cur ? 6 : 8), child: PhotoArt(e, cacheWidth: 120)),
                         ),
-                    ]),
-                  ),
+                      ),
+                    );
+                  },
                 ),
               ),
-          ]),
-        ),
-      ),
+            ),
+          ),
+        );
+      },
     );
   }
 
-  // ------------------------------------------------------------ menu / dialogs
+  // ------------------------------------------------------------ more menu / dialogs
 
-  Widget _menu(double top, double width) {
+  void _toggleMenu() => setState(() => menuOpen = !menuOpen);
+
+  Widget _menu(Size size, Rect dock, List<EGroup> moreGroups) {
     final c = context.c;
     Widget item(String label, Key k, VoidCallback? onTap, {bool danger = false}) => Semantics(
           button: true,
@@ -629,44 +961,51 @@ class _EditorPageState extends State<EditorPage> {
             ),
           ),
         );
+    void close() => setState(() => menuOpen = false);
     return Positioned.fill(
       child: Stack(children: [
-        Positioned.fill(
-          child: GestureDetector(
-              key: const ValueKey('menu-scrim'),
-              behavior: HitTestBehavior.opaque,
-              onTap: () => setState(() => menuOpen = false)),
-        ),
+        Positioned.fill(child: GestureDetector(key: const ValueKey('menu-scrim'), behavior: HitTestBehavior.opaque, onTap: close)),
         Positioned(
-          top: top - 4,
-          right: 8,
-          width: width,
+          bottom: size.height - dock.top + 8,
+          right: math.max(12.0, size.width - dock.right),
+          width: 240,
           child: Container(
             decoration: BoxDecoration(
               color: c.surfaceHi,
-              borderRadius: BorderRadius.circular(width > 224 ? 12 : 4),
+              borderRadius: BorderRadius.circular(12),
               border: Border.all(color: c.sep),
               boxShadow: const [BoxShadow(color: Color(0x38000000), blurRadius: 24, offset: Offset(0, 6))],
             ),
             child: Padding(
               padding: const EdgeInsets.symmetric(vertical: 8),
               child: Column(mainAxisSize: MainAxisSize.min, children: [
+                // categories that do not fit the phone dock
+                for (final g in moreGroups)
+                  item(groupLabels[g]!, ValueKey('menu-${g.name}'), () {
+                    close();
+                    ctl.openCategory(g);
+                  }),
+                if (moreGroups.isNotEmpty) Divider(height: 9, thickness: 1, color: c.sep),
+                item('发布…', const ValueKey('menu-publish'), () {
+                  close();
+                  openPublish(context, app, [id]);
+                }),
                 item('复制设置', const ValueKey('menu-copy'), () {
-                  setState(() => menuOpen = false);
+                  close();
                   app.copySettings(id);
                 }),
                 item('粘贴设置', const ValueKey('menu-paste'), app.hasClipboard
                     ? () {
-                        setState(() => menuOpen = false);
+                        close();
                         app.pasteSettings(id);
                       }
                     : null),
                 item('同步设置…', const ValueKey('menu-sync'), () {
-                  setState(() => menuOpen = false);
+                  close();
                   showSyncDialog(context, app, ph);
                 }),
                 item('还原为自动结果', const ValueKey('menu-restore'), () {
-                  setState(() => menuOpen = false);
+                  close();
                   _confirmRestore();
                 }, danger: true),
               ]),
@@ -715,275 +1054,80 @@ class _EditorPageState extends State<EditorPage> {
       ),
     );
   }
+}
 
-  // ------------------------------------------------------------ large
+/// Thirds grid over the photo (6x6 while straightening, as a level reference) and a white frame.
+/// Placeholder -> real frame: a 160 ms cross-fade in the same box (no geometry change); none with reduced motion.
+class ArtCrossFade extends StatelessWidget {
+  const ArtCrossFade({super.key, required this.real, required this.child});
+  final bool real;
+  final Widget child;
 
-  Widget _largeBody(BoxConstraints cons) {
-    final c = context.c;
-    final mq = MediaQuery.of(context);
-    final topH = mq.padding.top + 64;
-    final p = ph;
-    final x = _ctx(true);
-    return Stack(children: [
-      Column(children: [
-        _largeTopBar(p, topH),
-        Expanded(
-          child: Row(children: [
-            Expanded(
-              child: Column(children: [
-                Expanded(child: _largeStage(p)),
-                _filmstrip(p),
-              ]),
-            ),
-            Container(
-              width: 336,
-              decoration: BoxDecoration(color: c.surface, border: Border(left: BorderSide(color: c.sep))),
-              child: Column(children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
-                  child: HistogramCard(analysis: x.analysis, target: p.edit.toneTarget, large: true),
-                ),
-                Divider(height: 1, color: c.sep),
-                Expanded(
-                  child: SingleChildScrollView(
-                    key: ValueKey('inspector-$id'),
-                    padding: EdgeInsets.only(bottom: mq.padding.bottom + 8),
-                    child: Column(children: [for (final g in EGroup.values) _inspectorGroup(g, x)]),
-                  ),
-                ),
-              ]),
-            ),
-          ]),
-        ),
-      ]),
-      ToastLayer(app: app, bottom: 92 + mq.padding.bottom, maxWidth: 480),
-      if (menuOpen) _menu(topH, 264),
-    ]);
-  }
-
-  Widget _largeTopBar(Photo p, double topH) {
-    final c = context.c;
-    final wide = MediaQuery.sizeOf(context).width >= 760;
-    Widget textBtn(Key k, DI icon, String label, {bool on = false, void Function()? onTap, bool hasText = true}) => Semantics(
-          button: true,
-          toggled: on,
-          label: label,
-          excludeSemantics: true,
-          child: GestureDetector(
-            key: k,
-            behavior: HitTestBehavior.opaque,
-            onTap: onTap,
-            child: SizedBox(
-              height: 48,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-                child: Row(mainAxisSize: MainAxisSize.min, children: [
-                  DIcon(icon, size: 22, color: c.accent),
-                  if (hasText) ...[
-                    const SizedBox(width: 6),
-                    Text(label, style: T.body(c.accent, w: on ? FontWeight.w500 : FontWeight.w500)),
-                  ],
-                ]),
-              ),
-            ),
-          ),
-        );
-    return Container(
-      color: c.bg,
-      height: topH,
-      padding: EdgeInsets.only(top: MediaQuery.paddingOf(context).top),
-      child: Row(children: [
-        DIconButton(DI.back, key: const ValueKey('toolbar-back'), label: '返回', onPressed: () => Navigator.of(context).maybePop()),
-        Expanded(
-          child: Column(mainAxisAlignment: MainAxisAlignment.center, crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(p.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: T.body(c.text, w: FontWeight.w500)),
-            Text('${p.exif ?? ''}${p.processing || engine.previewOnly ? ' · 预览' : ''}',
-                maxLines: 1, overflow: TextOverflow.ellipsis, style: T.cap(c.text2)),
-          ]),
-        ),
-        textBtn(const ValueKey('sidebyside-toggle'), DI.sideBySide, '并排对比',
-            on: sideBySide, hasText: wide, onTap: () => setState(() => sideBySide = !sideBySide)),
-        Listener(
-          onPointerDown: (_) => setState(() => hold = true),
-          onPointerUp: (_) => setState(() => hold = false),
-          onPointerCancel: (_) => setState(() => hold = false),
-          child: textBtn(const ValueKey('hold-original'), DI.eye, '原片', on: hold, hasText: wide),
-        ),
-        ..._toolButtons(),
-        _doneButton(),
-        const SizedBox(width: 8),
-      ]),
+  @override
+  Widget build(BuildContext context) {
+    final reduce = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    return AnimatedSwitcher(
+      duration: reduce ? Duration.zero : const Duration(milliseconds: 160),
+      layoutBuilder: (cur, prev) => Stack(fit: StackFit.expand, children: [...prev, ?cur]),
+      child: KeyedSubtree(key: ValueKey(real ? 'art-real' : 'art-placeholder'), child: child),
     );
   }
+}
 
-  Widget _largeStage(Photo p) {
-    final c = context.c;
-    Widget labelled(Widget f, String label) => Column(children: [
-          Expanded(child: f),
-          Padding(
-            padding: const EdgeInsets.only(bottom: 8),
-            child: Text(label, style: T.small(c.text2, w: FontWeight.w500)),
-          ),
-        ]);
-    final cropGrid = expanded.contains(EGroup.crop);
-    return ColoredBox(
-      color: c.stage,
-      child: Stack(children: [
-        Positioned.fill(
-          child: sideBySide
-              ? Row(children: [
-                  Expanded(child: labelled(_frame(p, true, 16), '原片')),
-                  const SizedBox(width: 12),
-                  Expanded(child: labelled(_frame(p, false, 16), '成片')),
-                ])
-              : Semantics(
-                  label: '照片。按住查看原片',
-                  child: _frame(p, hold, 16, grid: cropGrid),
-                ),
-        ),
-        if (hold && !sideBySide) Positioned(top: 12, left: 0, right: 0, child: Center(child: _originalPill())),
-      ]),
-    );
-  }
+const Duration hintDelay = Duration(milliseconds: 400);
 
-  final ScrollController filmScroll = ScrollController();
+class DelayedBusy extends StatefulWidget {
+  const DelayedBusy({super.key, this.delay = hintDelay});
+  final Duration delay;
+  @override
+  State<DelayedBusy> createState() => _DelayedBusyState();
+}
 
-  Widget _filmstrip(Photo p) {
-    final c = context.c;
-    final list = app.editable;
-    final idx = list.indexWhere((e) => e.id == id);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!filmScroll.hasClients || idx < 0) return;
-      final target = (idx * 62.0 - (filmScroll.position.viewportDimension / 2 - 28)).clamp(0.0, filmScroll.position.maxScrollExtent);
-      filmScroll.animateTo(target, duration: const Duration(milliseconds: 200), curve: Curves.ease);
+class _DelayedBusyState extends State<DelayedBusy> {
+  bool _show = false;
+  Timer? _t;
+
+  @override
+  void initState() {
+    super.initState();
+    _t = Timer(widget.delay, () {
+      if (mounted) setState(() => _show = true);
     });
-    return Container(
-      height: 80,
-      color: c.bg,
-      child: Row(children: [
-        _arrow(DI.back, '上一张', () => _go(-1), 'film-prev'),
-        Expanded(
-          child: ListView.separated(
-            controller: filmScroll,
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(vertical: 10),
-            itemCount: list.length,
-            separatorBuilder: (_, _) => const SizedBox(width: 6),
-            itemBuilder: (context, i) {
-              final e = list[i];
-              final cur = e.id == id;
-              return Semantics(
-                button: true,
-                selected: cur,
-                label: e.title,
-                excludeSemantics: true,
-                child: GestureDetector(
-                  key: ValueKey('film-${e.id}'),
-                  onTap: () {
-                    if (cur) return;
-                    Future.microtask(() => app.commitEdit(ph));
-                    setState(() {
-                      id = e.id;
-                      hold = false;
-                    });
-                    engine.attach(e, neighbors: _neighborsOf(e.id));
-                    if (_styleVisible) engine.refreshTiles();
-                  },
-                  child: Container(
-                    width: 56,
-                    height: 56,
-                    padding: EdgeInsets.all(cur ? 2 : 0),
-                    decoration: cur
-                        ? BoxDecoration(borderRadius: BorderRadius.circular(10), border: Border.all(color: c.accentBtn, width: 2))
-                        : null,
-                    child: ClipRRect(borderRadius: BorderRadius.circular(cur ? 6 : 8), child: PhotoArt(e, cacheWidth: 120)),
-                  ),
-                ),
-              );
-            },
-          ),
-        ),
-        _arrow(DI.forward, '下一张', () => _go(1), 'film-next'),
-      ]),
-    );
   }
 
-  Widget _arrow(DI icon, String label, VoidCallback onTap, String key) {
-    final c = context.c;
-    return Semantics(
-      button: true,
-      label: label,
-      excludeSemantics: true,
-      child: GestureDetector(
-        key: ValueKey(key),
-        behavior: HitTestBehavior.opaque,
-        onTap: onTap,
-        child: SizedBox(width: 44, height: 80, child: Center(child: DIcon(icon, size: 22, color: c.accent))),
-      ),
-    );
+  @override
+  void dispose() {
+    _t?.cancel();
+    super.dispose();
   }
 
-  Widget _inspectorGroup(EGroup g, EditorCtx x) {
-    final c = context.c;
-    final open = expanded.contains(g);
-    final adj = ph.edit.groupAdjusted(g);
-    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      Semantics(
-        button: true,
-        expanded: open,
-        label: groupLabels[g]! + (adj ? '，已调整' : ''),
-        excludeSemantics: true,
-        child: GestureDetector(
-          key: ValueKey('group-header-${g.name}'),
-          behavior: HitTestBehavior.opaque,
-          onTap: () => setState(() {
-            if (open) {
-              expanded.remove(g);
-            } else {
-              expanded.add(g);
-              if (g == EGroup.style) engine.refreshTiles();
-            }
-          }),
-          child: Container(
-            height: 48,
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: Row(children: [
-              Text(groupLabels[g]!, style: T.body(c.text, w: FontWeight.w500)),
-              if (adj) ...[
-                const SizedBox(width: 8),
-                Container(
-                    key: ValueKey('dot-${g.name}'),
-                    width: 6,
-                    height: 6,
-                    decoration: BoxDecoration(color: c.accent, shape: BoxShape.circle)),
-              ],
-              const Spacer(),
-              DIcon(open ? DI.up : DI.down, size: 18, color: c.text2),
-            ]),
-          ),
-        ),
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedOpacity(
+      opacity: _show ? 1 : 0,
+      duration: const Duration(milliseconds: 150),
+      child: Container(
+        width: 28,
+        height: 28,
+        alignment: Alignment.center,
+        decoration: const BoxDecoration(color: Fx.overlay55, shape: BoxShape.circle),
+        child: const Spinner(size: 18),
       ),
-      if (open)
-        Padding(
-          key: ValueKey('group-body-${g.name}'),
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-          child: buildGroup(context, g, x),
-        ),
-      Divider(height: 1, color: c.sep),
-    ]);
+    );
   }
 }
 
 class _ThirdsPainter extends CustomPainter {
-  const _ThirdsPainter();
+  const _ThirdsPainter(this.n);
+  final int n;
   @override
   void paint(Canvas canvas, Size s) {
     final p = Paint()
       ..color = const Color(0xCCFFFFFF)
       ..strokeWidth = 1;
-    for (var i = 1; i < 3; i++) {
-      canvas.drawLine(Offset(s.width * i / 3, 0), Offset(s.width * i / 3, s.height), p);
-      canvas.drawLine(Offset(0, s.height * i / 3), Offset(s.width, s.height * i / 3), p);
+    for (var i = 1; i < n; i++) {
+      canvas.drawLine(Offset(s.width * i / n, 0), Offset(s.width * i / n, s.height), p);
+      canvas.drawLine(Offset(0, s.height * i / n), Offset(s.width, s.height * i / n), p);
     }
     canvas.drawRect(
         Offset.zero & s,
@@ -994,5 +1138,50 @@ class _ThirdsPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_ThirdsPainter o) => false;
+  bool shouldRepaint(_ThirdsPainter o) => o.n != n;
+}
+
+/// The inputs the layout needs from the build context (refreshed on every page build).
+class _Env {
+  const _Env(this.size, this.pad, this.marginL, this.marginR, this.topBarBottom, this.dockBottom, this.keyboard, this.textScale, this.photoPad);
+  final Size size;
+  final EdgeInsets pad;
+  final double marginL, marginR, topBarBottom, dockBottom, keyboard, textScale;
+  final EdgeInsets photoPad;
+}
+
+/// Where the photo region, the panel and the dock are (and were); interpolated while the layout animates.
+class _PanelGeo {
+  const _PanelGeo(
+      {required this.region,
+      required this.panel,
+      required this.dock,
+      required this.place,
+      required this.open,
+      required this.group,
+      required this.collapsed});
+  static const empty = _PanelGeo(region: Rect.zero, panel: Rect.zero, dock: Rect.zero, place: PanelPlace.bottom, open: false, group: null, collapsed: false);
+
+  final Rect region, panel, dock;
+  final PanelPlace place;
+  final bool open, collapsed;
+  final EGroup? group;
+
+  static _PanelGeo lerp(_PanelGeo a, _PanelGeo b, double t) => t >= 1
+      ? b
+      : _PanelGeo(
+          region: Rect.lerp(a.region, b.region, t)!,
+          panel: Rect.lerp(a.panel, b.panel, t)!,
+          dock: Rect.lerp(a.dock, b.dock, t)!,
+          place: b.place,
+          open: b.open,
+          group: b.group,
+          collapsed: b.collapsed,
+        );
+
+  @override
+  bool operator ==(Object o) => o is _PanelGeo && o.region == region && o.panel == panel && o.dock == dock && o.place == place && o.open == open && o.group == group && o.collapsed == collapsed;
+
+  @override
+  int get hashCode => Object.hash(region, panel, dock, place, open, group, collapsed);
 }

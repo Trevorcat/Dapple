@@ -3,8 +3,8 @@ import 'package:dapple/model/params.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  test('spec table has the 74 numeric keys of chapter 6', () {
-    expect(sliderSpecs.length, 74);
+  test('spec table has the 75 numeric keys of chapter 6', () {
+    expect(sliderSpecs.length, 86, reason: '75 (incl. the single-image HDR) + 6 film knobs + the 5 film pad / ruler keys');
     expect(specByKey['sharpen']!.def, 40);
     expect(specByKey['nrColor']!.def, 25);
     expect(specByKey['gr_blend']!.def, 50);
@@ -29,7 +29,7 @@ void main() {
     expect(w['look'], 'std');
     expect(w['toneTarget'], 'low-long');
     expect(w['toneStrength'], 60);
-    expect(w['palette'], {'x': 0.6, 'y': 0.3});
+    expect(w.containsKey('palette'), isFalse, reason: 'the palette moved into the colour pad (docs/design/editor-panel.md)');
   });
 
   test('sync merges, paste replaces, copy drops crop', () {

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../state/app_state.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/controls.dart';
+import '../../widgets/float_bar.dart';
 import '../../widgets/icons.dart';
 import '../library/settings_page.dart';
 import '../library/styles_page.dart';
@@ -10,18 +11,19 @@ import '../../services/tool_models.dart';
 import '../publish/publish_page.dart';
 import '../tools/launcher.dart';
 import 'home_page.dart';
+import '../../services/perf_probe.dart';
 
 /// Window width at which the layout switches to rail + full-width grid (requirements 2.2).
 const double kWideBreakpoint = 600;
 
 const _tabs = [
   ('照片', DI.photos),
-  ('风格', DI.styles),
+  ('成像', DI.styles),
   ('设置', DI.settings),
 ];
 
-/// Root navigation: three destinations; bottom navigation bar (phone) or navigation rail (wide).
-/// Selection mode replaces the navigation with the selection bar (Android bottom bar).
+/// Root navigation: three destinations; a floating capsule above the bottom inset (phone; the editor dock's own surface, guidelines 15.6)
+/// or a navigation rail (wide). Selection mode replaces the tabs with the selection capsule (保存 / 合成 / 发布) in both.
 class DappleShell extends StatelessWidget {
   const DappleShell({super.key, required this.app});
   final AppState app;
@@ -31,10 +33,10 @@ class DappleShell extends StatelessWidget {
     return ListenableBuilder(
       listenable: app,
       builder: (context, _) {
+        PerfProbe.count('shell');
         final c = context.c;
         final wide = MediaQuery.sizeOf(context).width >= kWideBreakpoint;
         final selecting = app.selectMode && app.tab == 0;
-        final bottom = MediaQuery.paddingOf(context).bottom;
         final pages = IndexedStack(index: app.tab, children: [
           HomePage(app: app, wide: wide),
           StylesPage(app: app, wide: wide),
@@ -48,6 +50,7 @@ class DappleShell extends StatelessWidget {
         } else {
           bar = const SizedBox.shrink();
         }
+        final capsule = selecting || !wide;
         return Scaffold(
           backgroundColor: c.bg,
           body: Stack(children: [
@@ -58,7 +61,8 @@ class DappleShell extends StatelessWidget {
               ]),
             ),
             Positioned(left: 0, right: 0, bottom: 0, child: bar),
-            ToastLayer(app: app, bottom: wide ? 24 + (selecting ? 80 + bottom : 0) : (selecting ? 116 : 112)),
+            // the toast rides above the capsule when there is one
+            ToastLayer(app: app, bottom: capsule ? floatBarBase(context) + kFloatBarGap + floatBarH(context) + Sp.m : 24),
           ]),
         );
       },
@@ -72,30 +76,12 @@ class _NavBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final c = context.c;
-    final bottom = MediaQuery.paddingOf(context).bottom;
-    return Container(
-      key: const ValueKey('nav-bar'),
-      color: c.navAnd,
-      height: 80 + bottom,
-      padding: EdgeInsets.fromLTRB(8, 12, 8, bottom),
-      child: Row(children: [
+    return FloatBar(
+      capsuleKey: const ValueKey('nav-bar'),
+      children: [
         for (var i = 0; i < _tabs.length; i++)
-          Expanded(
-            child: Semantics(
-              button: true,
-              selected: app.tab == i,
-              label: _tabs[i].$1,
-              excludeSemantics: true,
-              child: GestureDetector(
-                key: ValueKey('nav-$i'),
-                behavior: HitTestBehavior.opaque,
-                onTap: () => app.setTab(i),
-                child: _NavItem(label: _tabs[i].$1, icon: _tabs[i].$2, selected: app.tab == i, width: 64),
-              ),
-            ),
-          ),
-      ]),
+          FloatBarItem(key: ValueKey('nav-$i'), label: _tabs[i].$1, icon: _tabs[i].$2, selected: app.tab == i, onTap: () => app.setTab(i)),
+      ],
     );
   }
 }
@@ -119,7 +105,7 @@ class _NavItem extends StatelessWidget {
         child: DIcon(icon, size: 24, color: selected ? c.onSecContainer : c.text2, filled: selected),
       ),
       const SizedBox(height: 4),
-      Text(label, style: T.cap(selected ? c.onSecContainer : c.text2, w: selected ? FontWeight.w700 : FontWeight.w500)),
+      Text(label, style: T.cap(selected ? c.onSecContainer : c.text2, w: selected ? FontWeight.w500 : FontWeight.w400)),
     ]);
   }
 }
@@ -176,7 +162,7 @@ class _SelectBar extends StatelessWidget {
   void _compose(BuildContext context) {
     final n = app.selectedIds.length;
     if (n < 2) {
-      app.showToast('至少选 2 张');
+      app.showToast('合成至少选 2 张');
       return;
     }
     showModalBottomSheet<void>(
@@ -196,49 +182,29 @@ class _SelectBar extends StatelessWidget {
     );
   }
 
+  static const double _selW = 84;
+
   @override
   Widget build(BuildContext context) {
-    final c = context.c;
-    final bottom = MediaQuery.paddingOf(context).bottom;
-    final n = app.selectedIds.length;
-    final on = n > 0;
-    return Container(
-      key: const ValueKey('select-bar'),
-      color: c.navAnd,
-      height: 80 + bottom,
-      padding: EdgeInsets.fromLTRB(4, 12, 16, bottom),
-      child: Row(children: [
-        KeyedSubtree(
-            key: const ValueKey('sel-save'),
-            child: DIconButton(DI.save, label: '存相册', onPressed: on ? () => _save(context) : null)),
-        KeyedSubtree(
-            key: const ValueKey('sel-compose'),
-            child: DIconButton(DI.merge, label: '合成', onPressed: on ? () => _compose(context) : null)),
-        const Spacer(),
-        Semantics(
-          button: true,
-          enabled: on,
-          label: '发布',
-          excludeSemantics: true,
-          child: Opacity(
-            opacity: on ? 1 : 0.4,
-            child: GestureDetector(
-              key: const ValueKey('sel-publish'),
-              onTap: on ? () => _publish(context) : null,
-              child: Container(
-                height: 56,
-                padding: const EdgeInsets.symmetric(horizontal: 20),
-                decoration: BoxDecoration(color: c.primaryContainer, borderRadius: BorderRadius.circular(16)),
-                child: Row(mainAxisSize: MainAxisSize.min, children: [
-                  DIcon(DI.publish, size: 24, color: c.onPrimaryContainer),
-                  const SizedBox(width: 8),
-                  Text('发布', style: T.body17(c.onPrimaryContainer, w: FontWeight.w500)),
-                ]),
-              ),
-            ),
-          ),
-        ),
-      ]),
+    final on = app.selectedIds.isNotEmpty;
+    return FloatBar(
+      capsuleKey: const ValueKey('select-bar'),
+      children: [
+        // three items of one width, one icon-over-word layout; 发布 is the filled one
+        FloatBarItem(key: const ValueKey('sel-save'), label: '存相册', icon: DI.save, width: _selW, onTap: on ? () => _save(context) : null),
+        // HDR / panorama need the engine's merge build (not on iOS yet): no entry rather than a tool that can only fail.
+        // always there (the row does not change with the count); with fewer than two photos it is drawn off and the tap says why
+        if (app.engine.available)
+          FloatBarItem(
+              key: const ValueKey('sel-compose'),
+              label: '合成',
+              icon: DI.merge,
+              width: _selW,
+              dimmed: app.selectedIds.length < 2,
+              semantics: app.selectedIds.length < 2 ? '合成，至少选 2 张' : '合成',
+              onTap: () => _compose(context)),
+        FloatBarItem(key: const ValueKey('sel-publish'), label: '发布', icon: DI.publish, width: _selW, primary: true, onTap: on ? () => _publish(context) : null),
+      ],
     );
   }
 }
@@ -261,7 +227,7 @@ class _ComposeSheet extends StatelessWidget {
               Expanded(
                 child: Column(mainAxisAlignment: MainAxisAlignment.center, crossAxisAlignment: CrossAxisAlignment.start, children: [
                   Text(t, style: T.body17(c.text)),
-                  Text(sub, style: T.small(c.text2)),
+                  Text(sub, style: T.smallL(c.text2)),
                 ]),
               ),
               DIcon(DI.forward, size: 18, color: c.text2),

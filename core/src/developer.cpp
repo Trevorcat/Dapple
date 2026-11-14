@@ -3,7 +3,9 @@
 
 #include <chrono>
 
+#include "dapple/film_match.h"
 #include "dapple/renderer.h"
+#include "engine/exec/engine_session.h"
 
 namespace dapple {
 
@@ -32,7 +34,8 @@ Result<DevelopResult> Developer::develop(const DevelopRequest& req) const {
   if (req.longEdge > 0) source->linear = resizeToLongEdge(source->linear, req.longEdge);
 
   result.meta = source->meta;
-  result.camera = &cameras_.resolve(source->meta.make, source->meta.model);
+  result.cameraStore = std::make_shared<const CameraProfile>(effectiveCamera(cameras_, source->meta));
+  result.camera = result.cameraStore.get();
 
   result.applied = req.look;
   if (req.autoAdjust) {
@@ -42,9 +45,20 @@ Result<DevelopResult> Developer::develop(const DevelopRequest& req) const {
     result.timings.analyzeMs = msSince(t0);
   }
 
+  result.applied.filmSceneX = source->meta.asShotIlluminantXy[0];  // film white balance: the scene's as-shot illuminant
+  result.applied.filmSceneY = source->meta.asShotIlluminantXy[1];
+  if (!result.applied.filmStock.empty() && !isModernId(result.applied.filmStock)) {  // film exposure that keeps the photo's key (film_match.h)
+    SourceImage proxy;
+    proxy.sceneReferred = source->sceneReferred;
+    proxy.linear = resizeToLongEdge(source->linear, 256);
+    const FilmExposure fe = matchFilmExposure(result.applied, *result.camera, req.lut, proxy);
+    result.applied.filmKeyEv = fe.filmEv;
+    result.applied.filmPrintEv = fe.printEv;
+  }
   t0 = std::chrono::steady_clock::now();
-  Renderer renderer(result.applied, *result.camera, req.lut);
-  result.image = renderer.render(*source);
+  std::string renderErr;  // graph + planner + CpuExecutor (the old Renderer::render is the golden oracle only)
+  if (!engine::renderImage8(result.applied, *result.camera, req.lut, *source, result.image, &renderErr))
+    return fail("render failed: " + renderErr);
   result.timings.renderMs = msSince(t0);
   return result;
 }

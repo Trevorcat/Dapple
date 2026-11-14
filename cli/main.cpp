@@ -31,9 +31,17 @@
 #include "dapple/ingest.h"
 #include "dapple/lut.h"
 #include "dapple/renderer.h"
+#include "engine/exec/engine_session.h"
 #include "dapple/xmp_preset.h"
 #include "eval.h"
+#include "film_cmds.h"
 #include "merge_cmds.h"
+#include "motion_render.h"
+
+namespace dapple::benchtool { int editBench(const std::vector<std::string>& args); }
+#ifdef DAPPLE_HAVE_GPU
+namespace dapple::gpu { int gpuBench(const std::vector<std::string>& args); }
+#endif
 
 namespace fs = std::filesystem;
 using namespace dapple;
@@ -63,6 +71,11 @@ void usage() {
       "  dapple detect <files|dirs...> [-r]                                              find bracket / pano sets\n"
       "  dapple eval --dir <ARW folder> [--step 10] [--out build/eval]   compare with the camera JPEG\n"
       "  dapple fit-profile --dir <ARW folder> --out profile.inc          fit a camera matching profile\n"
+      "  dapple film --in x.pfm|x.ARW --out y.png --film NAME --paper NAME|none [...]   spectral film simulation\n"
+      "  dapple film-pack <profiles_dir> <out.dfp>                        build the binary film pack\n"
+      "  dapple film-upsm-gen [--n 192] [--out t.bin] [--verify pack.dfp]  regenerate / verify the spectral upsampling table\n"
+      "  dapple film-render-bench                                         develop pipeline with film on: timings\n"
+      "  dapple film-bench | film-compare a.pfm b.pfm | film-info         film benchmark / dE2000 / stock list\n"
       "\n"
       "develop options:\n"
       "  --xmp preset.xmp     Lightroom/Camera Raw preset\n"
@@ -86,6 +99,8 @@ struct Options {
   bool autoAdjust = true;
   float strength = 1.f;
   bool full = false;
+  std::string reference;  // info --anchor: reference image of the frame (paired camera JPEG)
+  bool anchor = false;  // info: also decode (preview quality) and print the exposure anchor
   int longEdge = 2560;
   int quality = 92;
   bool dumpParams = false;
@@ -130,6 +145,8 @@ bool parseArgs(const std::vector<std::string>& args, Options& o, std::string& er
     else if (a == "--no-auto") o.autoAdjust = false;
     else if (a == "--strength") { if (!number(d)) return false; o.strength = float(d); }
     else if (a == "--full") o.full = true;
+    else if (a == "--anchor") o.anchor = true;
+    else if (a == "--reference") { if (!value(o.reference)) return false; }
     else if (a == "--long-edge") { if (!number(d)) return false; o.longEdge = int(d); }
     else if (a == "--quality") { if (!number(d)) return false; o.quality = int(d); }
     else if (a == "--dump-params") o.dumpParams = true;
@@ -155,7 +172,7 @@ const char* supportText(Support s) {
   }
 }
 
-int cmdInfo(const std::vector<std::string>& files) {
+int cmdInfo(const std::vector<std::string>& files, bool anchor, bool full, const std::string& reference) {
   if (files.empty()) {
     std::fputs("info: no files given\n", stderr);
     return 2;
@@ -188,12 +205,24 @@ int cmdInfo(const std::vector<std::string>& files) {
     if (!m.rawFormat.empty()) std::printf("  raw format  %s\n", m.rawFormat.c_str());
     if (!m.inCameraLook.empty()) std::printf("  in-cam look %s\n", m.inCameraLook.c_str());
     std::printf("  as-shot WB  R %.3f  G 1  B %.3f\n", m.asShotWb[0], m.asShotWb[2]);
+    if (m.asShotCct > 0) std::printf("  illuminant  %.0f K  xy (%.4f, %.4f)  [%s]\n", m.asShotCct, m.asShotIlluminantXy[0], m.asShotIlluminantXy[1], m.illuminantSource.empty() ? "?" : m.illuminantSource.c_str());
     std::printf("  profile     %s (%s)  baseline %+.2f EV, contrast %+.0f\n", cam.id.c_str(), cam.displayName.c_str(),
                 cam.baselineExposureEv, cam.baselineContrast);
     std::printf("  transfer    FTP push: %s | USB PTP: %s | vendor app auto-send: %s%s%s\n", supportText(cam.transfer.ftpPush),
                 supportText(cam.transfer.usbPtp), supportText(cam.transfer.vendorAppAutoSend),
                 cam.transfer.vendorApp.empty() ? "" : " via ", cam.transfer.vendorApp.c_str());
     if (!cam.notes.empty()) std::printf("  notes       %s\n", cam.notes.c_str());
+    if (anchor) {  // the file's own exposure anchor (core/src/exposure_anchor.h)
+      auto src = decoder->decode(p, [&] { DecodeOptions d{full ? DecodeQuality::Full : DecodeQuality::Preview}; if (!reference.empty()) d.referenceImage = pathFromUtf8(reference); return d; }());
+      if (!src) {
+        std::printf("  anchor      decode failed: %s\n", src.error().message.c_str());
+      } else {
+        const ShotMetadata& s = src->meta;
+        static const char* kTier[] = {"none (not a camera RAW)", "1 embedded preview", "2 DNG BaselineExposure", "3 scene statistics", "4 nothing usable"};
+        std::printf("  anchor      tier %s, %+.2f EV, confidence %.2f  (profile %s baseline %+.2f EV)\n", kTier[std::clamp(s.exposureAnchorTier, 0, 4)], s.exposureAnchorEv, s.exposureAnchorConfidence, cam.id.c_str(), cam.baselineExposureEv);
+        std::printf("              source %s; %s; preview %+.2f EV, stats %+.2f EV%s\n", s.exposureAnchorSource.empty() ? "-" : s.exposureAnchorSource.c_str(), s.exposureAnchorNote.c_str(), s.exposureAnchorPreviewEv, s.exposureAnchorStatsEv, s.exposureAnchorHasDng ? (", DNG tag " + std::to_string(s.exposureAnchorDngEv)).c_str() : "");
+      }
+    }
   }
   return rc;
 }
@@ -363,13 +392,17 @@ int cmdBench(const Options& o) {
     return 1;
   }
   if (o.longEdge > 0) src->linear = resizeToLongEdge(src->linear, o.longEdge);
-  const CameraProfile& cam = dev.cameras().resolve(src->meta.make, src->meta.model);
+  const CameraProfile cam = effectiveCamera(dev.cameras(), src->meta);
   std::vector<double> ms;
   int w = 0, h = 0;
   for (int i = 0; i < std::max(1, o.repeat) + 1; ++i) {
     const auto t0 = std::chrono::steady_clock::now();
-    Renderer r(look.params, cam, look.lut ? &*look.lut : nullptr);
-    const Image8 img = r.render(*src);
+    Image8 img;
+    std::string err;
+    if (!engine::renderImage8(look.params, cam, look.lut ? &*look.lut : nullptr, *src, img, &err)) {
+      std::fprintf(stderr, "bench: %s\n", err.c_str());
+      return 1;
+    }
     w = img.width;
     h = img.height;
     if (i > 0) ms.push_back(msSince(t0));  // first run warms caches and the thread pool
@@ -464,7 +497,49 @@ int cmdDumpLinear(const Options& o) {
   const std::int32_t hdr[2] = {img.width, img.height};
   f.write(reinterpret_cast<const char*>(hdr), sizeof hdr);
   f.write(reinterpret_cast<const char*>(img.data.data()), std::streamsize(img.data.size() * sizeof(float)));
+  std::printf("  as-shot WB %.3f %.3f %.3f  illuminant %.0f K [%s]\n", src->meta.asShotWb[0], src->meta.asShotWb[1], src->meta.asShotWb[2], src->meta.asShotCct, src->meta.illuminantSource.c_str());
+  if (!src->meta.dngCorrections.empty()) std::printf("  dng corrections: %s\n", src->meta.dngCorrections.c_str());
   std::printf("%s -> %s (%dx%d)\n", o.positional[0].c_str(), o.out.c_str(), img.width, img.height);
+  return f ? 0 : 1;
+}
+
+// Reference-comparison exporter: decodes a RAW (as-shot WB, camera profile ->
+// linear ProPhoto, no tone/colour/look), optionally box-downsizes, writes a
+// little-endian float32 PFM (3ch, rows bottom-to-top).
+//   dapple linear <in> <out.pfm> [--max-edge N]
+int cmdLinear(const std::vector<std::string>& a) {
+  std::vector<std::string> pos;
+  int maxEdge = 0;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (a[i] == "--max-edge" && i + 1 < a.size()) maxEdge = std::atoi(a[++i].c_str());
+    else pos.push_back(a[i]);
+  }
+  if (pos.size() != 2) {
+    std::fputs("linear: usage: dapple linear <in.ARW> <out.pfm> [--max-edge N]\n", stderr);
+    return 2;
+  }
+  const Developer dev;
+  const fs::path in = pathFromUtf8(pos[0]);
+  const ImageDecoder* decoder = dev.decoders().find(in);
+  if (!decoder) {
+    std::fputs("linear: unsupported file\n", stderr);
+    return 1;
+  }
+  auto src = decoder->decode(in, DecodeOptions{DecodeQuality::Full});
+  if (!src) {
+    std::fprintf(stderr, "linear: %s\n", src.error().message.c_str());
+    return 1;
+  }
+  const ImageF img = resizeToLongEdge(src->linear, maxEdge);
+  std::ofstream f(pathFromUtf8(pos[1]), std::ios::binary);
+  if (!f) {
+    std::fputs("linear: cannot open output\n", stderr);
+    return 1;
+  }
+  f << "PF\n" << img.width << " " << img.height << "\n-1.0\n";
+  for (int y = img.height - 1; y >= 0; --y)
+    f.write(reinterpret_cast<const char*>(img.row(y)), std::streamsize(std::size_t(img.width) * 3 * sizeof(float)));
+  std::printf("%s -> %s (%dx%d)\n", pos[0].c_str(), pos[1].c_str(), img.width, img.height);
   return f ? 0 : 1;
 }
 
@@ -494,16 +569,25 @@ int main(int argc, char** argv) {
     return args.empty() ? 2 : 0;
   }
   const std::string cmd = args[0];
+  filmtool::installDefaultLibrary();
+  if (cmd == "motion-render") return motiontool::run({args.begin() + 1, args.end()});
+  if (cmd == "motion" && args.size() > 1 && args[1] == "render") return motiontool::run({args.begin() + 2, args.end()});
   if (mergetool::handles(cmd)) return mergetool::run(cmd, {args.begin() + 1, args.end()});
+  if (filmtool::handles(cmd)) return filmtool::run(cmd, {args.begin() + 1, args.end()});
   if (cmd == "eval") return evaltool::cmdEval({args.begin() + 1, args.end()});
   if (cmd == "fit-profile") return evaltool::cmdFitProfile({args.begin() + 1, args.end()});
+  if (cmd == "edit-bench") return dapple::benchtool::editBench({args.begin() + 1, args.end()});
+#ifdef DAPPLE_HAVE_GPU
+  if (cmd == "gpu-bench") return dapple::gpu::gpuBench({args.begin() + 1, args.end()});
+#endif
+  if (cmd == "linear") return cmdLinear({args.begin() + 1, args.end()});
   Options o;
   std::string err;
   if (!parseArgs({args.begin() + 1, args.end()}, o, err)) {
     std::fprintf(stderr, "%s\n", err.c_str());
     return 2;
   }
-  if (cmd == "info") return cmdInfo(o.positional);
+  if (cmd == "info") return cmdInfo(o.positional, o.anchor, o.full, o.reference);
   if (cmd == "develop") return cmdDevelop(o);
   if (cmd == "watch") return cmdWatch(o);
   if (cmd == "bench") return cmdBench(o);

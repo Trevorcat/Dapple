@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:dapple/models.dart';
 import 'package:dapple/services/detection.dart';
@@ -8,8 +10,11 @@ import 'package:dapple/services/live_bridge.dart';
 import 'package:dapple/services/merge_engine.dart';
 import 'package:dapple/services/tool_models.dart';
 import 'package:dapple/screens/tools/live_tool_page.dart';
+import 'package:dapple/screens/tools/merge_tool_page.dart';
 import 'package:dapple/state/app_state.dart';
+import 'package:dapple/widgets/icons.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -67,12 +72,23 @@ class FakeEngine implements MergeEngine {
 
 const _t = Duration(milliseconds: 100);
 
-Future<(AppState, FakeEngine)> _open(WidgetTester tester) async {
+class _NoMergeEngine extends FakeEngine {
+  @override
+  bool get available => false;
+}
+
+/// [expand]: also opens the folded "还有 N 个可合成" line, so every card is on screen (the cards show one at a time).
+Future<(AppState, FakeEngine)> _open(WidgetTester tester, {bool expand = true}) async {
   useWindow(tester, phoneSize);
   final app = AppState.demo();
   final eng = FakeEngine();
   app.engine = eng;
   await pumpDapple(tester, app);
+  final more = find.byKey(const ValueKey('entry-more'));
+  if (expand && more.evaluate().isNotEmpty) {
+    await tester.tap(more);
+    await tester.pump(const Duration(milliseconds: 200));
+  }
   return (app, eng);
 }
 
@@ -160,6 +176,23 @@ void main() {
   });
 
   group('home cards', () {
+    testWidgets('one card at a time, the rest fold into "还有 N 个可合成"; every card (video too) can be closed and stays closed', (tester) async {
+      final (app, _) = await _open(tester, expand: false);
+      expect(find.byKey(const ValueKey('entry-dismiss')), findsOneWidget, reason: 'one card shows');
+      expect(find.text('还有 2 个可合成'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('entry-more')));
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.byKey(const ValueKey('entry-dismiss')), findsNWidgets(3), reason: 'the video card closes like the others');
+      expect(find.text('还有 2 个可合成'), findsNothing);
+      await tester.tap(find.descendant(of: find.byKey(const ValueKey('entry-video')), matching: find.byKey(const ValueKey('entry-dismiss'))));
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.byKey(const ValueKey('entry-video')), findsNothing);
+      expect(app.videoCard, isNull);
+      app.notifyListeners();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.byKey(const ValueKey('entry-video')), findsNothing, reason: 'stays closed');
+    });
+
     testWidgets('detected HDR / panorama / video cards', (tester) async {
       final (app, _) = await _open(tester);
       expect(find.text('HDR · 3 张包围曝光'), findsOneWidget);
@@ -172,6 +205,87 @@ void main() {
     });
   });
 
+  group('manual entries and corrections', () {
+    Future<void> fixShot(WidgetTester tester, String name) async {
+      await tester.runAsync(() async {
+        final boundary = shotKey.currentContext!.findRenderObject() as RenderRepaintBoundary;
+        final image = await boundary.toImage(pixelRatio: 2.0);
+        final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+        final f = File('../build/ui-pages-fix/$name.png');
+        f.parent.createSync(recursive: true);
+        f.writeAsBytesSync(bytes!.buffer.asUint8List());
+      });
+    }
+
+    testWidgets('the + menu has the three tools without any detection; each opens its tool with the picker', (tester) async {
+      final (app, _) = await _open(tester);
+      app.detected = [];
+      app.notifyListeners();
+      await tester.pump(_t);
+      expect(find.byKey(const ValueKey('entry-bracket-y0')), findsNothing, reason: 'nothing detected');
+      expect(find.byKey(const ValueKey('entry-panorama-y3')), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('import-button')));
+      await _settle(tester);
+      expect(find.byKey(const ValueKey('tool-hdr')), findsOneWidget);
+      expect(find.byKey(const ValueKey('tool-pano')), findsOneWidget);
+      expect(find.byKey(const ValueKey('tool-live')), findsOneWidget);
+      // HDR 合成 and 全景拼接 have their own icons
+      DI iconOf(String k) => tester.widget<DIcon>(find.descendant(of: find.byKey(ValueKey(k)), matching: find.byType(DIcon))).icon;
+      expect(iconOf('tool-hdr'), DI.hdr);
+      expect(iconOf('tool-pano'), DI.pano);
+      expect(iconOf('tool-hdr'), isNot(iconOf('tool-pano')));
+      await fixShot(tester, 'plus_menu_tools');
+      // nothing chosen yet: the picker of all photos opens at once, not an empty page
+      await tester.tap(find.byKey(const ValueKey('tool-hdr')));
+      await _settle(tester);
+      expect(find.byType(MergeToolPage), findsOneWidget);
+      expect(find.byType(BottomSheet), findsOneWidget, reason: 'the picker is already open');
+      await fixShot(tester, 'manual_hdr_picker');
+      // leaving it with nothing chosen leaves the tool (no empty page)
+      app.navigatorKey.currentState!.pop();
+      await _settle(tester);
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.byType(BottomSheet), findsNothing);
+      expect(find.byType(MergeToolPage), findsNothing, reason: 'no empty page left behind');
+
+      await tester.tap(find.byKey(const ValueKey('import-button')));
+      await _settle(tester);
+      await tester.tap(find.byKey(const ValueKey('tool-pano')));
+      await _settle(tester);
+      expect(find.byType(MergeToolPage), findsOneWidget);
+      expect(find.byType(BottomSheet), findsOneWidget);
+      app.navigatorKey.currentState!.pop();
+      await _settle(tester);
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.byType(MergeToolPage), findsNothing);
+
+      await tester.tap(find.byKey(const ValueKey('import-button')));
+      await _settle(tester);
+      await tester.tap(find.byKey(const ValueKey('tool-live')));
+      await _settle(tester);
+      expect(find.byType(LiveToolPage), findsOneWidget, reason: 'opens without a preselected video: the video picker');
+    });
+
+    testWidgets('a detected card can be dismissed (not a group), remembered; the others stay; members are changed inside the tool', (tester) async {
+      final (app, _) = await _open(tester);
+      expect(find.byKey(const ValueKey('entry-dismiss')), findsNWidgets(3), reason: 'both detected groups and the video card');
+      await fixShot(tester, 'cards_with_dismiss');
+      await tester.tap(find.descendant(of: find.byKey(const ValueKey('entry-bracket-y0')), matching: find.byKey(const ValueKey('entry-dismiss'))));
+      await _settle(tester);
+      expect(app.detectedCards.length, 1);
+      expect(find.byKey(const ValueKey('entry-bracket-y0')), findsNothing);
+      expect(find.byKey(const ValueKey('entry-panorama-y3')), findsOneWidget);
+      expect(find.byKey(const ValueKey('entry-video')), findsOneWidget);
+      app.notifyListeners();
+      await tester.pump(_t);
+      expect(app.detectedCards.any((g) => g.kind == 'bracket'), isFalse, reason: 'stays dismissed');
+      // wrong members: the tool's own picker
+      await tester.tap(find.byKey(const ValueKey('entry-panorama-y3')));
+      await _settle(tester);
+      expect(find.byKey(const ValueKey('tool-pick')), findsOneWidget);
+    });
+  });
+
   group('HDR tool', () {
     testWidgets('opens from the card with the detected set; toggles, star, picker cancel restores', (tester) async {
       final (app, _) = await _open(tester);
@@ -180,7 +294,8 @@ void main() {
       expect(find.text('HDR 合成'), findsOneWidget);
       expect(find.text('参与合成 · 3 张'), findsOneWidget);
       expect(find.text('已识别 3 张包围曝光'), findsOneWidget);
-      expect(find.text('识别'), findsNWidgets(3));
+      expect(find.text('识别'), findsNothing, reason: 'the group line says it once; the tiles carry no 识别 tag');
+      expect(find.byKey(const ValueKey('tool-base-hint')), findsOneWidget);
       expect(find.text('开始合成'), findsOneWidget);
       await shot(tester, 'tool_hdr');
 
@@ -188,7 +303,8 @@ void main() {
       String star(String id) => find.byKey(ValueKey('base-$id')).evaluate().isEmpty ? '设为基准帧' : '基准帧';
       expect(star('y1'), '基准帧');
       expect(star('y0'), '设为基准帧');
-      await tester.tap(find.byKey(const ValueKey('star-y0')));
+      // the base frame carries a star (not a button); a long press on another photo makes it the base
+      await tester.longPress(find.byKey(const ValueKey('src-y0')));
       await tester.pump(_t);
       expect(star('y0'), '基准帧');
       expect(star('y1'), '设为基准帧');
@@ -349,7 +465,12 @@ void main() {
       expect(find.text('1/4'), findsOneWidget);
       expect(find.text('开始拼接'), findsOneWidget);
       await shot(tester, 'tool_pano');
-      await tester.tap(find.descendant(of: find.byKey(const ValueKey('tool-projection')), matching: find.text('球面')));
+      await tester.tap(find.descendant(of: find.byKey(const ValueKey('tool-projection')), matching: find.text('球形')));
+      expect(find.byKey(const ValueKey('tool-projection-hint')), findsOneWidget, reason: 'one sentence says what the choice looks like');
+      await tester.tap(find.descendant(of: find.byKey(const ValueKey('tool-projection')), matching: find.text('平面')));
+      await tester.pump(_t);
+      expect(find.textContaining('平面：'), findsOneWidget);
+      await tester.tap(find.descendant(of: find.byKey(const ValueKey('tool-projection')), matching: find.text('球形')));
       await tester.pump(_t);
       await tester.tap(find.byKey(const ValueKey('tool-crop')));
       await tester.pump(_t);
@@ -367,6 +488,34 @@ void main() {
       expect(o['longEdge'], AppState.panoLongEdge);
       expect(app.photos.first.kind, PhotoKind.pano);
       expect(find.text('全景已加入「今天」'), findsOneWidget);
+    });
+  });
+
+  group('unavailable features are not offered', () {
+    testWidgets('no merge build (iOS today): no merge cards, no 合成 in the selection bar; video card stays', (tester) async {
+      useWindow(tester, phoneSize);
+      final app = AppState.demo();
+      app.engine = _NoMergeEngine();
+      await pumpDapple(tester, app);
+      expect(find.text('HDR · 3 张包围曝光'), findsNothing);
+      expect(find.text('全景 · 4 张连续'), findsNothing);
+      expect(find.text('视频 → 动态照片'), findsOneWidget);
+      final done = app.photos.where((p) => p.status == PhotoStatus.done && p.kind == PhotoKind.photo).take(2).toList();
+      app.enterSelect(done[0].id);
+      app.toggleSelect(done[1].id);
+      await tester.pump(_t);
+      expect(find.byKey(const ValueKey('select-bar')), findsOneWidget);
+      expect(find.byKey(const ValueKey('sel-compose')), findsNothing);
+      expect(find.byKey(const ValueKey('sel-save')), findsOneWidget);
+    });
+
+    testWidgets('no video layer: no 视频 → 动态照片 card, merge cards stay', (tester) async {
+      final (app, _) = await _open(tester);
+      app.videoLayer = false;
+      app.notifyListeners();
+      await tester.pump(_t);
+      expect(find.text('视频 → 动态照片'), findsNothing);
+      expect(find.text('HDR · 3 张包围曝光'), findsOneWidget);
     });
   });
 
@@ -410,7 +559,7 @@ void main() {
           case 'thumbs':
             return List<String?>.filled((call.arguments['timesMs'] as List).length, null);
           case 'frame':
-            return call.arguments['dest'];
+            return {'path': call.arguments['dest'], 'kind': 'sdr-jpeg'};
           case 'trim':
             return {'path': call.arguments['dest'], 'actualStartMs': 4000, 'durationMs': 3000, 'frames': 90, 'audio': false};
         }
@@ -452,6 +601,15 @@ void main() {
       expect(find.text('封面 0:09'), findsOneWidget, reason: 'window moved right by 2.8 s, cover with it');
       await tester.tap(find.byKey(const ValueKey('live-mute')));
       await tester.pump(_t);
+      // 源色彩: 自动 / 标准 / S-Log3 / HLG; the choice goes to the decoder with every call
+      await tester.ensureVisible(find.byKey(const ValueKey('live-source')));
+      await tester.pump(_t);
+      expect(find.text('源色彩'), findsOneWidget);
+      for (final l in ['自动', '标准', 'S-Log3', 'HLG']) {
+        expect(find.text(l), findsOneWidget);
+      }
+      await tester.tap(find.text('S-Log3'));
+      await tester.pump(const Duration(milliseconds: 600));
 
       await tester.tap(find.byKey(const ValueKey('tool-main')));
       await tester.pump();
@@ -460,6 +618,9 @@ void main() {
       final trim = calls.firstWhere((c) => c.method == 'trim');
       expect(trim.arguments['durationMs'], 3000);
       expect(trim.arguments['mute'], false);
+      expect(trim.arguments['source'], 2, reason: 'S-Log3 chosen');
+      expect(calls.where((c) => c.method == 'frame').last.arguments['source'], 2);
+      expect(trim.arguments['compat'], false);
       expect(trim.arguments['startMs'], greaterThan(5000));
       expect(eng.motion.single['out'].toString().endsWith('_MP.jpg'), isTrue);
       expect(eng.motion.single['cover'] as double, inInclusiveRange(0, 4));
@@ -467,6 +628,90 @@ void main() {
       expect(app.photos.first.kind, PhotoKind.live);
       expect(app.photos.first.badge, '动态照片');
       expect(find.text('动态照片已加入「今天」'), findsOneWidget);
+    });
+
+    testWidgets('software-decoded video (10-bit 4:2:2): hint shown, clip re-encoded by the platform, no stream-copy fallback', (tester) async {
+      final (app, eng) = await _open(tester);
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      var trimFails = false;
+      messenger.setMockMethodCallHandler(const MethodChannel('dapple/live'), (call) async {
+        calls.add(call);
+        switch (call.method) {
+          case 'info':
+            return {'durationMs': 14000, 'width': 1920, 'height': 1080, 'rotation': 0, 'decodable': true, 'software': true, 'format': 'H.264 profile 122, chroma 4:2:2, 10-bit'};
+          case 'probe':
+            return {'decodable': true, 'hardware': false, 'software': true};
+          case 'thumbs':
+            return List<String?>.filled((call.arguments['timesMs'] as List).length, null);
+          case 'frame':
+            return {'path': call.arguments['dest'], 'kind': 'sdr-jpeg'};
+          case 'trim':
+            if (trimFails) throw PlatformException(code: 'live', message: 'encoder failed');
+            return {'path': call.arguments['dest'], 'actualStartMs': call.arguments['startMs'], 'durationMs': 3000, 'frames': 91, 'audio': false};
+        }
+        return null;
+      });
+      await tester.tap(find.byKey(const ValueKey('entry-video')));
+      await _settle(tester);
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.byKey(const ValueKey('live-software')), findsNothing, reason: 'no explanatory paragraph on the video tool page (owner rule: no technical copy)');
+      expect(find.textContaining('软件解码'), findsNothing);
+      expect(find.textContaining('10 位'), findsNothing);
+      expect(find.byKey(const ValueKey('live-undecodable')), findsNothing);
+
+      final job = await app.startLive(LiveDraft(video: _video(14)));
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(job.status, JobStatus.done);
+      expect(eng.motion.single.containsKey('mp4'), isTrue, reason: 'the platform clip is written, not the engine stream-copy cutter');
+      expect(app.photos.first.liveGen, Photo.liveGenCurrent);
+      expect(app.photos.first.liveSrc, isNotNull);
+      final back = Photo.fromJson(app.photos.first.toJson());
+      expect(back.liveGen, Photo.liveGenCurrent);
+      expect(back.liveStartMs, app.photos.first.liveStartMs);
+
+      // a failing software clip is a failure, never a stream copy of the undecodable stream
+      trimFails = true;
+      final before = app.photos.length;
+      final bad = await app.startLive(LiveDraft(video: _video(14)));
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(bad.status, JobStatus.failed);
+      expect(eng.motion.length, 1, reason: "no engine cutter after a failed software clip");
+      expect(app.photos.length, before);
+    });
+
+    testWidgets('undecodable video (e.g. 4:2:2 10-bit): no still is written, no Photo, clear error', (tester) async {
+      final (app, _) = await _open(tester);
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(const MethodChannel('dapple/live'), (call) async {
+        calls.add(call);
+        switch (call.method) {
+          case 'info':
+            return {'durationMs': 14000, 'width': 1920, 'height': 1080, 'rotation': 0, 'decodable': false, 'format': 'H.264 profile 122, chroma 4:2:2, 10-bit'};
+          case 'thumbs':
+            return List<String?>.filled((call.arguments['timesMs'] as List).length, null);
+          case 'frame':
+            throw PlatformException(code: 'unsupported', message: 'unsupported video: H.264 profile 122, chroma 4:2:2, 10-bit');
+        }
+        return null;
+      });
+      final photosBefore = app.photos.length;
+      await tester.tap(find.byKey(const ValueKey('entry-video')));
+      await _settle(tester);
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.byKey(const ValueKey('live-undecodable')), findsOneWidget);
+      expect(find.textContaining('无法正确解码'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('tool-main')));
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(calls.where((c) => c.method == 'trim'), isEmpty, reason: 'generate is disabled');
+
+      // and the engine path itself refuses: job fails, nothing is written or listed
+      final job = await app.startLive(LiveDraft(video: _video(14)));
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(job.status, JobStatus.failed);
+      expect(job.error, contains('无法正确解码'));
+      expect(app.photos.length, photosBefore);
+      expect(calls.where((c) => c.method == 'trim'), isEmpty);
+      expect(calls.where((c) => c.method == 'saveToGallery'), isEmpty);
     });
 
     testWidgets('no video preselected: the tool lists the MediaStore videos and a pick sets the window', (tester) async {

@@ -12,7 +12,11 @@
 #include <sstream>
 #include <string>
 
+#include "test_tmp.h"
 #include "color.h"
+#include "colour_metrics.h"
+#include "parallel.h"
+#include "sysperf.h"
 #include "dapple/camera.h"
 #include "dapple/dapple_c.h"
 #include "dapple/decoder.h"
@@ -21,6 +25,7 @@
 #include "dapple/look.h"
 #include "dapple/lut.h"
 #include "dapple/renderer.h"
+#include "render_f.h"
 #include "dapple/tone.h"
 #include "dapple/auto_adjust.h"
 #include "dapple/xmp_preset.h"
@@ -342,8 +347,8 @@ void testRenderer() {
     for (int c = 0; c < 3; ++c) src.linear.data[c] = 0.18f;
     EditParams up;
     up.exposure = 1.f;
-    const float a = Renderer(EditParams{}, cam, nullptr).renderFloat(src).data[1];
-    const float b = Renderer(up, cam, nullptr).renderFloat(src).data[1];
+    const float a = renderF(EditParams{}, cam, nullptr, src).data[1];
+    const float b = renderF(up, cam, nullptr, src).data[1];
     CHECK(b > a + 0.05f);
   }
   // Calibration lock: a neutral patch at 0.18 (scene-linear) renders like the Sony
@@ -353,7 +358,7 @@ void testRenderer() {
     src.sceneReferred = true;
     src.linear = ImageF(1, 1);
     for (int c = 0; c < 3; ++c) src.linear.data[c] = 0.18f;
-    const ImageF o = Renderer(EditParams{}, cam, nullptr).renderFloat(src);
+    const ImageF o = renderF(EditParams{}, cam, nullptr, src);
     CHECK_NEAR(o.data[1], 0.72, 0.05);
     // The fitted camera profile corrects the camera JPEG's slightly cooler neutral axis (a ProPhoto
     // grey is ~4 b* too yellow without it), so allow a small R/B offset.
@@ -365,8 +370,8 @@ void testRenderer() {
     SourceImage src = greyRamp(64, true, true);
     EditParams withLut;
     withLut.lutAmount = 100;
-    const ImageF a = Renderer(EditParams{}, cam, nullptr).renderFloat(src);
-    const ImageF b = Renderer(withLut, cam, &id).renderFloat(src);
+    const ImageF a = renderF(EditParams{}, cam, nullptr, src);
+    const ImageF b = renderF(withLut, cam, &id, src);
     double maxErr = 0;
     for (std::size_t i = 0; i < a.data.size(); ++i) maxErr = std::max(maxErr, std::fabs(double(a.data[i]) - b.data[i]));
     CHECK(maxErr < 1e-4);
@@ -429,7 +434,7 @@ void testTone() {
   src.linear = ImageF(64, 64);
   for (std::size_t i = 0; i < e.data.size(); ++i) src.linear.data[i] = color::srgbDecode(e.data[i]);
   auto meanOf = [&](const EditParams& p) {
-    const ImageF o = Renderer(p, cam, nullptr).renderFloat(src);
+    const ImageF o = renderF(p, cam, nullptr, src);
     double m = 0;
     for (float v : o.data) m += v;
     return m / double(o.data.size());
@@ -454,7 +459,7 @@ void testColorMatch() {
   src.sceneReferred = true;
   src.linear = ImageF(4, 4);
   for (float& v : src.linear.data) v = 0.18f;
-  const ImageF o = Renderer(EditParams{}, cam, nullptr).renderFloat(src);
+  const ImageF o = renderF(EditParams{}, cam, nullptr, src);
   CHECK(std::fabs(o.data[0] - o.data[1]) < 0.05f && std::fabs(o.data[1] - o.data[2]) < 0.05f);
 }
 
@@ -489,7 +494,7 @@ void testCameraRegistry() {
 }
 
 void testIngest() {
-  const fs::path dir = fs::temp_directory_path() / "dapple_ingest_test";
+  const fs::path dir = fs::temp_directory_path() / (std::string("dapple_ingest_test_") + testUniqueTag() + "");
   std::error_code ec;
   fs::remove_all(dir, ec);
   fs::create_directories(dir);
@@ -528,7 +533,7 @@ void testCApi() {
   CHECK(dapple_probe_json("nope.txt") == nullptr);
 
   // XMP -> JSON through the C API using a temp file.
-  const fs::path tmp = fs::temp_directory_path() / "dapple_capi_test";
+  const fs::path tmp = fs::temp_directory_path() / (std::string("dapple_capi_test_") + testUniqueTag() + "");
   std::error_code ec;
   fs::create_directories(tmp, ec);
   const fs::path xmp = tmp / "preset.xmp";
@@ -543,7 +548,7 @@ void testCApi() {
   }
 
   // Real photo, skipped when the sample folder is absent.
-  fs::path root = fs::path(std::u8string(u8"D:/图片"));
+  fs::path root;  // DAPPLE_SAMPLE_DIR only; no private default folder
   if (const char* env = std::getenv("DAPPLE_SAMPLE_DIR")) root = fs::path(std::u8string(env, env + std::strlen(env)));
   fs::path arw;
   if (fs::is_directory(root, ec)) {
@@ -628,6 +633,35 @@ void testCApi() {
   CHECK(dapple_session_render(s, "{not json", nullptr, 0, &img) == DAPPLE_ERROR);
   CHECK(std::string(dapple_last_error()).find("params") != std::string::npos);
 
+  // interactive frame API: image + analysis in one call, region render
+  {
+    DappleFrameRequest rq{};
+    rq.size = sizeof rq;
+    rq.long_edge = 512;
+    rq.flags = DAPPLE_FRAME_INTERACTIVE | DAPPLE_FRAME_ANALYSIS;
+    DappleImage fr{};
+    char* an = nullptr;
+    CHECK(dapple_session_render_frame(s, "{\"exposure\": 10, \"clarity\": 30}", nullptr, &rq, &fr, &an) == DAPPLE_OK);
+    CHECK(fr.rgba && std::max(fr.width, fr.height) == 512 && fr.rgba[3] == 255);
+    CHECK(an && std::string(an).find("\"histogram\":[") != std::string::npos);
+    dapple_free_image(&fr);
+    dapple_free_string(an);
+    rq.flags = 0;  // final quality, region at the lower right quarter
+    rq.region[0] = 0.5f; rq.region[1] = 0.5f; rq.region[2] = 1.f; rq.region[3] = 1.f;
+    rq.region_long_edge = 300;
+    CHECK(dapple_session_render_frame(s, "{\"exposure\": 10}", nullptr, &rq, &fr, nullptr) == DAPPLE_OK);
+    CHECK(fr.rgba && std::max(fr.width, fr.height) == 300);
+    dapple_free_image(&fr);
+    rq = DappleFrameRequest{};
+    rq.size = sizeof rq;
+    rq.flags = DAPPLE_FRAME_EXACT | DAPPLE_FRAME_ANALYSIS;
+    rq.long_edge = 256;
+    CHECK(dapple_session_render_frame(s, "", nullptr, &rq, &fr, &an) == DAPPLE_OK && fr.rgba && an);
+    dapple_free_image(&fr);
+    dapple_free_string(an);
+    CHECK(dapple_session_render_frame(s, "{bad", nullptr, &rq, &fr, nullptr) == DAPPLE_ERROR);
+  }
+
   const fs::path jpg = tmp / "out.jpg";
   CHECK(dapple_session_export_jpeg(s, "", nullptr, 512, 90, u8(jpg).c_str()) == DAPPLE_OK);
   CHECK(fs::exists(jpg, ec) && fs::file_size(jpg, ec) > 1000);
@@ -637,10 +671,10 @@ void testCApi() {
 
 // ---------------------------------------------------- full parameter set (chapter 6) ---
 
-// The 74 numeric keys of docs/design/requirements.md 6.3, spelled out independently of the code.
+// The 74 numeric keys of docs/design/requirements.md 6.3 + the engine-only "hdr" (single-image HDR), spelled out independently of the code.
 std::vector<std::string> contractKeys() {
   std::vector<std::string> k = {"exposure", "contrast", "highlights", "shadows", "whites", "blacks", "temp", "tint",
-                                "vibrance", "saturation", "clarity", "texture", "dehaze", "vignette", "grain",
+                                "vibrance", "saturation", "clarity", "texture", "dehaze", "vignette", "grain", "hdr",
                                 "sharpen", "sharpRadius", "nrLuma", "nrColor", "gr_blend", "gr_balance", "straighten"};
   for (const char* b : {"red", "orange", "yellow", "green", "aqua", "blue", "purple", "magenta"})
     for (const char* c : {"h", "s", "l"}) k.push_back(std::string("hsl_") + b + "_" + c);
@@ -687,13 +721,13 @@ double jsonNumber(const std::string& json, const std::string& key) {
 
 void testAllKeys() {
   const auto entries = schemaEntries();
-  CHECK(entries.size() == 77);  // 74 contract keys + lookStrength, toneStrength, lutAmount
+  CHECK(entries.size() == 89);  // 75 contract keys (incl. hdr) + lookStrength, toneStrength, lutAmount + 10 film keys (6 + film_shoot, film_print, film_black, film_latitude, film_wb)
   for (const std::string& k : contractKeys()) {
     const bool found = std::any_of(entries.begin(), entries.end(), [&](const SchemaEntry& e) { return e.key == k; });
     CHECK(found);
     if (!found) std::fprintf(stderr, "  missing contract key %s\n", k.c_str());
   }
-  CHECK(contractKeys().size() == 74);
+  CHECK(contractKeys().size() == 75);
 
   const std::string defJson = toJson(EditParams{});
   for (const SchemaEntry& e : entries) {
@@ -856,7 +890,7 @@ void testIdentityAtDefaults() {
   const CameraRegistry cams = CameraRegistry::withBuiltins();
   const CameraProfile& cam = cams.resolve("Sony", "ILCE-7RM5");
   const SourceImage disp = colourScene();
-  const ImageF ref = Renderer(EditParams{}, cam, nullptr).renderFloat(disp);
+  const ImageF ref = renderF(EditParams{}, cam, nullptr, disp);
 
   // Display-referred: all defaults (sharpen 40, nrColor 25 are the no-op level) change nothing,
   // whatever the style does at strength 0.
@@ -866,11 +900,11 @@ void testIdentityAtDefaults() {
   z.hasPalette = true;
   z.paletteX = 0.96f;
   z.paletteY = 0.04f;
-  CHECK(maxAbsDiff(ref, Renderer(z, cam, nullptr).renderFloat(disp)) == 0.0);
+  CHECK(maxAbsDiff(ref, renderF(z, cam, nullptr, disp)) == 0.0);
   EditParams neutralGeo;
   neutralGeo.crop = "orig";
   neutralGeo.rotate = 360;  // clamps to 0
-  CHECK(maxAbsDiff(ref, Renderer(neutralGeo, cam, nullptr).renderFloat(disp)) == 0.0);
+  CHECK(maxAbsDiff(ref, renderF(neutralGeo, cam, nullptr, disp)) == 0.0);
   CHECK(ref.width == disp.linear.width && ref.height == disp.linear.height);
 
   // Scene-referred: sharpen 0 / nrColor 0 is the previous untouched render; the style at
@@ -880,16 +914,16 @@ void testIdentityAtDefaults() {
   EditParams plain;
   plain.sharpen = 0;
   plain.nrColor = 0;
-  const ImageF a = Renderer(plain, cam, nullptr).renderFloat(scene);
+  const ImageF a = renderF(plain, cam, nullptr, scene);
   EditParams withStyleOff = plain;
   withStyleOff.look = "film";
   withStyleOff.lookStrength = 0;
-  CHECK(maxAbsDiff(a, Renderer(withStyleOff, cam, nullptr).renderFloat(scene)) == 0.0);
+  CHECK(maxAbsDiff(a, renderF(withStyleOff, cam, nullptr, scene)) == 0.0);
   // The default develop baseline (sharpen 40 + chroma NR 25) does act on RAW, but only slightly.
-  const ImageF b = Renderer(EditParams{}, cam, nullptr).renderFloat(scene);
+  const ImageF b = renderF(EditParams{}, cam, nullptr, scene);
   CHECK(maxAbsDiff(a, b) < 0.1);
   // deterministic
-  CHECK(maxAbsDiff(b, Renderer(EditParams{}, cam, nullptr).renderFloat(scene)) == 0.0);
+  CHECK(maxAbsDiff(b, renderF(EditParams{}, cam, nullptr, scene)) == 0.0);
 }
 
 void testSliderMonotonicity() {
@@ -900,7 +934,7 @@ void testSliderMonotonicity() {
   auto meanWith = [&](const char* key, double v, int ch = -1) {
     std::ostringstream in;
     in << "{\"" << key << "\": " << v << "}";
-    return meanOf(Renderer(*fromJson(in.str()), cam, nullptr).renderFloat(ramp), ch);
+    return meanOf(renderF(*fromJson(in.str()), cam, nullptr, ramp), ch);
   };
   // exposure, highlights, shadows, whites, blacks: brighter with a higher value
   for (const char* k : {"exposure", "highlights", "shadows", "whites", "blacks"}) {
@@ -909,7 +943,7 @@ void testSliderMonotonicity() {
     if (!(lo < mid && mid < hi)) std::fprintf(stderr, "  not monotone: %s %.4f %.4f %.4f\n", k, lo, mid, hi);
   }
   // identity at the default value
-  CHECK_NEAR(meanWith("exposure", 0), meanOf(Renderer(EditParams{}, cam, nullptr).renderFloat(ramp)), 0);
+  CHECK_NEAR(meanWith("exposure", 0), meanOf(renderF(EditParams{}, cam, nullptr, ramp)), 0);
   // temperature: red up / blue down
   CHECK(meanWith("temp", -60, 0) < meanWith("temp", 0, 0) && meanWith("temp", 0, 0) < meanWith("temp", 60, 0));
   CHECK(meanWith("temp", -60, 2) > meanWith("temp", 0, 2) && meanWith("temp", 0, 2) > meanWith("temp", 60, 2));
@@ -927,7 +961,7 @@ void testSliderMonotonicity() {
   auto chroma = [&](const char* key, double v) {
     std::ostringstream in;
     in << "{\"" << key << "\": " << v << "}";
-    return meanChroma(Renderer(*fromJson(in.str()), cam, nullptr).renderFloat(col));
+    return meanChroma(renderF(*fromJson(in.str()), cam, nullptr, col));
   };
   for (const char* k : {"saturation", "vibrance"}) CHECK(chroma(k, -60) < chroma(k, 0) && chroma(k, 0) < chroma(k, 60));
   CHECK(chroma("saturation", -100) < 0.01);
@@ -936,21 +970,21 @@ void testSliderMonotonicity() {
   auto corner = [&](double v) {
     std::ostringstream in;
     in << "{\"vignette\": " << v << "}";
-    const ImageF o = Renderer(*fromJson(in.str()), cam, nullptr).renderFloat(ramp);
+    const ImageF o = renderF(*fromJson(in.str()), cam, nullptr, ramp);
     return std::pair<double, double>{o.row(0)[0], o.row(4)[3 * 64]};
   };
   CHECK(corner(-80).first < corner(0).first && corner(80).first > corner(0).first);
   CHECK_NEAR(corner(-80).second, corner(0).second, 1e-3);
   // grading: a hue + saturation in the shadows tints dark pixels, global tints everything
   {
-    const ImageF base = Renderer(EditParams{}, cam, nullptr).renderFloat(ramp);
-    const ImageF sh = Renderer(*fromJson(R"({"gr_shadows_h": 240, "gr_shadows_s": 80})"), cam, nullptr).renderFloat(ramp);
-    const ImageF gl = Renderer(*fromJson(R"({"gr_global_h": 30, "gr_global_s": 80})"), cam, nullptr).renderFloat(ramp);
+    const ImageF base = renderF(EditParams{}, cam, nullptr, ramp);
+    const ImageF sh = renderF(*fromJson(R"({"gr_shadows_h": 240, "gr_shadows_s": 80})"), cam, nullptr, ramp);
+    const ImageF gl = renderF(*fromJson(R"({"gr_global_h": 30, "gr_global_s": 80})"), cam, nullptr, ramp);
     auto bMinusR = [](const ImageF& im, int x) { return double(im.row(0)[3 * x + 2] - im.row(0)[3 * x]); };
     CHECK(bMinusR(sh, 6) > bMinusR(base, 6) + 0.01);               // dark end turns blue
     CHECK_NEAR(bMinusR(sh, 120), bMinusR(base, 120), 0.01);        // bright end is left alone
     CHECK(bMinusR(gl, 120) < bMinusR(base, 120) - 0.01 && bMinusR(gl, 6) < bMinusR(base, 6));  // warm everywhere
-    const ImageF lum = Renderer(*fromJson(R"({"gr_global_l": 60})"), cam, nullptr).renderFloat(ramp);
+    const ImageF lum = renderF(*fromJson(R"({"gr_global_l": 60})"), cam, nullptr, ramp);
     CHECK(meanOf(lum) > meanOf(base));
   }
 }
@@ -971,7 +1005,7 @@ void testLocalOperations() {
     });
   };
   auto render = [&](const SourceImage& s, const char* json) {
-    return Renderer(*fromJson(json), cam, nullptr).renderFloat(s);
+    return renderF(*fromJson(json), cam, nullptr, s);
   };
   // variance of luma in the left (flat-ish) half
   auto leftVariance = [&](const ImageF& im) {
@@ -1040,7 +1074,7 @@ void testLocalOperations() {
     a.sharpen = 0;
     b.nrColor = 80;
     b.sharpen = 0;
-    CHECK(meanChroma(Renderer(b, cam, nullptr).renderFloat(cs)) < meanChroma(Renderer(a, cam, nullptr).renderFloat(cs)) * 0.7);
+    CHECK(meanChroma(renderF(b, cam, nullptr, cs)) < meanChroma(renderF(a, cam, nullptr, cs)) * 0.7);
   }
   const SourceImage flat = textured(1e9f, 0.f, 0.f);
   const ImageF g1 = render(flat, R"({"grain": 60})"), g2 = render(flat, R"({"grain": 60})");
@@ -1067,7 +1101,7 @@ void testGeometry() {
     o[1] = 0.1f + 0.8f * float(y) / float(H - 1);
     o[2] = 0.3f;
   });
-  auto render = [&](const char* json) { return Renderer(*fromJson(json), cam, nullptr).renderFloat(src); };
+  auto render = [&](const char* json) { return renderF(*fromJson(json), cam, nullptr, src); };
   auto dims = [&](const char* json) {
     const ImageF o = render(json);
     return std::pair<int, int>{o.width, o.height};
@@ -1109,14 +1143,14 @@ void testGeometry() {
     });
     for (const char* json : {R"({"straighten": 15})", R"({"straighten": -30})", R"({"straighten": 45, "crop": "1:1"})",
                              R"({"straighten": 10, "rot": 90})", R"({"straighten": 12, "flip": true, "crop": "16:9"})"}) {
-      const ImageF o = Renderer(*fromJson(json), cam, nullptr).renderFloat(framed);
+      const ImageF o = renderF(*fromJson(json), cam, nullptr, framed);
       float mn = 1.f;
       for (float v : o.data) mn = std::min(mn, v);
       CHECK(mn > 0.35f);
       if (mn <= 0.35f) std::fprintf(stderr, "  border visible with %s (min %.3f)\n", json, mn);
       CHECK(o.width <= 200 && o.height <= 200 && o.width > 20 && o.height > 20);
     }
-    const ImageF o = Renderer(*fromJson(R"({"straighten": 15})"), cam, nullptr).renderFloat(framed);
+    const ImageF o = renderF(*fromJson(R"({"straighten": 15})"), cam, nullptr, framed);
     CHECK_NEAR(double(o.width) / o.height, 200.0 / 120.0, 0.05);
     // sign: opposite angles give mirrored results, 0 is the identity
     const ImageF a = render(R"({"straighten": 8})"), b = render(R"({"straighten": -8})");
@@ -1130,7 +1164,7 @@ void testStyles() {
   const CameraRegistry cams = CameraRegistry::withBuiltins();
   const CameraProfile& cam = cams.resolve("Sony", "ILCE-7RM5");
   const SourceImage col = colourScene();
-  auto render = [&](const std::string& json) { return Renderer(*fromJson(json), cam, nullptr).renderFloat(col); };
+  auto render = [&](const std::string& json) { return renderF(*fromJson(json), cam, nullptr, col); };
   const ImageF base = render("{}");
   CHECK(looks().size() == 9);
   const char* ids[] = {"std", "warm", "amber", "rose", "neutral", "cool", "teal", "film", "bw"};
@@ -1176,7 +1210,7 @@ void testStyles() {
   // film: lifted blacks (fade) and grain
   {
     const SourceImage dark = makeDisplay(64, 64, [](int, int, float* o) { o[0] = o[1] = o[2] = 0.f; });
-    const ImageF f = Renderer(*fromJson(R"({"look": "film"})"), cam, nullptr).renderFloat(dark);
+    const ImageF f = renderF(*fromJson(R"({"look": "film"})"), cam, nullptr, dark);
     CHECK(meanOf(f) > 0.02);
   }
 }
@@ -1225,6 +1259,224 @@ void testCApiPreviews(DappleSession* s) {
   dapple_free_image(&img);
 }
 
+
+// -------------------------------------------------- baked (lattice) path vs direct path ---
+
+// Scene-referred test image covering many stops and saturated colours (deterministic).
+SourceImage bakeScene(int w, int h) {
+  SourceImage s;
+  s.sceneReferred = true;
+  s.linear = ImageF(w, h);
+  std::mt19937 rng(12345);
+  std::uniform_real_distribution<float> U(0.f, 1.f);
+  for (int y = 0; y < h; ++y)
+    for (int x = 0; x < w; ++x) {
+      float* p = s.linear.row(y) + 3 * x;
+      const float level = std::exp2(-9.f + 9.5f * (0.5f * U(rng) + 0.5f * float(x) / float(w)));  // 2^-9 .. 2^0.5
+      float c[3] = {U(rng), U(rng), U(rng)};
+      if (U(rng) < 0.25f) c[int(U(rng) * 3) % 3] = 0.f;  // fully saturated colours
+      const float luma = 0.288f * c[0] + 0.712f * c[1] + 0.0001f;
+      for (int k = 0; k < 3; ++k) p[k] = std::min(1.2f, level * c[k] / luma * 0.6f);
+    }
+  return s;
+}
+
+struct DeStats {
+  double mean = 0, p99 = 0, max = 0;
+};
+
+DeStats deltaE(const ImageF& a, const ImageF& b) {
+  std::vector<double> de;
+  for (std::size_t i = 0; i + 2 < a.data.size(); i += 3) {
+    const auto la = metrics::srgbToLab(&a.data[i]);
+    const auto lb = metrics::srgbToLab(&b.data[i]);
+    de.push_back(metrics::deltaE2000(la, lb));
+  }
+  std::sort(de.begin(), de.end());
+  DeStats r;
+  for (double d : de) r.mean += d;
+  r.mean /= double(de.size());
+  r.p99 = de[std::size_t(double(de.size()) * 0.99)];
+  r.max = de.back();
+  return r;
+}
+
+void testBakedPath() {
+  const CameraRegistry cams = CameraRegistry::withBuiltins();
+  const CameraProfile& cam = cams.resolve("Sony", "ILCE-7RM5");
+  const SourceImage scene = bakeScene(320, 240);
+  const SourceImage disp = colourScene(160, 120);
+
+  std::vector<std::pair<const char*, EditParams>> cases;
+  cases.push_back({"defaults", EditParams{}});
+  {
+    EditParams p;
+    p.exposure = 0.5f;
+    p.contrast = 20;
+    p.shadows = 35;
+    p.highlights = -40;
+    p.toneStrength = 60;
+    cases.push_back({"auto-like", p});
+  }
+  {
+    EditParams p;
+    p.temperature = 30;
+    p.tint = -10;
+    p.vibrance = 40;
+    p.saturation = 20;
+    p.hsl[kOrange].saturation = 30;
+    p.hsl[kBlue].hue = -30;
+    p.hsl[kGreen].luminance = 25;
+    p.gradeShadows = {220, 40, -5};
+    p.gradeHighlights = {40, 30, 5};
+    p.gradeGlobal = {10, 10, 0};
+    p.look = "teal";
+    p.hasPalette = true;
+    p.paletteX = 0.8f;
+    p.paletteY = 0.3f;
+    p.toneCurve = {{0, 0}, {64, 50}, {192, 210}, {255, 255}};
+    p.toneCurveBlue = {{0, 10}, {255, 245}};
+    p.parametricLights = 30;
+    cases.push_back({"heavy colour", p});
+  }
+  {
+    EditParams p;
+    p.look = "film";
+    p.exposure = -1.f;
+    p.whites = 30;
+    p.blacks = -30;
+    cases.push_back({"film look", p});
+  }
+  {
+    EditParams p;
+    p.look = "bw";
+    p.vignette = -40;
+    cases.push_back({"bw + vignette", p});
+  }
+
+  for (const SourceImage* src : {&scene, &disp})
+    for (const auto& [name, p] : cases) {
+      Renderer r(p, cam, nullptr);
+      const ImageF ref = r.renderFloat(*src, false);
+      for (int n : {41, 65}) {
+        const auto lut = r.bake(*src, n);
+        FastOptions fo;
+        fo.spatial = SpatialQuality::Off;
+        const ImageF got = r.renderBakedFloat(*src, *lut, fo);
+        CHECK(got.width == ref.width && got.height == ref.height);
+        const DeStats d = deltaE(ref, got);
+        if (d.mean >= 0.5 || (n == 65 && d.mean >= 0.3))
+          std::fprintf(stderr, "  %s n=%d (%s): mean dE %.3f p99 %.2f max %.2f\n", name, n, src == &scene ? "scene" : "display", d.mean, d.p99, d.max);
+        CHECK(d.mean < 0.5);
+        if (n == 65) CHECK(d.mean < 0.3);
+      }
+    }
+
+  // geometry + vignette + cropping through the baked path match the direct path
+  {
+    EditParams p;
+    p.crop = "1:1";
+    p.straighten = 4.f;
+    p.vignette = -50.f;
+    p.look = "warm";
+    Renderer r(p, cam, nullptr);
+    const ImageF ref = r.renderFloat(scene, false);
+    const auto lut = r.bake(scene, 65);
+    FastOptions fo;
+    fo.spatial = SpatialQuality::Off;
+    const ImageF got = r.renderBakedFloat(scene, *lut, fo);
+    CHECK(got.width == ref.width && got.height == ref.height);
+    CHECK(deltaE(ref, got).mean < 0.5);
+  }
+
+  // region render: the full region at natural scale equals the plain render; half the width halves the size
+  {
+    EditParams p;
+    p.look = "warm";
+    Renderer r(p, cam, nullptr);
+    const auto lut = r.bake(scene, 33);
+    FastOptions fo;
+    fo.spatial = SpatialQuality::Off;
+    const ImageF whole = r.renderBakedFloat(scene, *lut, fo);
+    fo.region.outLongEdge = std::max(whole.width, whole.height);
+    fo.region.x1 = 1.f;
+    fo.region.y1 = 1.f;
+    fo.region.x0 = 1e-3f;  // forces the region path
+    const ImageF reg = r.renderBakedFloat(scene, *lut, fo);
+    CHECK(std::abs(reg.width - whole.width) <= 1 && std::abs(reg.height - whole.height) <= 1);
+    FastOptions half;
+    half.spatial = SpatialQuality::Off;
+    half.region = {0.f, 0.f, 0.5f, 1.f, 0};
+    int w = 0, h = 0;
+    r.fastSize(scene, half.region, w, h);
+    CHECK(w == whole.width / 2 && h == whole.height);
+    const ImageF left = r.renderBakedFloat(scene, *lut, half);
+    CHECK(left.width == w && left.height == h);
+    // pixels of the left half agree with the plain render (cubic sampling at 1:1 vs exact copy)
+    double md = 0;
+    for (int y = 4; y < h - 4; ++y)
+      for (int x = 4; x < w - 4; ++x)
+        for (int c = 0; c < 3; ++c) md += std::fabs(left.row(y)[3 * x + c] - whole.row(y)[3 * x + c]);
+    md /= double((h - 8) * (w - 8) * 3);
+    CHECK(md < 0.02);
+  }
+
+  // C API frame
+  {
+    CHECK(dapple_session_render_frame(nullptr, "", nullptr, nullptr, nullptr, nullptr) == DAPPLE_ERROR);
+    DappleImage none{};
+    CHECK(dapple_session_render_frame(nullptr, "", nullptr, nullptr, &none, nullptr) == DAPPLE_ERROR);
+  }
+}
+
+// big.LITTLE classification and the interactive pool's cpu set; the pool itself (spin-then-block) must give
+// the same result as a serial loop for many back-to-back small jobs.
+void testSchedulingPolicy() {
+  using dapple::sys::classify;
+  using dapple::sys::poolCpus;
+  // classify() is the same everywhere; poolCpus() is not: Darwin has no cpu capacity files and no affinity API, so the pool size there is
+  // the performance-core count of the device (sysperf.h applePerfCores), capped by the cpu total, whatever the topology says.
+  // Snapdragon 680: 4x A73 (cap 1024) + 4x A53 (~400)
+  auto sd680 = classify({400, 400, 400, 400, 1024, 1024, 1024, 1024});
+  CHECK(sd680.hetero() && sd680.perf.size() == 4 && sd680.efficient.size() == 4);
+  // Helio G85: 2x A75 + 6x A55
+  auto g85 = classify({430, 430, 430, 430, 430, 430, 1024, 1024});
+  CHECK(g85.hetero() && g85.perf.size() == 2);
+  // 8 Elite (2 prime + 6 performance, all >= 60% of the prime): homogeneous for our purpose
+  auto elite = classify({870, 870, 870, 870, 870, 870, 1024, 1024});
+  CHECK(!elite.hetero());
+  // unknown capacities (emulator, desktop): no split
+  auto unk = classify({-1, -1, -1, -1});
+  CHECK(!unk.hetero());
+  CHECK(classify({}).total == 0);
+#if defined(__APPLE__)
+  {
+    const std::size_t perfCores = std::size_t(dapple::sys::applePerfCores());
+    CHECK(perfCores >= 1);
+    for (const auto* t : {&sd680, &g85, &elite, &unk})
+      CHECK(poolCpus(*t).size() == std::min<std::size_t>(perfCores, std::size_t(std::max(1, t->total))));
+    CHECK(poolCpus(classify({})).size() == 1);  // an empty topology still gets one worker
+    CHECK(poolCpus(classify({-1})).size() == 1);
+  }
+#else
+  // the Android / Linux policy (injected topologies)
+  CHECK(poolCpus(sd680) == std::vector<int>({4, 5, 6, 7}));  // 4 big cores: the pool lives on them
+  CHECK(poolCpus(g85).size() == 8);                           // too few big cores: every cpu takes part
+  CHECK(poolCpus(elite).size() == 8);                         // homogeneous: no pinning
+  CHECK(poolCpus(unk).size() == 4);
+#endif
+  // many tiny jobs back to back (exercises the spin / wake hand-off)
+  std::vector<int> v(997, 0);
+  long long want = 0;
+  for (int rep = 0; rep < 300; ++rep) {
+    dapple::parallelFor(int(v.size()), [&](int i) { v[std::size_t(i)] += i % 7; }, 3);
+    for (std::size_t i = 0; i < v.size(); ++i) want += int(i) % 7;
+  }
+  long long got = 0;
+  for (int x : v) got += x;
+  CHECK(got == want);
+}
+
 }  // namespace
 
 int main() {
@@ -1239,7 +1491,8 @@ int main() {
                      {"ingest", testIngest},            {"c api", testCApi},
                      {"all keys", testAllKeys},         {"identity at defaults", testIdentityAtDefaults},
                      {"slider monotonicity", testSliderMonotonicity}, {"local operations", testLocalOperations},
-                     {"geometry", testGeometry},        {"styles", testStyles}};
+                     {"geometry", testGeometry},        {"styles", testStyles},
+                     {"baked path", testBakedPath},  {"scheduling policy", testSchedulingPolicy}};
   for (const T& t : tests) {
     const int before = g_failures;
     t.fn();

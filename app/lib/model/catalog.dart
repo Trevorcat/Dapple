@@ -38,7 +38,7 @@ const dLooks = <DLook>[
   DLook('cool', '冷调', '冷色 · 安静', 'cool', 0.44, 0.74, [Color(0xFFCFE2F7), Color(0xFF6F93BD)]),
   DLook('teal', '青橙', '冷暖互补 · 电影感', 'cool', 0.62, 0.62, [Color(0xFFF0A55E), Color(0xFF2F8A8F)],
       contrast: 1.04, sat: 1.08, sepia: 0.1),
-  DLook('film', '胶片', '偏暖 · 灰黑位 · 颗粒', 'film', 0.46, 0.40, [Color(0xFFEFE1C4), Color(0xFF9C8A6B)],
+  DLook('film', '胶片感', '偏暖 · 灰黑位 · 颗粒', 'film', 0.46, 0.40, [Color(0xFFEFE1C4), Color(0xFF9C8A6B)],
       sepia: 0.22, contrast: 0.94, bright: 1.03),
   DLook('bw', '黑白', '单色 · 高反差', 'bw', 0.50, 0.50, [Color(0xFFF5F5F5), Color(0xFF1C1C1C)], gray: 1, contrast: 1.12),
 ];
@@ -49,7 +49,7 @@ DLook lookById(String? id) => dLooks.firstWhere((l) => l.id == id, orElse: () =>
 
 class Preset {
   const Preset(this.id, this.name, this.spec, this.maxCount, this.defRatio, this.ratios, this.longEdge, this.app,
-      {this.package});
+      {this.package, this.iosScheme});
   final String id, name, spec;
   final int? maxCount;
   final String defRatio;
@@ -63,21 +63,23 @@ class Preset {
 
   /// Android package for the "open app" fallback.
   final String? package;
+
+  /// iOS URL scheme for the same fallback (data only; the iOS service opens it with canOpenURL / openURL, and the schemes must be listed in
+  /// LSApplicationQueriesSchemes). docs/design/publish-presets.md has the sources and confidence.
+  final String? iosScheme;
 }
 
-// All counts / sizes / ratios are second-hand assumptions (requirements 4.11.2 [待验]).
+// Counts / sizes / ratios: see docs/design/publish-presets.md for what is verified (Instagram) and what is still an assumption (requirements 4.11.2 [待验]).
 const presets = <Preset>[
-  Preset('wechat', '朋友圈', '原比例 · 九宫格', 9, 'orig', ['orig', '1:1'], 1440, '微信', package: 'com.tencent.mm'),
-  Preset('xhs', '小红书', '3:4 · 多图', 18, '3:4', ['3:4', 'orig'], 2048, '小红书', package: 'com.xingin.xhs'),
-  Preset('weibo', '微博', '原比例 · 多图', 18, 'orig', ['orig', '1:1'], null, '微博', package: 'com.sina.weibo'),
+  Preset('wechat', '朋友圈', '原比例 · 九宫格', 9, 'orig', ['orig', '1:1'], 1440, '微信', package: 'com.tencent.mm', iosScheme: 'weixin://'),
+  Preset('xhs', '小红书', '3:4 · 多图', 18, '3:4', ['3:4', '1:1', 'orig'], 2048, '小红书', package: 'com.xingin.xhs', iosScheme: 'xhsdiscover://'),
+  Preset('weibo', '微博', '原比例 · 多图', 18, 'orig', ['orig', '1:1'], null, '微博', package: 'com.sina.weibo', iosScheme: 'sinaweibo://'),
   Preset('douyin', '抖音图文', '3:4 · 图文', null, '3:4', ['3:4', '9:16'], 2048, '抖音',
-      package: 'com.ss.android.ugc.aweme'),
+      package: 'com.ss.android.ugc.aweme', iosScheme: 'snssdk1128://'),
   Preset('ig', 'Instagram', '4:5 · 轮播', 20, '4:5', ['4:5', '1:1', 'orig'], 2048, 'Instagram',
-      package: 'com.instagram.android'),
+      package: 'com.instagram.android', iosScheme: 'instagram://'),
   Preset('other', '其他 App', '系统分享', null, 'orig', ['orig'], null, null),
 ];
-
-const exportSizes = [1440, 2048, 2560, 3840];
 
 // ---------------------------------------------------------------- demo scenes
 
