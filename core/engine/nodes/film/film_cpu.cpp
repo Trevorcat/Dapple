@@ -8,7 +8,11 @@
 #include <atomic>
 #include <algorithm>
 #include <cmath>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <vector>
 
@@ -21,6 +25,42 @@ namespace dapple::engine::filmnode {
 thread_local fd::Arena* g_frameArena = nullptr;
 
 using dapple::parallelFor;
+
+// ---- opt-in per-node thread-CPU timers ---------------------------------------------------------------------------------------------------------
+bool nodeProfileOn() {
+  static const bool on = [] { const char* e = std::getenv("DAPPLE_SPATIAL_PROFILE"); return e && e[0] && e[0] != '0'; }();
+  return on;
+}
+namespace {
+constexpr int kNodeProf = 11;
+constexpr const char* kNodeProfName[kNodeProf] = {"exposure", "blur_exposure", "dir_field", "develop", "grain", "print_exposure", "enlarger_blur", "print_scan", "glare", "scan", "grain_sample"};
+std::atomic<long long> g_nodeNs[kNodeProf];
+long long threadCpuNs() {
+#if defined(__APPLE__) || defined(__linux__)
+  timespec ts;
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+  return ts.tv_sec * 1000000000LL + ts.tv_nsec;
+#else
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+#endif
+}
+struct NodeCpuTimer {
+  int id;
+  long long t0;
+  explicit NodeCpuTimer(int i) : id(i), t0(nodeProfileOn() ? threadCpuNs() : 0) {}
+  ~NodeCpuTimer() {
+    if (t0) g_nodeNs[id] += threadCpuNs() - t0;
+  }
+};
+}  // namespace
+void nodeProfileReset() {
+  for (auto& g : g_nodeNs) g = 0;
+}
+std::vector<NodeCpuNs> nodeProfileSnapshot() {
+  std::vector<NodeCpuNs> v;
+  for (int i = 0; i < kNodeProf; ++i) v.push_back({kNodeProfName[i], g_nodeNs[i].load()});
+  return v;
+}
 
 namespace {
 
@@ -147,6 +187,7 @@ float* nodeScratch(std::size_t floats) {
 
 // ---- FilmExposure -----------------------------------------------------------------------------------------------------------------
 Status runExposure(const CpuCtx& c, const void* res, std::span<const ImageView> in, std::span<const ImageView> out) {
+  NodeCpuTimer prof_(0);
   if (in.empty() || out.empty() || c.tables.empty()) return Status::Internal;
   const FilmResolved& r = R(res);
   const auto pd = planOf(r);
@@ -172,6 +213,7 @@ Status runExposure(const CpuCtx& c, const void* res, std::span<const ImageView> 
 
 // ---- FilmBlurExposure ---------------------------------------------------------------------------------------------------------------
 Status runBlurExposure(const CpuCtx&, const void* res, std::span<const ImageView> in, std::span<const ImageView> out) {
+  NodeCpuTimer prof_(1);
   if (in.empty() || out.empty()) return Status::Internal;
   const FilmResolved& r = R(res);
   const auto pd = planOf(r);
@@ -238,6 +280,7 @@ Status runBlurExposure(const CpuCtx&, const void* res, std::span<const ImageView
 
 // ---- FilmDirField -----------------------------------------------------------------------------------------------------------------------
 Status runDirField(const CpuCtx& c, const void* res, std::span<const ImageView> in, std::span<const ImageView> out) {
+  NodeCpuTimer prof_(2);
   if (in.empty() || out.empty() || c.tables.empty()) return Status::Internal;
   const FilmResolved& r = R(res);
   const auto pd = planOf(r);
@@ -311,6 +354,7 @@ Status runDirField(const CpuCtx& c, const void* res, std::span<const ImageView> 
 // ---- FilmDevelop ----------------------------------------------------------------------------------------------------------------------------
 // in[0] = E2 (planar, covers the frame), in[1] (optional) = q field (planar, covers the frame), out[0] = density D (planar window).
 Status runDevelop(const CpuCtx& c, const void* res, std::span<const ImageView> in, std::span<const ImageView> out) {
+  NodeCpuTimer prof_(3);
   if (in.empty() || out.empty() || c.tables.empty()) return Status::Internal;
   const FilmResolved& r = R(res);
   const auto pd = planOf(r);
@@ -344,6 +388,7 @@ Status runDevelop(const CpuCtx& c, const void* res, std::span<const ImageView> i
 // ---- FilmGrain ------------------------------------------------------------------------------------------------------------------------------
 // in[0] = density planes covering out rect grown by (dye + blur halo), out[0] = density planes (may alias in[0]).
 Status runGrain(const CpuCtx&, const void* res, std::span<const ImageView> in, std::span<const ImageView> out) {
+  NodeCpuTimer prof_(4);
   if (in.empty() || out.empty()) return Status::Internal;
   const FilmResolved& r = R(res);
   const auto pd = planOf(r);
@@ -378,9 +423,10 @@ Status runGrain(const CpuCtx&, const void* res, std::span<const ImageView> in, s
     const fd::GrainChannelPlan& gc = gp.ch[ch];
     bool dyeBlur = false;
     for (int l = 0; l < gc.layers; ++l) dyeBlur |= pd->dye[ch][l].r > 0;
+    { NodeCpuTimer tg_(10);
     for (int ly = 0; ly < lh; ++ly)
       K.grainRow(gc, planeRow(Din, ch, y0 + ly, x0), A0 + ly * ls, A1 + ly * ls, A2 + ly * ls, lw, x0, y0 + ly, pd->streamGrain[ch],
-                 dyeBlur ? 0 : 1);
+                 dyeBlur ? 0 : 1); }
     float* G = A0;
     if (dyeBlur) {
       G = Sp;
@@ -435,6 +481,7 @@ Status runGrain(const CpuCtx&, const void* res, std::span<const ImageView> in, s
 // ---- FilmPrintExposure (enlarger diffusion path) ----------------------------------------------------------------------------------------------
 // in[0] = density planes (covers out rect), out[0] = linear paper exposure planes (a window of the frame-sized planes).
 Status runPrintExposure(const CpuCtx& c, const void* res, std::span<const ImageView> in, std::span<const ImageView> out) {
+  NodeCpuTimer prof_(5);
   if (in.empty() || out.empty() || c.tables.empty()) return Status::Internal;
   const FilmResolved& r = R(res);
   const auto pd = planOf(r);
@@ -470,6 +517,7 @@ Status runPrintExposure(const CpuCtx& c, const void* res, std::span<const ImageV
 // ---- FilmEnlargerBlur (enlarger diffusion path) -------------------------------------------------------------------------------------------------
 // Whole-frame node: in[0] and out[0] are frame-sized planar paper exposure; out[0] = the exposure through the filter mixtures.
 Status runEnlargerBlur(const CpuCtx&, const void* res, std::span<const ImageView> in, std::span<const ImageView> out) {
+  NodeCpuTimer prof_(6);
   if (in.empty() || out.empty()) return Status::Internal;
   const FilmResolved& r = R(res);
   const auto pd = planOf(r);
@@ -495,6 +543,7 @@ Status runEnlargerBlur(const CpuCtx&, const void* res, std::span<const ImageView
 // Enlarger diffusion path: in[0] = the filtered linear paper exposure of the whole frame (read with the reflect boundary against
 // CpuCtx::frame); the node applies log10, the paper curves and the scan LUT instead of the density LUT.
 Status runPrintScan(const CpuCtx& c, const void* res, std::span<const ImageView> in, std::span<const ImageView> out) {
+  NodeCpuTimer prof_(7);
   if (in.empty() || out.empty() || c.tables.empty()) return Status::Internal;
   const FilmResolved& r = R(res);
   const auto pd = planOf(r);
@@ -533,6 +582,7 @@ Status runPrintScan(const CpuCtx& c, const void* res, std::span<const ImageView>
 // in[0] = interleaved display sRGB (covers out rect), out[0] = linear-light planes: sRGB decode, plus the stochastic glare
 // (blurred log-normal hash field minus its baked mean) when the paper print has glare.
 Status runGlare(const CpuCtx& c, const void* res, std::span<const ImageView> in, std::span<const ImageView> out) {
+  NodeCpuTimer prof_(8);
   if (in.empty() || out.empty() || c.tables.empty()) return Status::Internal;
   const FilmResolved& r = R(res);
   const auto pd = planOf(r);
@@ -593,6 +643,7 @@ Status runGlare(const CpuCtx& c, const void* res, std::span<const ImageView> in,
 // ---- FilmScan ---------------------------------------------------------------------------------------------------------------------------------
 // in[0] = linear-light planes covering out rect grown by (scanner blur + unsharp radius), out[0] = interleaved display sRGB.
 Status runScan(const CpuCtx&, const void* res, std::span<const ImageView> in, std::span<const ImageView> out) {
+  NodeCpuTimer prof_(9);
   if (in.empty() || out.empty()) return Status::Internal;
   const FilmResolved& r = R(res);
   const auto pd = planOf(r);

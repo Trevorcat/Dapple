@@ -55,6 +55,11 @@ struct GrainPlan {
   double blurSigma = 0;
   GrainChannelPlan ch[3];
 };
+// Standard normal quantile table of the grain sampler: kNormalQuantileCells + 1 floats, entry j = Phi^-1(j / cells) (the end entries keep the mean of the
+// outer cells), scaled so that the piecewise-linear quantile function has variance exactly 1. A uniform 32-bit word w maps to
+// T[w >> 20] + frac(w) (T[(w >> 20) + 1] - T[w >> 20]). Shared by the CPU kernels and the GPU grain shader (appended to its table buffer).
+constexpr int kNormalQuantileCells = 4096;
+const float* normalQuantileTable();
 
 struct SpatialPlan {
   int W = 0, H = 0;

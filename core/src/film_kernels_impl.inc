@@ -239,22 +239,37 @@ static K_INLINE float pxExp10(float x) {
 // With a fit the linear exposure is the fitted one (10^x'): the staged paths (spatial effects mix the exposure) take the fit through it. Pixels with
 // (dl, ds) == (0, 0) keep e as it is.
 static void exposure(const KView& k, const float* rgb, float* e, int n, float scale, std::size_t p0) {
-  exposureNoFit(k, rgb, e, n, scale);
-  if (!k.fit) return;
+  if (!k.fit) {
+    exposureNoFit(k, rgb, e, n, scale);
+    return;
+  }
+  // One pass over cache-hot blocks: exposure, fit terms, log10 (flat over the 3m floats, four at a time: no wasted fourth lane), the fit on the log,
+  // 10^x' (branch-free loop, vectorised). Pixels with (dl, ds) == (0, 0) keep their exposure bit-exact.
   constexpr int B = 256;
-  float dl[B], ds[B], x[3 * B];
+  float dl[B], ds[B], x[3 * B + 4];
   for (int i0 = 0; i0 < n; i0 += B) {
     const int m = n - i0 < B ? n - i0 : B;
-    k.fit->hook.terms(k.fit->hook.ctx, p0 + std::size_t(i0), rgb + 3 * std::size_t(i0), m, dl, ds);
+    const float* in = rgb + 3 * std::size_t(i0);
     float* ee = e + 3 * std::size_t(i0);
-    logE(k, ee, x, m);
+    k.fit->hook.terms(k.fit->hook.ctx, p0 + std::size_t(i0), in, m, dl, ds);
+    exposureNoFit(k, in, ee, m, scale);
+    const int m3 = 3 * m;
+    for (int j = 0; j < m3; ++j) x[j] = ee[j];
+    for (int j = m3; j < m3 + 4; ++j) x[j] = 1.f;
+    for (int j = 0; j < m3; j += 4) {
+      const f4 lg = pxLogE(ld4(x + j));
+      std::memcpy(x + j, &lg, sizeof(f4));
+    }
     fitLog(k, x, dl, ds, m);
+    // 10^x' as one flat branch-free loop (vectorises), then the select that keeps the untouched pixels bit-exact
+#pragma clang loop vectorize(enable) interleave(enable)
+    for (int j = 0; j < m3; ++j) {
+      const float v = pxExp10(x[j]) - 1e-10f;
+      x[j] = v > 0.f ? v : 0.f;
+    }
     for (int i = 0; i < m; ++i) {
       if (dl[i] == 0.f && ds[i] == 0.f) continue;
-      for (int c = 0; c < 3; ++c) {
-        const float v = pxExp10(x[3 * i + c]) - 1e-10f;
-        ee[3 * i + c] = v > 0.f ? v : 0.f;
-      }
+      ee[3 * i] = x[3 * i], ee[3 * i + 1] = x[3 * i + 1], ee[3 * i + 2] = x[3 * i + 2];
     }
   }
 }

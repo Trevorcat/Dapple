@@ -9,21 +9,30 @@
 #include "film_spatial.h"
 #include "parallel.h"
 
-#ifdef DAPPLE_SPATIAL_PROFILE  // per-section tile-pass timers (nanoseconds summed over threads), printed by renderSpatial
+// Opt-in per-section timers of the tile pass: DAPPLE_SPATIAL_PROFILE=1 in the environment. Thread CPU time (nanoseconds summed over the threads: robust
+// against a loaded machine), printed by renderSpatial after each frame. Off: one predictable branch per tile section.
 #include <atomic>
 #include <cstdio>
-static std::atomic<long long> gProf[8];
-#define PROF_BEGIN auto prof_t = std::chrono::steady_clock::now();
-#define PROF_LAP(i)                                                                                    \
-  {                                                                                                    \
-    const auto n_ = std::chrono::steady_clock::now();                                                  \
-    gProf[i] += std::chrono::duration_cast<std::chrono::nanoseconds>(n_ - prof_t).count();             \
-    prof_t = n_;                                                                                       \
-  }
+#include <cstdlib>
+#include <ctime>
+static std::atomic<long long> gProf[10];
+static const bool gProfOn = [] { const char* e = std::getenv("DAPPLE_SPATIAL_PROFILE"); return e && e[0] && e[0] != '0'; }();
+static long long threadNs() {
+#if defined(__APPLE__) || defined(__linux__)
+  timespec ts;
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+  return ts.tv_sec * 1000000000LL + ts.tv_nsec;
 #else
-#define PROF_BEGIN
-#define PROF_LAP(i)
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 #endif
+}
+#define PROF_BEGIN long long prof_t = gProfOn ? threadNs() : 0;
+#define PROF_LAP(i)                          \
+  if (gProfOn) {                             \
+    const long long n_ = threadNs();         \
+    gProf[i] += n_ - prof_t;                 \
+    prof_t = n_;                             \
+  }
 
 namespace dapple::film::detail {
 namespace {
@@ -177,6 +186,7 @@ void renderSpatial(const SpatialRenderArgs& a, const ImageF& in, ImageF& out, Sp
       H,
       [&](int y) {
         thread_local std::vector<float> row;
+        PROF_BEGIN
         if (int(row.size()) < 3 * W) row.resize(std::size_t(3) * W);
         ks.exposure(view, in.row(y), row.data(), W, a.scale, std::size_t(y) * std::size_t(W));
         deinterleave(row.data(), cur[0].row(y), cur[1].row(y), cur[2].row(y), W);
@@ -185,6 +195,7 @@ void renderSpatial(const SpatialRenderArgs& a, const ImageF& in, ImageF& out, Sp
           for (int i = 0; i < 3 * W; ++i) m = std::max(m, row[i]);
           rowMax[y] = m;
         }
+        PROF_LAP(7)
       },
       4);
   if (pl.boost) {
@@ -545,11 +556,11 @@ void renderSpatial(const SpatialRenderArgs& a, const ImageF& in, ImageF& out, Sp
     runTiles(2);
   }
   st.finalMs = msSince(t0);
-#ifdef DAPPLE_SPATIAL_PROFILE
-  std::printf("tile pass thread-ms: density %.1f grain %.1f lut+decode %.1f glare %.1f blur+unsharp %.1f encode %.1f sampler+ %.1f\n", gProf[0] * 1e-6,
-              gProf[1] * 1e-6, gProf[2] * 1e-6, gProf[3] * 1e-6, gProf[4] * 1e-6, gProf[5] * 1e-6, gProf[6] * 1e-6);
+if (gProfOn) {
+  std::printf("thread-CPU ms: exposure %.1f | tile pass: density %.1f grain-sample %.1f grain-blur+rest %.1f lut %.1f glare %.1f scan-blur+unsharp %.1f encode %.1f\n", gProf[7] * 1e-6,
+              gProf[0] * 1e-6, gProf[6] * 1e-6, gProf[1] * 1e-6, gProf[2] * 1e-6, gProf[3] * 1e-6, gProf[4] * 1e-6, gProf[5] * 1e-6);
   for (auto& g : gProf) g = 0;
-#endif
+}
   st.totalMs = msSince(tStart);
   if (tm) *tm = st;
 }

@@ -869,7 +869,8 @@ bool uploadGpuPlan(gpu::Core& core, const FilmResolved& res, GpuFilmPlanRes& out
   hal::Device& dev = core.dev();
   const int N = gp.ch[0].tableN;
   const std::size_t per = std::size_t(N + 2) * 4;
-  const std::uint64_t bytes = per * 2 * 3 * 4;
+  const std::size_t normFloats = std::size_t(fd::kNormalQuantileCells) + 2;  // the quantile table of film_grain.comp follows the per-channel tables
+  const std::uint64_t bytes = (per * 2 * 3 + normFloats) * 4;
   if (dev.createBuffer({bytes, hal::MemKind::DeviceLocal, true}, &out.grainTab) != hal::Status::Ok) return err = dev.lastError(), false;
   auto cl = dev.begin();
   if (!cl || !core.ensureStaging(cl->slot(), bytes, err)) return false;
@@ -878,6 +879,7 @@ bool uploadGpuPlan(gpu::Core& core, const FilmResolved& res, GpuFilmPlanRes& out
     std::memcpy(dst + std::size_t(c) * 2 * per, gp.ch[c].inv.data(), per * 4);
     std::memcpy(dst + std::size_t(c) * 2 * per + per, gp.ch[c].merged.data(), per * 4);
   }
+  std::memcpy(dst + 6 * per, fd::normalQuantileTable(), normFloats * 4);
   GpuGraph g(dev, core.pool());
   g.copyBufferToBuffer(core.slot(cl->slot()).staging, g.externalBuf(out.grainTab), bytes, 0);
   if (gpu::runGraph(dev, g, *cl, nullptr, err) != hal::Status::Ok) return false;

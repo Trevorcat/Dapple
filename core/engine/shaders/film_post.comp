@@ -104,7 +104,10 @@ float cos2pi(float t) {
   return fold ? c : -c;
 }
 float u01(uint w) { return (float(w >> 8) + 0.5) * (1.0 / 16777216.0); }
-float normalFrom(uint a, uint b) { return sqrt(-2.0 * logf_(u01(a))) * cos2pi(u01(b)); }
+float byteNormal(uint w) {  // sum of the four bytes of a word: Irwin-Hall n = 4, mean 0, variance 1 (mirror of film_spatial_kernels.inc)
+  const uint s = (w & 255u) + ((w >> 8) & 255u) + ((w >> 16) & 255u) + (w >> 24);
+  return (float(s) - 510.0) * 0.0067659;
+}
 
 // as film_cpu.cpp unsharpLim(): the unsharp mask never digs a dark pixel below 85 % (up to 0.02) .. 35 % (from 0.08) of the pixel
 vec3 unsharpLim(vec3 v, vec3 b, float amount) {
@@ -140,7 +143,7 @@ void main() {
 #elif MODE == 1
   uint w0 = uint(p.x + u.org.x), w1 = uint(p.y + u.org.y), w2 = u.stream.x;
   pcg3d(w0, w1, w2);
-  imageStore(uOut, p, vec4(exp2f_((u.glare.x + u.glare.y * normalFrom(w0, w1)) * 1.44269504), 0.0, 0.0, 0.0));
+  imageStore(uOut, p, vec4(exp2f_((u.glare.x + u.glare.y * byteNormal(w0)) * 1.44269504), 0.0, 0.0, 0.0));
 #elif MODE == 2
   const float g = texelFetch(uB, p + ivec2(u.org.zw), 0).r;
   const vec3 l = texelFetch(uA, p, 0).rgb;

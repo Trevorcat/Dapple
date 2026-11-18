@@ -24,6 +24,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <vector>
 
 #include "engine/graph/node.h"
 #include "engine/graph/params.h"
@@ -198,5 +199,14 @@ class FilmBands {
 bool renderFilmFrame(const FilmFrameArgs& a, const float* in, std::size_t inStrideFloats, float* out, std::size_t outStrideFloats);
 // DAPPLE_FILM_NODES: unset / anything but "0" = on.
 bool enabled();
+// Opt-in per-node thread-CPU timers of the CPU film nodes (DAPPLE_SPATIAL_PROFILE=1): nanoseconds summed over the threads that ran them (a node that
+// fans out to the pool itself counts only its calling thread), since the last reset.
+struct NodeCpuNs {
+  const char* name;
+  long long ns;
+};
+bool nodeProfileOn();
+void nodeProfileReset();
+std::vector<NodeCpuNs> nodeProfileSnapshot();
 
 }  // namespace dapple::engine::filmnode

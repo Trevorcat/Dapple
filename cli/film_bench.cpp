@@ -17,6 +17,7 @@
 #include "dapple/film.h"
 #include "engine/nodes/point/point.h"
 #include "engine/exec/engine_session.h"
+#include "engine/nodes/film/film_nodes.h"
 #include "film_common.h"
 
 namespace fs = std::filesystem;
@@ -50,13 +51,15 @@ ImageF makeBenchImage(const std::string& in, double mp, std::string& err) {
   return img;
 }
 
+bool gStatMin = false;  // --stat min: every "median" of the benches is the minimum of the runs (robust on a loaded machine)
 double median(std::vector<double> v) {
   std::sort(v.begin(), v.end());
-  return v[v.size() / 2];
+  return gStatMin ? v.front() : v[v.size() / 2];
 }
 
 int cmdBench(const std::vector<std::string>& args) {
   const Args a = parse(args);
+  gStatMin = a.get("--stat", "median") == "min";
   std::string err;
   FilmParams p = paramsFromArgs(a, err);
   if (!err.empty()) {
@@ -82,8 +85,8 @@ int cmdBench(const std::vector<std::string>& args) {
     FilmSimulator probe(lib);
     std::printf("%s\n", probe.kernelName());
   }
-  std::printf("film %s + %s, input %dx%d (%.1f MP) and %dx%d, median of %d runs, no spatial effects\n\n", p.film.c_str(),
-              p.paper.c_str(), big.width, big.height, double(big.width) * big.height / 1e6, small.width, small.height, runs);
+  std::printf("film %s + %s, input %dx%d (%.1f MP) and %dx%d, %s of %d runs, no spatial effects\n\n", p.film.c_str(),
+              p.paper.c_str(), big.width, big.height, double(big.width) * big.height / 1e6, small.width, small.height, gStatMin ? "min" : "median", runs);
 
   // bake: cold (new simulator: raw LUT built) and warm (parameter change, raw LUT cached)
   std::vector<double> cold, coldRaw, coldCurves, coldNeutral, coldLut, warm;
@@ -246,11 +249,33 @@ int cmdBench(const std::vector<std::string>& args) {
   return 0;
 }
 
-// dapple film-render-bench [--runs N] [--mp 26] [--film ID] [--paper ID]
+// DAPPLE_SPATIAL_PROFILE=1: minimum over the timed frames of the thread-CPU time of every CPU film node (ms, summed over the threads)
+std::vector<double> gNodeMin;
+void nodeProfAdd() {
+  if (!engine::filmnode::nodeProfileOn()) return;
+  const auto s = engine::filmnode::nodeProfileSnapshot();
+  if (gNodeMin.empty()) gNodeMin.assign(s.size(), 1e30);
+  for (size_t i = 0; i < s.size(); ++i) gNodeMin[i] = std::min(gNodeMin[i], s[i].ns * 1e-6);
+  engine::filmnode::nodeProfileReset();
+}
+void nodeProfPrint(const char* what) {
+  if (gNodeMin.empty()) return;
+  const auto s = engine::filmnode::nodeProfileSnapshot();
+  double tot = 0;
+  std::printf("    thread-CPU ms (min) [%s]:", what);
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (gNodeMin[i] > 0.05 && gNodeMin[i] < 1e29) std::printf(" %s %.1f", s[i].name, gNodeMin[i]), tot += gNodeMin[i];
+  }
+  std::printf(" | sum %.1f\n", tot);
+  gNodeMin.clear();
+}
+
+// dapple film-render-bench [--runs N] [--stat min|median] [--mp 26] [--film ID] [--paper ID]
 // The develop pipeline with the film simulation switched on (the engine): full resolution and 1600 px preview, with and
 // without spatial effects, one cold render and repeated renders that reuse the cached bake.
 int cmdRenderBench(const std::vector<std::string>& args) {
   const Args a = parse(args);
+  gStatMin = a.get("--stat", "median") == "min";
   std::string err;
   auto lib = loadLibrary(a.get("--pack"), err);
   if (!lib) {
@@ -274,8 +299,8 @@ int cmdRenderBench(const std::vector<std::string>& args) {
   SourceImage proxy;
   proxy.linear = resizeToLongEdge(big.linear, 256);
   std::printf("CPU: %s, %u hardware threads\n", cpuName().c_str(), std::thread::hardware_concurrency());
-  std::printf("%dx%d (%.1f MP) source, film %s, median of %d runs\n\n", big.linear.width, big.linear.height,
-              double(big.linear.width) * big.linear.height / 1e6, film.filmStock.c_str(), runs);
+  std::printf("%dx%d (%.1f MP) source, film %s, %s of %d runs\n\n", big.linear.width, big.linear.height,
+              double(big.linear.width) * big.linear.height / 1e6, film.filmStock.c_str(), gStatMin ? "min" : "median", runs);
 
   // one frame of the engine (table nodes + planner + executor) into RGBA8; `es` keeps the result cache between frames
   auto frame = [&](engine::EngineSession& es, const EditParams& p, const FastOptions& fo) {
@@ -295,12 +320,15 @@ int cmdRenderBench(const std::vector<std::string>& args) {
     fo.spatial = q;
     fo.region.outLongEdge = long_edge;
     std::vector<double> v;
+    gNodeMin.clear();
     engine::EngineSession warm;
     for (int i = 0; i < n + 1; ++i) {
       engine::EngineSession cold;  // a fresh session has no tables cached: the frame bakes them
+      engine::filmnode::nodeProfileReset();
       const auto t0 = Clock::now();
       frame(freshBake ? cold : warm, p, fo);
-      if (i > 0) v.push_back(msSince(t0));  // first run warms workspaces / pool
+      if (i > 0) v.push_back(msSince(t0));
+      if (i > 0) nodeProfAdd();  // first run warms workspaces / pool
     }
     return median(v);
   };
@@ -320,6 +348,7 @@ int cmdRenderBench(const std::vector<std::string>& args) {
     const double cold = timeIt(film, r.q, r.edge, true, runs);
     const double warm = timeIt(film, r.q, r.edge, false, runs);
     std::printf("%-56s %10.1f %10.1f %10.1f\n", r.name, n0, cold, warm);
+    nodeProfPrint(r.name);
   }
   // slider drag: every frame changes a non-spatial film parameter (print warmth) -> re-bake of the print path
   {

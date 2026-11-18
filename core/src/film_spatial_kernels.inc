@@ -134,56 +134,35 @@ static inline float exp2f_(float x) {
 }
 static inline float expf_(float x) { return exp2f_(x * 1.44269504f); }
 
-// ln(u) for u in (0, 1]
-static inline float logf_(float u) {
-  std::uint32_t b;
-  std::memcpy(&b, &u, 4);
-  int e = int(b >> 23) - 127;
-  std::uint32_t mb = (b & 0x7FFFFFu) | 0x3F800000u;
-  float m;
-  std::memcpy(&m, &mb, 4);
-  const bool hi = m > 1.41421356f;
-  m = hi ? m * 0.5f : m;
-  e += hi ? 1 : 0;
-  const float t = (m - 1.f) / (m + 1.f), t2 = t * t;
-  const float p = 1.f + t2 * (1.f / 3.f + t2 * (1.f / 5.f + t2 * (1.f / 7.f + t2 * (1.f / 9.f))));
-  return float(e) * 0.69314718f + 2.f * t * p;
-}
-
-// cos(2 pi t) for t in [0, 1)
-static inline float cos2pi(float t) {
-  float a = t - 0.5f;  // [-0.5, 0.5): cos(2 pi t) = -cos(2 pi a)
-  const float aa = a < 0.f ? -a : a;
-  const bool fold = aa > 0.25f;
-  const float b = fold ? 0.5f - aa : aa;  // [0, 0.25]
-  const float x = 6.28318531f * b, x2 = x * x;
-  const float c = 1.f + x2 * (-0.5f + x2 * (4.16666667e-2f + x2 * (-1.38888889e-3f + x2 * (2.48015873e-5f + x2 * -2.75573192e-7f))));
-  // cos(2 pi a) = fold ? -c : c ; cos(2 pi t) = -cos(2 pi a)
-  return fold ? c : -c;
-}
-
 static inline float u01(std::uint32_t w) { return (float(w >> 8) + 0.5f) * (1.f / 16777216.f); }  // (0, 1)
 
-// Standard normal from two words (Box-Muller, cosine branch).
-static inline float normalFrom(std::uint32_t a, std::uint32_t b) {
-  const float r = std::sqrt(-2.f * logf_(u01(a)));
-  return r * cos2pi(u01(b));
+// Standard normal of the log-normal hash fields (glare, micro-structure) from ONE word: the sum of its four bytes (Irwin-Hall n = 4: exact mean 0 and
+// variance 1, tails to +-3.46 sigma). These fields are blurred and enter with a small sigma, so the tail shape is invisible.
+static inline float byteNormal(std::uint32_t w) {
+  const std::uint32_t s = (w & 255u) + ((w >> 8) & 255u) + ((w >> 16) & 255u) + (w >> 24);
+  return (float(s) - 510.f) * 0.0067659f;  // 1 / sqrt(4 (256^2 - 1) / 12)
 }
 
 // ---- grain ---------------------------------------------------------------------------------------------------
 
-// Poisson(lambda) per lane: inversion (CDF walk) for lambda < 4, Cornish-Fisher normal approximation above (mean and
+// One pcg3d per pixel and channel gives three independent 32-bit words, one per sub-layer (the merged sampler uses the first). A word is turned into a
+// standard normal by the quantile table of film_spatial.h (4096 cells, linear interpolation: 12 bits pick the cell, 20 bits the position in it).
+static inline float tabNormal(const float* __restrict T, std::uint32_t w) {
+  const std::uint32_t i = w >> 20;
+  const float f = float(w & 0xFFFFFu) * (1.f / 1048576.f);
+  const float a = T[i];
+  return a + f * (T[i + 1] - a);
+}
+
+// Poisson(lambda) per lane from one word per lane: inversion (CDF walk) for lambda < 4, Cornish-Fisher normal approximation above (mean and
 // variance exact, skewness 1/sqrt(lambda) like the Poisson).
-static inline void poisson8(const float* __restrict lam, const std::uint32_t* __restrict wa, const std::uint32_t* __restrict wb,
-                            float* __restrict K) {
+static inline void poisson8(const float* __restrict lam, const std::uint32_t* __restrict w, const float* __restrict T, float* __restrict K) {
   constexpr float kSwitch = 4.f;
   bool anySmall = false, anyBig = false;
   L8(anySmall |= lam[l_] < kSwitch; anyBig |= lam[l_] >= kSwitch);
-  float u[8];
-  L8(u[l_] = u01(wa[l_]));
   float big[8];
   if (anyBig) {
-    L8(const float z = normalFrom(wa[l_], wb[l_]); const float sl = std::sqrt(lam[l_]);
+    L8(const float z = tabNormal(T, w[l_]); const float sl = std::sqrt(lam[l_]);
        const float k = lam[l_] + sl * z + (z * z - 1.f) * (1.f / 6.f); big[l_] = k > 0.f ? k : 0.f);
     if (!anySmall) {
       L8(K[l_] = big[l_]);
@@ -192,6 +171,8 @@ static inline void poisson8(const float* __restrict lam, const std::uint32_t* __
   } else {
     L8(big[l_] = 0.f);
   }
+  float u[8];
+  L8(u[l_] = u01(w[l_]));
   float p[8], cdf[8], k[8];
   L8(p[l_] = expf_(-(lam[l_] < kSwitch ? lam[l_] : kSwitch)); cdf[l_] = p[l_]; k[l_] = 0.f);
   for (int i = 1; i < 24; ++i) {
@@ -206,10 +187,10 @@ static inline void poisson8(const float* __restrict lam, const std::uint32_t* __
 static void grainRow(const GrainChannelPlan& gc, const float* d, float* g0, float* g1, float* g2, int n, int x0, int y,
                      std::uint32_t streamBase, int sumOnly) {
   const float top = float(gc.tableN);
+  const float* T = normalQuantileTable();
   float* gl[3] = {g0, g1, g2};
   for (int i0 = 0; i0 < n; i0 += 8) {
     const int m = n - i0 < 8 ? n - i0 : 8;
-    float vv[8];
     int ii[8];
     float ff[8];
     for (int l = 0; l < 8; ++l) {
@@ -218,15 +199,17 @@ static void grainRow(const GrainChannelPlan& gc, const float* d, float* g0, floa
       v = v < top ? v : top;
       ii[l] = int(v);
       ff[l] = v - float(ii[l]);
-      vv[l] = v;
     }
+    // the hash of the pixel (absolute frame coordinates: tile and window independent): three words
+    std::uint32_t h0[8], h1[8], h2[8];
+    L8(h0[l_] = std::uint32_t(x0 + i0 + l_); h1[l_] = std::uint32_t(y); h2[l_] = streamBase; pcg3d(h0[l_], h1[l_], h2[l_]));
+    const std::uint32_t* hw[3] = {h0, h1, h2};
     float sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    float Gm[8];
     bool useMerged = false;
     if (sumOnly) {
       // Merged sampler: when the expected particle count of the three sub-layers together is large, their sum is drawn as one
       // variate with the exact mean and variance and the exact skewness (Cornish-Fisher), from a table indexed by density.
-      float M[8], sV[8], gam[8], lam[8], z[8];
+      float M[8], sV[8], gam[8], lam[8], Gm[8];
       bool allBig = true;
       for (int l = 0; l < 8; ++l) {
         const float* t = &gc.merged[std::size_t(ii[l]) * 4];
@@ -236,10 +219,7 @@ static void grainRow(const GrainChannelPlan& gc, const float* d, float* g0, floa
         lam[l] = t[3] + ff[l] * (t[7] - t[3]);
         allBig = allBig && lam[l] >= gc.lambdaSwitch;
       }
-      std::uint32_t w0[8], w1[8], w2[8];
-      L8(w0[l_] = std::uint32_t(x0 + i0 + l_); w1[l_] = std::uint32_t(y); w2[l_] = streamBase ^ 0x5851F42Du; pcg3d(w0[l_], w1[l_], w2[l_]));
-      L8(z[l_] = normalFrom(w0[l_], w1[l_]); const float g = M[l_] + sV[l_] * (z[l_] + gam[l_] * (z[l_] * z[l_] - 1.f) * (1.f / 6.f));
-         Gm[l_] = g > 0.f ? g : 0.f);
+      L8(const float z = tabNormal(T, h0[l_]); const float g = M[l_] + sV[l_] * (z + gam[l_] * (z * z - 1.f) * (1.f / 6.f)); Gm[l_] = g > 0.f ? g : 0.f);
       if (allBig) {
         for (int l = 0; l < m; ++l) g0[i0 + l] = Gm[l];
         continue;
@@ -256,17 +236,12 @@ static void grainRow(const GrainChannelPlan& gc, const float* d, float* g0, floa
       D[2][l] = t[2] + ff[l] * (t[6] - t[2]);
     }
     float exact[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    (void)vv;
-    // two hash calls give the six words of the three layers (a pair per layer: inversion uses one, the normal branch both)
-    std::uint32_t h[6][8];
-    L8(h[0][l_] = std::uint32_t(x0 + i0 + l_); h[1][l_] = std::uint32_t(y); h[2][l_] = streamBase; pcg3d(h[0][l_], h[1][l_], h[2][l_]));
-    L8(h[3][l_] = std::uint32_t(x0 + i0 + l_); h[4][l_] = std::uint32_t(y); h[5][l_] = streamBase + 0x9E3779B9u; pcg3d(h[3][l_], h[4][l_], h[5][l_]));
     for (int ly = 0; ly < gc.layers; ++ly) {
       float p[8], s[8], lam[8], K[8];
       const float dmin = gc.dminL[ly], invDmax = gc.invDmaxL[ly], nl = gc.nL[ly], uu = gc.u;
       L8(float pp = (D[ly][l_] + dmin) * invDmax; pp = pp < 1e-6f ? 1e-6f : pp; pp = pp > 1.f - 1e-6f ? 1.f - 1e-6f : pp;
          p[l_] = pp; s[l_] = 1.f - pp * uu * (1.f - 1e-6f); lam[l_] = nl * pp / s[l_]);
-      poisson8(lam, h[2 * ly], h[2 * ly + 1], K);
+      poisson8(lam, hw[ly], T, K);
       const float sc = gc.scaleL[ly];
       if (sumOnly) {
         L8(exact[l_] += K[l_] * sc * s[l_]);
@@ -305,7 +280,7 @@ static void logNormalRow(float* dst, int n, int x0, int y, std::uint32_t stream,
     std::uint32_t w0[8], w1[8], w2[8];
     float v[8];
     L8(w0[l_] = std::uint32_t(x0 + i0 + l_); w1[l_] = std::uint32_t(y); w2[l_] = stream; pcg3d(w0[l_], w1[l_], w2[l_]));
-    L8(v[l_] = expf_(mu + sigma * normalFrom(w0[l_], w1[l_])));
+    L8(v[l_] = expf_(mu + sigma * byteNormal(w0[l_])));
     for (int l = 0; l < m; ++l) dst[i0 + l] = v[l];
   }
 }

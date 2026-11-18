@@ -1,7 +1,8 @@
 #version 450
 // FilmGrain: stateless-hash particle grain, one value per pixel and channel (mirror of grainRow with sumOnly = 1 in
-// core/src/film_spatial_kernels.inc: pcg3d counter hash of (x, y, stream), Box-Muller normal, Poisson inversion below an expected
-// particle count of 4, Cornish-Fisher above, merged-layer sampler when the three sub-layers together are large).
+// core/src/film_spatial_kernels.inc: ONE pcg3d counter hash of (x, y, stream) per pixel and channel gives a 32-bit word per sub-layer; a word becomes a standard
+// normal through the 4096-cell quantile table appended to the table buffer (film_spatial.h normalQuantileTable), or a Poisson count by inversion below an expected
+// particle count of 4; Cornish-Fisher above; merged-layer sampler (word 0) when the three sub-layers together are large).
 // The hash coordinates are the ABSOLUTE frame coordinates (u.org + pixel, possibly negative: the halo of the grain blur), so tiles,
 // previews and the video frame index (folded into the stream words) agree. The density is fetched with scipy 'reflect'.
 layout(local_size_x = 16, local_size_y = 16, local_size_x_id = 16, local_size_y_id = 17) in;  // spec constants 16 / 17 = workgroup shape of the device (GLES 3.1 guarantees only 128 invocations)
@@ -50,32 +51,17 @@ float exp2f_(float x) {
   return p * uintBitsToFloat(uint(int(r) + 127) << 23);
 }
 float expf_(float x) { return exp2f_(x * 1.44269504); }
-float logf_(float x) {  // ln(u), u in (0, 1]
-  const uint b = floatBitsToUint(x);
-  int e = int(b >> 23) - 127;
-  float m = uintBitsToFloat((b & 0x7FFFFFu) | 0x3F800000u);
-  const bool hi = m > 1.41421356;
-  m = hi ? m * 0.5 : m;
-  e += hi ? 1 : 0;
-  const float t = (m - 1.0) / (m + 1.0), t2 = t * t;
-  const float pp = 1.0 + t2 * (1.0 / 3.0 + t2 * (1.0 / 5.0 + t2 * (1.0 / 7.0 + t2 * (1.0 / 9.0))));
-  return float(e) * 0.69314718 + 2.0 * t * pp;
-}
-float cos2pi(float t) {
-  const float a = t - 0.5;
-  const float aa = abs(a);
-  const bool fold = aa > 0.25;
-  const float b = fold ? 0.5 - aa : aa;
-  const float x = 6.28318531 * b, x2 = x * x;
-  const float c = 1.0 + x2 * (-0.5 + x2 * (4.16666667e-2 + x2 * (-1.38888889e-3 + x2 * (2.48015873e-5 + x2 * -2.75573192e-7))));
-  return fold ? c : -c;
-}
 float u01(uint w) { return (float(w >> 8) + 0.5) * (1.0 / 16777216.0); }
-float normalFrom(uint a, uint b) { return sqrt(-2.0 * logf_(u01(a))) * cos2pi(u01(b)); }
+float tabNormal(uint w, int tb) {  // standard normal from a 32-bit word: 12 bits pick the cell of the quantile table, 20 bits the position in it
+  const int i = int(w >> 20);
+  const float f = float(w & 0xFFFFFu) * (1.0 / 1048576.0);
+  const float a = tab[tb + i];
+  return a + f * (tab[tb + i + 1] - a);
+}
 
-float poisson(float lam, uint wa, uint wb) {
+float poisson(float lam, uint wa, int tb) {
   if (lam >= 4.0) {
-    const float z = normalFrom(wa, wb);
+    const float z = tabNormal(wa, tb);
     const float k = lam + sqrt(lam) * z + (z * z - 1.0) * (1.0 / 6.0);
     return k > 0.0 ? k : 0.0;
   }
@@ -127,25 +113,18 @@ void main() {
     const float sV = tab[m0 + 1] + ff * (tab[m0 + 5] - tab[m0 + 1]);
     const float gam = tab[m0 + 2] + ff * (tab[m0 + 6] - tab[m0 + 2]);
     const float lam = tab[m0 + 3] + ff * (tab[m0 + 7] - tab[m0 + 3]);
-    uint s0 = uint(a.x), s1 = uint(a.y), s2 = u.stream[ch] ^ 0x5851F42Du;
-    pcg3d(s0, s1, s2);
+    const int tabNorm = 6 * (N + 2) * 4;  // the quantile table follows the per-channel tables
+    uint h0 = uint(a.x), h1 = uint(a.y), h2 = u.stream[ch];
+    pcg3d(h0, h1, h2);
     if (!layerMode && lam >= u.pc[ch].w) {
-      const float z = normalFrom(s0, s1);
+      const float z = tabNormal(h0, tabNorm);
       res[ch] = max(M + sV * (z + gam * (z * z - 1.0) * (1.0 / 6.0)), 0.0);
       continue;
     }
     const int i0 = tabInv + ii * 4;
     float D[3];
     for (int l = 0; l < 3; ++l) D[l] = tab[i0 + l] + ff * (tab[i0 + 4 + l] - tab[i0 + l]);
-    uint h[6];
-    h[0] = uint(a.x);
-    h[1] = uint(a.y);
-    h[2] = u.stream[ch];
-    pcg3d(h[0], h[1], h[2]);
-    h[3] = uint(a.x);
-    h[4] = uint(a.y);
-    h[5] = u.stream[ch] + 0x9E3779B9u;
-    pcg3d(h[3], h[4], h[5]);
+    const uint h[3] = uint[3](h0, h1, h2);
     float sum = 0.0;
     for (int ly = 0; ly < layers; ++ly) {
       if (layerMode && ly != layMode) continue;
@@ -153,7 +132,7 @@ void main() {
       pp = clamp(pp, 1e-6, 1.0 - 1e-6);
       const float s = 1.0 - pp * u.pb[ch].w * (1.0 - 1e-6);
       const float l2 = u.pc[ch][ly] * pp / s;
-      sum += poisson(l2, h[2 * ly], h[2 * ly + 1]) * u.pd[ch][ly] * s;
+      sum += poisson(l2, h[ly], tabNorm) * u.pd[ch][ly] * s;
     }
     res[ch] = sum;
   }
