@@ -129,6 +129,11 @@ void main() {
       expect(w.containsKey('film_paper'), isFalse, reason: 'default paper = engine default');
       e = e.copyWith(filmPaper: 'kodak_supra_endura');
       expect(e.toWire(defaultLook: 'std', defaultToneStrength: 60)['film_paper'], 'kodak_supra_endura');
+      expect(w.containsKey('film_scanner'), isFalse, reason: 'default scanner (Frontier) = engine default');
+      e = e.copyWith(filmScanner: 'noritsu');
+      expect(e.toWire(defaultLook: 'std', defaultToneStrength: 60)['film_scanner'], 'noritsu');
+      e = e.copyWith(filmScanner: null);
+
       // values without a stock are not sent
       final orphan = EditState.empty.withValue('film_grain', 10);
       expect(orphan.toWire(defaultLook: 'std', defaultToneStrength: 60).containsKey('film_grain'), isFalse);

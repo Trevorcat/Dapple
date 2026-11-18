@@ -22,6 +22,7 @@ film::FilmParams makeFilmParams(const EditParams& p, const FilmRun& run, Spatial
   fp.displayRef = displayRef;
   fp.film = p.filmStock;
   fp.paper = run.paper;
+  fp.scannerProfile = run.scanner;
   fp.camera.autoExposure = false;  // the develop pipeline's own exposure slider is the exposure control
   fp.enlarger.printExposure = std::exp2(-double(std::clamp(p.filmPrintEv, -9.f, 9.f)));  // print exposure (film_match.h)
   applyFilmPaperMapping(fp, p.filmBlack);  // paper white / black -> display white / black (stage C)
@@ -57,6 +58,7 @@ engine::filmnode::FilmFrameArgs filmNodeArgs(const EditParams& p, const FilmRun&
   a.lib = run.lib.get();
   a.stock = p.filmStock.c_str();
   a.paper = run.paper.c_str();
+  a.scanner = run.scanner.c_str();
   for (int c = 0; c < 3; ++c) a.gain[c] = gain[c];
   a.filmExposure = p.filmExposure + p.filmKeyEv;
   a.printEv = p.filmPrintEv;

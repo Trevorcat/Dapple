@@ -12,6 +12,8 @@ Set `film` to a stock id. Everything else is optional:
 |---|---|---|---|
 | `film` | stock id, "" = off | "" | camera film (kind `negative` or `slide`), e.g. `kodak_portra_400` |
 | `film_paper` | paper id / "none" / "" | "" | print paper or print film (kind `paper`); "none" scans the film itself; "" = default for the stock (still negatives: none, i.e. scanned, the lab-scanner model; cine stocks: `kodak_2383`; slides: none; a print paper is an explicit choice) |
+| `film_scanner` | "frontier" / "noritsu" / "neutral" / "" | "" (= frontier) | lab scanner rendering of a colour negative scanned without a print (`film_paper` "none"): Fuji Frontier (lifted black L* 7, cool shadows, warm highlights, olive greens, golden skin), Noritsu (black L* 5, neutral shadows, pink-warm highlights, pinker skin) or the plain neutral scan; no effect on prints and slides |
+
 | `film_strength` | 0..100 | 100 | blend of the film render against the normal pipeline |
 | `film_exp` | -60..60 (= -3..3 EV x 20) | 0 | exposure offset at the camera |
 | `film_warmth` | -100..100 | 0 | print filtration, positive = warmer |

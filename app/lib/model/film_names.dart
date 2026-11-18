@@ -67,6 +67,20 @@ const String kDefaultCinemaPaper = 'kodak_2383';
 /// Paper id meaning "no print: scan the film itself" (the `film_paper` wire value).
 const String kPaperNone = 'none';
 
+/// Lab scanner renderings of a scanned colour negative (the `film_scanner` wire values): Fuji Frontier, Noritsu, and the plain neutral scan.
+const String kScannerFrontier = 'frontier', kScannerNoritsu = 'noritsu', kScannerNeutral = 'neutral';
+
+/// The scanner rendering used when the edit names none (the engine's default for a still colour negative with no print).
+const String kDefaultScanner = kScannerFrontier;
+const List<String> kScannerIds = [kScannerFrontier, kScannerNoritsu, kScannerNeutral];
+
+/// Name shown in the paper row for a scanner rendering.
+String scannerDisplayName(String id) => switch (id) {
+      kScannerFrontier => '富士 Frontier',
+      kScannerNoritsu => '诺日士 Noritsu',
+      _ => '中性扫描',
+    };
+
 /// Colours of a stock whose swatch the engine has not produced (yet): neutral grey tones.
 const List<Color> kFilmSwatchFallback = [Color(0xFFCFC8BC), Color(0xFF9A948A), Color(0xFF7C7469)];
 

@@ -73,6 +73,7 @@ struct FilmResolved {
   std::uint8_t coarse = 0;       // coarse print table allowed (interactive frame while a print-table slider moves)
   std::uint8_t clampOut = 0;     // GPU: the frame is followed by a pure clamp (strength 1, no display stages, no vignette): the last film pass may clamp itself
   std::uint8_t scan = 0;         // no paper: scan the developed film
+  std::uint8_t scanner = 2;      // lab scanner rendering of that scan (dapple::film::scannerProfileId: 0 frontier, 1 noritsu, 2 neutral)
   std::uint8_t displayRef = 0;   // the source is display-referred (JPEG / PNG / HEIC): film_kernels.h DisplayInverse in front of the input matrix
   std::uint8_t fitGpu = 0;       // GPU: the film input comes from film_src with the scene range fit packed in its alpha (dapple/film_fit.h; film_point.comp unpacks it)
   FilmFx fx;                     // highlight boost / enlarger diffusion filter (not part of the edit schema: tests, CLI, renderer entry)
@@ -148,6 +149,7 @@ bool runFilmFrame(const FilmResolved& r, const FilmTablesHandle& tables, const f
 struct FilmFrameArgs {
   const dapple::film::FilmLibrary* lib = nullptr;
   const char* stock = nullptr;     // stock id
+  const char* scanner = "neutral"; // lab scanner rendering of a scanned negative: frontier | noritsu | neutral (film::resolveScannerName of the edit)
   const char* paper = nullptr;     // resolved print paper id, "none" = scan the film
   float gain[3] = {1, 1, 1};       // white balance x exposure (the film exposure is folded in here)
   float filmExposure = 0;          // EV on top

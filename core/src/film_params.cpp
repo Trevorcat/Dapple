@@ -513,6 +513,8 @@ bool FilmParams::validate(std::string* err) const {
   chk("settings.bake_lut_resolution", settings.lutResolution, 9, 129);
   chk("settings.tile_size", settings.tileWidth, 0, 1 << 16);
   chk("settings.tile_size", settings.tileHeight, 0, 1 << 16);
+  if (!badName && !(scannerProfile.empty() || scannerProfile == "frontier" || scannerProfile == "noritsu" || scannerProfile == "neutral")) badName = "scannerProfile";
+
   if (badName) {
     if (err) *err = std::string(badName) + ": value out of range or not finite";
     return false;

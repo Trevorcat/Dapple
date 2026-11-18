@@ -348,6 +348,114 @@ void testNegativeScan() {
   }
 }
 
+// Lab scanner rendering (scanner profile "frontier" / "noritsu" on top of the neutral scan, film_model.cpp scannerRender).
+void testScannerProfiles() {
+  struct Pt {
+    double L, a, b, C, h;
+  };
+  auto pt = [](FilmSimulator& sim, double r, double g, double b) {
+    const double rgb[3] = {r, g, b};
+    double o[3];
+    sim.renderPixelDirect(rgb, o);
+    const float f[3] = {float(o[0]), float(o[1]), float(o[2])};
+    const auto l = lab(f);
+    return Pt{double(l.L), double(l.a), double(l.b), std::hypot(double(l.a), double(l.b)), std::atan2(double(l.b), double(l.a)) * 180.0 / 3.14159265358979323846};
+  };
+  for (const char* film : {"kodak_portra_400", "kodak_gold_200", "fujifilm_pro_400h"}) {
+    std::unique_ptr<FilmSimulator> sims[4];  // "" (the library default), neutral, frontier, noritsu
+    const char* names[4] = {"", "neutral", "frontier", "noritsu"};
+    bool ok = true;
+    for (int i = 0; i < 4; ++i) {
+      sims[i] = std::make_unique<FilmSimulator>(library());
+
+      FilmParams p = noSpatial(film, "none");
+      p.scannerProfile = names[i];
+      std::string err;
+      if (!sims[i]->setParams(p, &err)) ok = false;
+    }
+    if (!ok) continue;  // stock not in the pack
+    // neutral == the library default == the plain scan, to the bit
+    std::mt19937 rng(11);
+    std::uniform_real_distribution<double> u(0, 1);
+    bool same = true;
+    for (int i = 0; i < 400; ++i) {
+      const double rgb[3] = {u(rng) * u(rng) * 1.6, u(rng) * u(rng) * 1.6, u(rng) * u(rng) * 1.6};
+      double d0[3], d1[3];
+      sims[0]->renderPixelDirect(rgb, d0);
+      sims[1]->renderPixelDirect(rgb, d1);
+      if (std::memcmp(d0, d1, sizeof d0) != 0) same = false;
+      const float f[3] = {float(rgb[0]), float(rgb[1]), float(rgb[2])};
+      float b0[3], b1[3];
+      sims[0]->renderPixelBaked(f, b0);
+      sims[1]->renderPixelBaked(f, b1);
+      if (std::memcmp(b0, b1, sizeof b0) != 0) same = false;
+    }
+    CHECK(same);
+    for (int pi = 2; pi < 4; ++pi) {
+      FilmSimulator& s = *sims[pi];
+      FilmSimulator& n = *sims[1];
+      // grey ramp
+      double sh[2] = {0, 0}, hi[2] = {0, 0};
+      int nsh = 0, nhi = 0;
+      double prevL = -1, lTop = 0, maxMidDiff = 0;
+      bool mono = true;
+      for (int i = 0; i < 240; ++i) {
+        const double v = 0.002 * std::pow(1500.0, i / 239.0);  // 0.002 .. 3
+        const Pt q = pt(s, v, v, v), q0 = pt(n, v, v, v);
+        if (q.L < prevL - 1e-3) mono = false;
+        prevL = q.L;
+        lTop = std::max(lTop, q.L);
+        if (q.L >= 20 && q.L <= 35) sh[0] += q.a, sh[1] += q.b, ++nsh;
+        if (q.L >= 80 && q.L <= 92) hi[0] += q.a, hi[1] += q.b, ++nhi;
+        if (q0.L >= 35 && q0.L <= 75) maxMidDiff = std::max(maxMidDiff, std::fabs(q.L - q0.L));
+      }
+      CHECK(nsh > 3 && nhi > 3);
+      const double sa = sh[0] / std::max(nsh, 1), sb = sh[1] / std::max(nsh, 1), ha = hi[0] / std::max(nhi, 1), hb = hi[1] / std::max(nhi, 1);
+      const Pt black = pt(s, 0, 0, 0), black0 = pt(n, 0, 0, 0), white = pt(s, 1, 1, 1), grey = pt(s, 0.184, 0.184, 0.184), grey0 = pt(n, 0.184, 0.184, 0.184);
+      std::printf("  scanner %-9s %-18s: black L* %.1f (neutral %.1f)  grey L* %.1f (neutral %.1f) mid |dL*| max %.2f  white L* %.1f top %.1f | shadow a %+.2f b %+.2f  highlight a %+.2f b %+.2f\n",
+                  names[pi], film, black.L, black0.L, grey.L, grey0.L, maxMidDiff, white.L, lTop, sa, sb, ha, hb);
+      CHECK(mono);
+      CHECK(maxMidDiff < 1.0 && std::fabs(grey.L - grey0.L) < 1.0);
+      CHECK(lTop <= 96.5);
+      if (pi == 2) {
+        CHECK(black.L > 5.5 && black.L < 8.5);
+        CHECK(sb < -1.5 && sb > -4.5 && sa < 0.5);
+        CHECK(hb > 2.5 && hb < 6.5);
+      } else {
+        CHECK(black.L > 4.0 && black.L < 6.5);
+        CHECK(std::fabs(sa) < 1.0 && std::fabs(sb) < 1.0);
+        CHECK(ha > 0.8 && ha < 2.5 && hb > 0.8 && hb < 3.5);
+      }
+      // colours: skin must not turn orange or gain chroma, greens move toward olive, skies toward cyan
+      struct Patch {
+        const char* name;
+        double rgb[3];
+        double dhLo, dhHi, cMax, cMin;  // hue change range (CIELAB degrees, + = counter clockwise), chroma ratio limits vs the neutral scan
+      };
+      const Patch frontier[] = {{"skin light", {0.46, 0.29, 0.22}, 0.5, 6.0, 1.05, 0.80}, {"skin mid", {0.34, 0.21, 0.15}, 0.5, 6.0, 1.05, 0.80},
+                                {"skin deep", {0.20, 0.11, 0.075}, 0.0, 6.0, 1.05, 0.80},  {"foliage", {0.10, 0.20, 0.05}, -16.0, -3.0, 0.97, 0.70},
+                                {"sky", {0.25, 0.38, 0.62}, -8.0, -1.0, 1.02, 0.80}};
+      const Patch noritsu[] = {{"skin light", {0.46, 0.29, 0.22}, -6.0, -0.5, 1.05, 0.80}, {"skin mid", {0.34, 0.21, 0.15}, -6.0, -0.5, 1.05, 0.80},
+                               {"skin deep", {0.20, 0.11, 0.075}, -6.0, 0.0, 1.05, 0.80}, {"foliage", {0.10, 0.20, 0.05}, -8.0, -1.0, 1.0, 0.75},
+                               {"sky", {0.25, 0.38, 0.62}, -4.0, 2.0, 1.02, 0.80}};
+      for (const Patch& c : pi == 2 ? frontier : noritsu) {
+        const Pt q = pt(s, c.rgb[0], c.rgb[1], c.rgb[2]), q0 = pt(n, c.rgb[0], c.rgb[1], c.rgb[2]);
+        double dh = q.h - q0.h;
+        while (dh > 180) dh -= 360;
+        while (dh < -180) dh += 360;
+        const double cr = q.C / std::max(q0.C, 1e-6);
+        std::printf("    %-10s %-10s: hue %+.1f deg  chroma x%.3f  (L* %.1f -> %.1f)\n", names[pi], c.name, dh, cr, q0.L, q.L);
+        CHECK(dh >= c.dhLo && dh <= c.dhHi);
+        CHECK(cr <= c.cMax && cr >= c.cMin);
+      }
+      // no neon: a saturated primary stays inside a modest chroma
+      const Pt neon = pt(s, 0.05, 0.9, 0.05);
+      CHECK(neon.C < 140.0);
+    }
+  }
+}
+
+
 void testSpecVectors() {
   // Informational comparison with the reference values of spec 01 s2.10 / 02 s8 (our own spectral
   // upsampling table differs from the reference's, so we only assert loose agreement).
@@ -412,15 +520,19 @@ void testBakedVsDirect() {
     const char* film;
     const char* paper;
     int lut;
+    const char* scanner = "";  // lab scanner rendering of a no-print scan ("" = neutral)
   };
   std::mt19937 rng(7);
   std::uniform_real_distribution<double> u(0, 1);
   for (const Case& c : {Case{"kodak_portra_400", "kodak_portra_endura", 33}, Case{"kodak_ektar_100", "kodak_supra_endura", 33},
                         Case{"fujifilm_pro_400h", "fujifilm_crystal_archive_typeii", 33}, Case{"kodak_portra_400", "kodak_portra_endura", 17},
                         Case{"kodak_portra_400", "kodak_portra_endura", 65}, Case{"kodak_ektachrome_100", "none", 33},
-                        Case{"kodak_vision3_500t", "kodak_2383", 33}, Case{"kodak_portra_400", "none", 33}}) {
+                        Case{"kodak_vision3_500t", "kodak_2383", 33}, Case{"kodak_portra_400", "none", 33},
+                        Case{"kodak_portra_400", "none", 33, "frontier"}, Case{"kodak_portra_400", "none", 33, "noritsu"}, Case{"kodak_portra_400", "none", 33, "neutral"},
+                        Case{"kodak_ektar_100", "none", 33, "frontier"}, Case{"fujifilm_pro_400h", "none", 33, "noritsu"}}) {
     FilmSimulator sim(library());
     FilmParams p = noSpatial(c.film, c.paper);
+    p.scannerProfile = c.scanner;
     p.settings.lutResolution = c.lut;
     std::string err;
     CHECK(sim.setParams(p, &err));
@@ -447,7 +559,7 @@ void testBakedVsDirect() {
     }
     mean /= des.size();
     std::sort(des.begin(), des.end());
-    std::printf("  baked vs direct %-20s + %-32s N=%3d: mean dE2000 %.4f  p99 %.3f  max %.3f\n", c.film, c.paper, c.lut, mean,
+    std::printf("  baked vs direct %-20s + %-32s N=%3d %-8s: mean dE2000 %.4f  p99 %.3f  max %.3f\n", c.film, c.paper, c.lut, c.scanner, mean,
                 des[size_t(des.size() * 0.99)], worst);
     CHECK(mean < 0.5);
     if (c.lut >= 33) CHECK(mean < 0.1);
@@ -1271,6 +1383,12 @@ void testEditParamsFilmJson() {
   // contract units: film_exp = EV * 20
   auto e = fromJson(R"({"film":"kodak_gold_200","film_exp":40,"film_paper":"kodak_supra_endura"})");
   CHECK(e.has_value() && e->filmExposure == 2.f && e->filmPaper == "kodak_supra_endura");
+  auto sc = fromJson(R"({"film":"kodak_gold_200","film_scanner":"noritsu"})");
+  CHECK(sc.has_value() && sc->filmScanner == "noritsu" && film::resolveScannerName(sc->filmScanner) == "noritsu");
+  CHECK(film::resolveScannerName("") == "frontier" && film::resolveScannerName("junk") == "frontier" && film::scannerProfileId("neutral") == 2);
+  auto scj = fromJson(R"({"film_scanner":"bogus"})");
+  CHECK(scj.has_value() && scj->filmScanner.empty());
+
   // clamping, junk, "none" as a stock means off
   auto c = fromJson(R"({"film":"x","film_strength":500,"film_exp":-999,"film_warmth":1e9,"film_grain":-5})");
   CHECK(c.has_value());
@@ -3223,6 +3341,7 @@ int main(int argc, char** argv) {
                      {"upsample", "spectral upsampling table", testUpsampleTable},
                      {"grey", "grey neutral through Portra 400 + Endura", testGreyNeutral},
                      {"negative_scan", "negative with no print: lab scanner model", testNegativeScan},
+                     {"scanner_profiles", "lab scanner rendering: frontier / noritsu / neutral", testScannerProfiles},
                      {"scan_profile", "shared lab scanner profile for colour negatives", testScanSharedProfile},
                      {"scan_fit", "lab scanner candidate fit (DAPPLE_SCAN_FIT=1)", testScanFit},
                      {"spec_vectors", "spec reference vectors (info)", testSpecVectors},

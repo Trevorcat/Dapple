@@ -124,6 +124,7 @@ struct EditParams {
   // without the simulator.
   std::string filmStock;       // stock id (FilmLibrary names, e.g. "kodak_portra_400"), "" = off
   std::string filmPaper;       // print paper id; "" = default for the stock; "none" = scan the film itself
+  std::string filmScanner;     // lab scanner rendering of a scanned (no print) colour negative: "frontier" | "noritsu" | "neutral"; "" = frontier
   float filmStrength = 100.f;  // 0..100, blend of the finished film render against the normal pipeline
   float filmExposure = 0.f;    // EV, -3..3, exposure at the camera on top of `exposure` (print not re-balanced)
   float filmWarmth = 0.f;      // -100..100, print filtration (yellow): positive = warmer print

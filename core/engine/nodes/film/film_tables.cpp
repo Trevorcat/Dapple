@@ -47,6 +47,7 @@ dapple::film::FilmParams makeParams(const FilmResolved& r, int quality) {
   FilmParams fp;
   fp.film = r.stock->stock;
   fp.paper = r.scan ? std::string("none") : r.paper->stock;
+  if (r.scan) fp.scannerProfile = r.scanner == 0 ? "frontier" : r.scanner == 1 ? "noritsu" : "neutral";  // the lab rendering belongs to the no-print scan only
   fp.camera.autoExposure = false;
   dapple::applyFilmPaperMapping(fp, r.black);  // as film_glue.cpp
   fp.camera.filmFormatMm *= r.formatScale;
@@ -90,6 +91,7 @@ struct ModelEntry {
   const void* paper = nullptr;  // null = scan model
   bool off = false;             // spatial + stochastic effects off (the print LUT then has no mean glare baked in)
   bool split = false;           // enlarger diffusion filter active: the print tables carry the split-path tables
+  int scanner = 2;              // lab scanner rendering of the scan model (FilmResolved::scanner; 2 = none)
   bool bw = false;              // paper-to-screen white / black mapping (filmPaperMappingEnabled at creation)
   std::unique_ptr<fd::FilmModel> model;
   std::mutex m;
@@ -154,12 +156,13 @@ std::shared_ptr<ModelEntry> modelFor(const FilmResolved& r, bool withPaper, std:
   Caches& C = caches();
   const void* paperKey = withPaper && !r.scan ? static_cast<const void*>(r.paper) : nullptr;
   const bool wantSplit = paperKey && r.fx.enlargerFilter != 0 && r.quality != 0;
+  const int scannerKey = r.scan ? int(r.scanner) : 2;
   std::shared_ptr<ModelEntry> e;
   {
     std::lock_guard<std::mutex> lock(C.m);
     for (auto it = C.models.begin(); it != C.models.end(); ++it)
       if ((*it)->lib == r.lib && (*it)->stock == r.stock && (*it)->paper == paperKey && (*it)->off == (r.quality == 0) &&
-          (*it)->split == wantSplit && (*it)->bw == dapple::filmPaperMappingEnabled()) {
+          (*it)->split == wantSplit && (*it)->bw == dapple::filmPaperMappingEnabled() && (*it)->scanner == scannerKey) {
         e = *it;
         C.models.splice(C.models.begin(), C.models, it);
         break;
@@ -173,6 +176,7 @@ std::shared_ptr<ModelEntry> modelFor(const FilmResolved& r, bool withPaper, std:
   ne->off = r.quality == 0;
   ne->split = wantSplit;
   ne->bw = dapple::filmPaperMappingEnabled();
+  ne->scanner = scannerKey;
   dapple::film::FilmParams eff = makeParams(r, r.quality == 0 ? 0 : 2);
   eff.enlarger.yFilterShift = eff.enlarger.mFilterShift = 0;
   const bool scan = !paperKey;
@@ -210,6 +214,7 @@ void resolveFilm(const ParamSet& ps, const FrameGeom& geom, FilmResolved& out) {
   const dapple::film::FilmStock* s = ctx.filmLib->find(e.filmStock);
   if (!s || s->isPrintMedium()) return;
   out.stock = s;
+  out.scanner = std::uint8_t(dapple::film::scannerProfileId(dapple::film::resolveScannerName(e.filmScanner)));
   std::string paper = e.filmPaper;
   if (paper.empty() || (paper != "none" && !(ctx.filmLib->find(paper) && ctx.filmLib->find(paper)->isPrintMedium())))
     paper = dapple::film::defaultPaperFor(*ctx.filmLib, e.filmStock);
@@ -500,6 +505,7 @@ Hash128 diskKeyOf(const FilmResolved& r, int kind, const std::string& salt) {
   if (kind >= 2) {
     h.str(r.paper ? r.paper->stock : std::string());
     h.i32(r.scan);
+    h.i32(r.scan ? r.scanner : -1);
     h.f32(r.warmth);
     h.f32(r.tint);
     h.f32(r.printEv);
@@ -1000,6 +1006,7 @@ bool tablesFor(const FilmResolved& r, FilmTablesHandle& out, bool advance) {
   hb.hash(ks);
   hb.u64(std::uintptr_t(r.paper));
   hb.i32(r.scan);
+  hb.i32(r.scan ? r.scanner : -1);
   hb.i32(r.quality == 0);
   hb.i32(dapple::filmPaperMappingEnabled());
   hb.i32(r.fx.enlargerFilter != 0 && r.quality != 0 && !r.scan);  // split-path tables
@@ -1342,6 +1349,7 @@ StockKeys stockKeys(const FilmResolved& r) {
   hb.hash(k.ks);
   hb.u64(std::uintptr_t(r.paper));
   hb.i32(r.scan);
+  hb.i32(r.scan ? r.scanner : -1);
   hb.i32(r.quality == 0);
   hb.i32(dapple::filmPaperMappingEnabled());
   hb.i32(r.fx.enlargerFilter != 0 && r.quality != 0 && !r.scan);
@@ -1462,6 +1470,7 @@ void startFilmPrebake() {
         a.lib = lib.get();
         a.stock = id.c_str();
         a.paper = paper.c_str();
+        a.scanner = "frontier";  // the default of the edit
         a.w = a.h = 64;
         a.quality = 1;
         a.coarse = true;

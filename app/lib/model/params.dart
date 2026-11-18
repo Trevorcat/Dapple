@@ -261,6 +261,7 @@ class EditState {
     this.toneStrength,
     this.film,
     this.filmPaper,
+    this.filmScanner,
     this.values = const {},
     this.crop = 'orig',
     this.rot = 0,
@@ -306,6 +307,9 @@ class EditState {
   /// Print paper override (`film_paper`: paper id or 'none'); null = the stock's default paper.
   final String? filmPaper;
 
+  /// Lab scanner rendering of a scanned (no print) colour negative (`film_scanner`: 'frontier' | 'noritsu' | 'neutral'); null = the default ([kDefaultScanner]).
+  final String? filmScanner;
+
   /// Only non-default slider values (including `straighten`).
   final Map<String, double> values;
   final String crop;
@@ -324,6 +328,7 @@ class EditState {
     Object? toneStrength = _keep,
     Object? film = _keep,
     Object? filmPaper = _keep,
+    Object? filmScanner = _keep,
     Map<String, double>? values,
     String? crop,
     int? rot,
@@ -342,6 +347,7 @@ class EditState {
         toneStrength: identical(toneStrength, _keep) ? this.toneStrength : toneStrength as double?,
         film: identical(film, _keep) ? this.film : film as String?,
         filmPaper: identical(filmPaper, _keep) ? this.filmPaper : filmPaper as String?,
+        filmScanner: identical(filmScanner, _keep) ? this.filmScanner : filmScanner as String?,
         values: values ?? this.values,
         crop: crop ?? this.crop,
         rot: rot ?? this.rot,
@@ -394,6 +400,7 @@ class EditState {
       toneStrength == o.toneStrength &&
       film == o.film &&
       filmPaper == o.filmPaper &&
+      filmScanner == o.filmScanner &&
       crop == o.crop &&
       rot == o.rot &&
       flip == o.flip &&
@@ -417,6 +424,7 @@ class EditState {
         toneStrength: toneStrength,
         film: film,
         filmPaper: filmPaper,
+        filmScanner: filmScanner,
         values: m,
         pads: pads,
         filmSkin: filmSkin);
@@ -434,6 +442,7 @@ class EditState {
         toneStrength: clip.toneStrength,
         film: clip.film,
         filmPaper: clip.filmPaper,
+        filmScanner: clip.filmScanner,
         values: m,
         crop: crop,
         rot: rot,
@@ -453,7 +462,7 @@ class EditState {
       out = out.copyWith(look: src.look, lookStrength: src.lookStrength, palette: src.palette);
     }
     if (cats.contains(SyncCat.style) && src.film != null) {
-      out = out.copyWith(film: src.film, filmPaper: src.filmPaper, filmSkin: src.filmSkin);
+      out = out.copyWith(film: src.film, filmPaper: src.filmPaper, filmScanner: src.filmScanner, filmSkin: src.filmSkin);
     }
     if (cats.contains(SyncCat.tone) && src.toneAdjusted) {
       out = out.copyWith(toneTarget: src.toneTarget, toneStrength: src.toneStrength);
@@ -496,6 +505,7 @@ class EditState {
     if (film != null) {
       m['film'] = film;
       if (filmPaper != null) m['film_paper'] = filmPaper;
+      if (filmScanner != null) m['film_scanner'] = filmScanner;
       m['film_skin'] = filmSkin ? 1 : 0;
     }
     values.forEach((k, v) {
@@ -521,6 +531,7 @@ class EditState {
         if (toneStrength != null) 'toneStrength': toneStrength,
         if (film != null) 'film': film,
         if (filmPaper != null) 'filmPaper': filmPaper,
+        if (filmScanner != null) 'filmScanner': filmScanner,
         if (!filmSkin) 'filmSkin': false,
         if (!auto) 'auto': false,
         'values': values,
@@ -543,6 +554,7 @@ class EditState {
       toneStrength: (j['toneStrength'] as num?)?.toDouble(),
       film: j['film'] as String?,
       filmPaper: j['filmPaper'] as String?,
+      filmScanner: j['filmScanner'] as String?,
       values: ((j['values'] as Map?) ?? {})
           .map((k, v) => MapEntry(k as String, (v as num).toDouble()))
         ..removeWhere((k, v) => !specByKey.containsKey(k)),

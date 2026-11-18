@@ -678,6 +678,7 @@ struct FilmRun {
   std::shared_ptr<const film::FilmLibrary> lib;
   const film::FilmStock* stock = nullptr;
   std::string paper;
+  std::string scanner;   // resolved lab scanner rendering (frontier | noritsu | neutral) of a scanned colour negative
   float strength = 1.f;  // 0..1
 };
 

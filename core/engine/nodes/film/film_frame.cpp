@@ -581,6 +581,7 @@ bool filmFrameResolved(const FilmFrameArgs& a, FilmResolved& r) {
   r.lib = a.lib;
   r.stock = a.lib->find(a.stock);
   if (!r.stock || r.stock->isPrintMedium()) return false;
+  r.scanner = std::uint8_t(dapple::film::scannerProfileId(a.scanner ? a.scanner : ""));
   if (std::string(a.paper) == "none") {
     r.scan = 1;
   } else {

@@ -345,6 +345,7 @@ FilmRun resolveFilm(const EditParams& p) {
   r.paper = p.filmPaper;
   if (r.paper.empty() || (r.paper != "none" && !(r.lib->find(r.paper) && r.lib->find(r.paper)->isPrintMedium())))
     r.paper = film::defaultPaperFor(*r.lib, p.filmStock);
+  r.scanner = film::resolveScannerName(p.filmScanner);
   r.strength = std::clamp(p.filmStrength / 100.f, 0.f, 1.f);
   return r;
 }
@@ -632,6 +633,7 @@ Blocks resolveFrame(const Params& rp, int srcW, int srcH, bool sceneReferred, co
     }
     f.stock = rp.p.filmStock;
     f.paper = filmRun.paper;
+    f.scanner = filmRun.scanner;
     f.filmEv = rp.p.filmExposure + rp.p.filmKeyEv;
     f.printEv = rp.p.filmPrintEv;
     f.black = rp.p.filmBlack;

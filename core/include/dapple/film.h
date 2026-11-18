@@ -229,6 +229,10 @@ struct FilmParams {
   IoParams io;
   SettingsParams settings;
   DebugParams debug;
+  // Lab scanner rendering of a colour negative scanned without a print (film_model.cpp, docs 18.x): "frontier" | "noritsu" | "neutral". "" = neutral at this
+  // level (the library keeps the reference output); the engine always passes the resolved name of the edit (EditParams::filmScanner, "" = frontier). Run-time
+  // only like displayRef: not part of the JSON, but part of the bake key.
+  std::string scannerProfile;
   // The input is a display-referred picture (JPEG / PNG / HEIC): the inverse of a typical camera rendering goes in front of the film (core/src/film_kernels.h
   // DisplayInverse). Run-time only: not part of the JSON, the validation or any table key.
   bool displayRef = false;
@@ -377,6 +381,10 @@ struct StockInfo {
   std::string paper;  // the paper a negative gets when the edit names none (defaultPaperFor); "" for slides and papers
 };
 std::vector<StockInfo> listStocks(const FilmLibrary& lib);
+// Lab scanner profile ids (FilmParams::scannerProfile): 0 frontier, 1 noritsu, 2 neutral (the plain tone-corrected scan). Unknown / empty = neutral.
+int scannerProfileId(const std::string& name);
+// The name the engine passes down for EditParams::filmScanner: "" or an unknown value = "frontier" (the default of a still colour negative with no print).
+std::string resolveScannerName(const std::string& editValue);
 // Paper used when EditParams::filmPaper is empty: a cine print film (kodak_2383) for cine stocks, "none" (the film is scanned, the
 // lab-scanner model) for still negatives and slides. A print paper for a still negative is an explicit choice.
 std::string defaultPaperFor(const FilmLibrary& lib, const std::string& filmId);

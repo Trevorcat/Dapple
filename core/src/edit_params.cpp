@@ -144,6 +144,7 @@ void EditParams::clamp() {
   if (lookIndex(look) < 0) look = "std";
   if (filmStock.size() > 64 || filmStock == "none") filmStock.clear();
   if (filmPaper.size() > 64) filmPaper.clear();
+  if (filmScanner != "frontier" && filmScanner != "noritsu" && filmScanner != "neutral") filmScanner.clear();
   rotate = ((rotate % 360) + 360) % 360;
   rotate = (rotate + 45) / 90 * 90 % 360;
   clampLocal(local);
@@ -176,6 +177,7 @@ EditParams& EditParams::operator+=(const EditParams& d) {
   if (d.look != def.look) look = d.look;
   if (!d.filmStock.empty()) filmStock = d.filmStock;
   if (!d.filmPaper.empty()) filmPaper = d.filmPaper;
+  if (!d.filmScanner.empty()) filmScanner = d.filmScanner;
   if (d.hasPalette) {
     hasPalette = true;
     paletteX = d.paletteX;
@@ -217,6 +219,7 @@ std::string writeJson(const EditParams& p, bool diffOnly) {
   if (!diffOnly || p.look != def.look) { sep(); o << "\"look\": \"" << escape(p.look) << "\""; }
   if (!diffOnly || !p.filmStock.empty()) { sep(); o << "\"film\": \"" << escape(p.filmStock) << "\""; }
   if (!diffOnly || !p.filmPaper.empty()) { sep(); o << "\"film_paper\": \"" << escape(p.filmPaper) << "\""; }
+  if (!diffOnly || !p.filmScanner.empty()) { sep(); o << "\"film_scanner\": \"" << escape(p.filmScanner) << "\""; }
   if (p.hasPalette) { sep(); o << "\"palette\": {\"x\": " << num(p.paletteX) << ", \"y\": " << num(p.paletteY) << "}"; }
   if (!diffOnly || !p.toneTarget.empty()) { sep(); o << "\"toneTarget\": \"" << escape(p.toneTarget) << "\""; }
   if (!diffOnly || !p.lutPath.empty()) { sep(); o << "\"lut\": \"" << escape(p.lutPath) << "\""; }
@@ -273,7 +276,7 @@ std::string paramsSchemaJson() {
   o << "],\"crop\":{\"values\":[\"orig\",\"1:1\",\"4:5\",\"3:4\",\"16:9\",\"9:16\"],\"default\":\"orig\"},"
        "\"rot\":{\"values\":[0,90,180,270],\"default\":0},\"flip\":{\"default\":false},"
        "\"palette\":{\"min\":0.04,\"max\":0.96},\"look\":{\"default\":\"std\"},"
-       "\"film\":{\"default\":\"\"},\"film_paper\":{\"default\":\"\"}}";
+       "\"film\":{\"default\":\"\"},\"film_paper\":{\"default\":\"\"},\"film_scanner\":{\"default\":\"\",\"values\":[\"frontier\",\"noritsu\",\"neutral\"]}}";
   return o.str();
 }
 

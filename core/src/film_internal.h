@@ -228,6 +228,7 @@ struct ScanSetup {
   ScanCorr corr;  // ... and its hue-sectored correction (after the matrix)
 };
 ScanSetup& scanSetup();
+constexpr int kScannerNeutral = 2;  // scannerProfileId of "neutral": no scanner rendering
 constexpr int kScanChartN = 114;  // 24 ColorChecker patches + 18 chromatic ones at half saturation + the same 18 as light tints (skies, pastel colours of real photos) + 54 cyan-blue (Lab hues 170..290 deg, 3 lightnesses, 2 chromas)
 Vec3 scanChartTarget(int i);                        // linear sRGB of training patch i (0..23 the chart, 24..41 chart patch i-24 mixed 50 % with its own grey, 42..59 chart patch i-42 mixed 50 % with light grey, 60..113 cyan-blue)
 Vec3 scanChartGoal(int i);                          // what the scanner should deliver: the patch with the scanner tone curve on its luminance
@@ -352,6 +353,7 @@ class FilmModel {
   // developed film are inverted per channel (base / slope calibrated on the stock's own grey ramp), neutral-balanced along the ramp,
   // profiled to sRGB with one 3x3 matrix (row sums 1) and passed through the scanner's default tone curve.
   bool negScan_ = false;
+  int scannerId_ = 2;         // lab rendering after the neutral scan (scannerProfileId; 2 = none)
   Spec scanSens_[3]{};        // scanner lamp * channel sensitivity
   double scanNorm_[3]{};      // the lamp through clear air
   Vec3 scanBase_{}, scanGamma_{}, scanGrey_{};  // clear-film density, mid-scale slope (density per log10 exposure), 18 % grey density

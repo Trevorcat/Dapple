@@ -75,6 +75,97 @@ double knee(double x, double t, double l, double p) {
   return t + s * n / std::pow(1.0 + std::pow(n, p), 1.0 / p);
 }
 
+
+// ---- scanner rendering ("scanner profile"): the look of a lab scan on top of the neutral scan -------------------------------------------------------
+// Popular film scans come from Fuji Frontier / Noritsu minilabs, whose rendering is part of the look: lifted blacks, a rolled-off top, cool shadows and warm
+// highlights, olive greens, golden (Frontier) or pinker (Noritsu) skin, cyan-leaning skies, no neon. scannerRender() takes the linear RGB that scanToneRgb
+// delivers (the neutral, correct scan) and applies it in four smooth steps; "neutral" skips the whole function (bit-exact with the plain scan). Every term is
+// C1 (no thresholds), so the 33^3 table bakes it without banding and with the same baked-vs-direct accuracy as the plain scan.
+//  1. highlight roll-off on the luminance, RGB ratios kept (hue preserving)
+//  2. black lift: a grey veil that fades out over the shadows (a lab scan's black is not display black)
+//  3. in Oklab: hue sectors (greens, skin, skies: hue rotation + chroma scale, ramped from 0 at neutral like scanCorrect), then split toning on L, then a
+//     soft global chroma knee
+constexpr double kScannerChromaRamp = 0.04;  // c0 of the sector ramp w = c^2 / (c^2 + c0^2), c = C / L (as scanCorrect: greys stay exactly grey, pastels move little)
+constexpr double kScannerShadowIn0 = 0.15, kScannerShadowIn1 = 0.30;   // Oklab L where the shadow tint fades in (the lifted black L ~ 0.16 stays neutral, full by L* ~19)
+constexpr double kScannerShadowOut0 = 0.42, kScannerShadowOut1 = 0.62;  // ... and out again (L* 20..35 full, mid grey (L 0.57) nearly untinted)
+constexpr double kScannerHighIn0 = 0.62, kScannerHighIn1 = 0.85;        // Oklab L where the highlight tint fades in (L* 50 untinted, full by L* ~80)
+constexpr double kScannerTintChroma = 0.02;       // tint strength falls as 1 / (1 + (C / this)^2): neutrals take it fully, saturated colours (skin) hardly
+constexpr double kScannerChromaKnee = 0.19;       // global soft chroma knee: Oklab chroma above this is rolled off ...
+constexpr double kScannerChromaWhite = 0.25;      // ... toward this asymptote (an sRGB primary is ~0.26..0.32): no neon after the pads push saturation
+constexpr double kScannerHueDeg2Rad = 3.14159265358979323846 / 180.0;
+struct ScannerSector {
+  double hueDeg;    // centre, Oklab hue angle (red 29, yellow 110, green 142, cyan 195, blue 264)
+  double kappa;     // concentration of the von Mises weight exp(kappa (cos(h - h0) - 1)): 10 is about +-22 degrees to half weight
+  double dhDeg;     // hue rotation at the centre (positive = rising hue angle: red -> yellow -> green -> cyan)
+  double lnChroma;  // ln of the chroma scale at the centre
+};
+struct ScannerProfile {
+  double liftY, liftWidth;      // black lift: linear grey added at black, fading as exp(-Y / liftWidth)
+  double hiKnee, hiWhite;       // highlight roll-off on the luminance: knee start and asymptote (the scan's white 1.0 lands at ~0.9; the display shoulder follows)
+  double shadowA, shadowB;      // shadow tint (Oklab a, b offsets at full weight)
+  double highA, highB;          // highlight tint
+  ScannerSector greens, skin, sky;
+};
+// Frontier: black L* ~7, cool shadows (b* -3), warm highlights (b* +4.5), greens 8 deg toward olive and x0.85, skin 3 deg toward golden with a chroma pull-in
+// (the warm highlights raise skin chroma, the sector takes it back), skies 4 deg toward cyan. Noritsu: black L* ~5, neutral shadows, pink-warm highlights, half
+// the greens, skin 2.5 deg toward pink.
+constexpr ScannerProfile kScannerProfiles[2] = {
+    {0.0046, 0.030, 0.62, 0.95, -0.0025, -0.0085, 0.0000, 0.0115, {135.0, 10.0, -13.0, -0.19}, {58.0, 10.0, 5.8, -0.05}, {250.0, 8.0, -5.0, -0.06}},
+    {0.0019, 0.025, 0.66, 0.96, 0.0, 0.0, 0.0040, 0.0050, {135.0, 10.0, -6.0, -0.08}, {58.0, 10.0, -4.2, -0.03}, {240.0, 10.0, 0.0, -0.04}}};
+inline double smootherStep(double e0, double e1, double x) {
+  const double t = std::clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+  return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+}
+void scannerRender(int id, double r[3]) {
+  const ScannerProfile& sp = kScannerProfiles[id];
+  double y = 0.2126 * r[0] + 0.7152 * r[1] + 0.0722 * r[2];
+  if (y > sp.hiKnee) {  // 1. roll-off, colour ratios kept
+    const double s = knee(y, sp.hiKnee, sp.hiWhite, 2.0) / y;
+    for (int c = 0; c < 3; ++c) r[c] *= s;
+    y *= s;
+  }
+  const double lift = sp.liftY * std::exp(-std::max(y, 0.0) / sp.liftWidth);  // 2. black lift
+  for (int c = 0; c < 3; ++c) r[c] += lift;
+  const double l = std::cbrt(0.4122214708 * r[0] + 0.5363325363 * r[1] + 0.0514459929 * r[2]);  // 3. Oklab
+  const double m = std::cbrt(0.2119034982 * r[0] + 0.6806995451 * r[1] + 0.1073969566 * r[2]);
+  const double s = std::cbrt(0.0883024619 * r[0] + 0.2817188376 * r[1] + 0.6299787005 * r[2]);
+  const double L = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s;
+  double a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
+  double b = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
+  double C = std::hypot(a, b);
+  if (!(L > 1e-5)) return;
+  if (C > 0) {  // hue sectors
+    const double h = std::atan2(b, a), c = C / L, w = c * c / (c * c + kScannerChromaRamp * kScannerChromaRamp);
+    double dh = 0, lk = 0;
+    for (const ScannerSector* q : {&sp.greens, &sp.skin, &sp.sky}) {
+      const double wq = std::exp(q->kappa * (std::cos(h - q->hueDeg * kScannerHueDeg2Rad) - 1.0));
+      dh += wq * q->dhDeg;
+      lk += wq * q->lnChroma;
+    }
+    const double hn = h + w * dh * kScannerHueDeg2Rad, Cn = C * std::exp(w * lk);
+    a = Cn * std::cos(hn);
+    b = Cn * std::sin(hn);
+  }
+  {  // split toning on lightness (the deepest black fades to neutral), weaker the more saturated the colour
+    const double ws = smootherStep(kScannerShadowIn0, kScannerShadowIn1, L) * (1.0 - smootherStep(kScannerShadowOut0, kScannerShadowOut1, L));
+    const double wh = smootherStep(kScannerHighIn0, kScannerHighIn1, L);
+    const double fade = 1.0 / (1.0 + (C / kScannerTintChroma) * (C / kScannerTintChroma));
+    a += fade * (ws * sp.shadowA + wh * sp.highA);
+    b += fade * (ws * sp.shadowB + wh * sp.highB);
+  }
+  C = std::hypot(a, b);  // global chroma knee
+  if (C > kScannerChromaKnee) {
+    const double k = knee(C, kScannerChromaKnee, kScannerChromaWhite, 2.0) / C;
+    a *= k;
+    b *= k;
+  }
+  const double l3 = std::pow(L + 0.3963377774 * a + 0.2158037573 * b, 3), m3 = std::pow(L - 0.1055613458 * a - 0.0638541728 * b, 3),
+               s3 = std::pow(L - 0.0894841775 * a - 1.2914855480 * b, 3);
+  r[0] = 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3;
+  r[1] = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3;
+  r[2] = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3;
+}
+
 // Spectral locus polygon (monochromatic stimuli 380..700 nm) for the input gamut compression.
 struct Locus {
   double x[66], y[66];
@@ -717,6 +808,7 @@ void FilmModel::init() {
     dMidDir_ = develop(x);
   }
   negScan_ = scanFilm_ && !film_.positive();
+  scannerId_ = negScan_ ? scannerProfileId(p_.scannerProfile) : kScannerNeutral;
   if (negScan_) buildNegScan();
   if (!scanFilm_) {
     if (p_.settings.neutralPrintFilters) solveNeutral();
@@ -937,7 +1029,11 @@ Vec3 FilmModel::scanOut(const Vec3& dp) const {
 }
 
 Vec3 FilmModel::scanLinear(const Vec3& dp, bool glare) const {
-  if (negScan_) return negScanRgb(dp, pe_ != 1.0 ? 1.0 / pe_ : 1.0);  // the lamp gain is the scan exposure
+  if (negScan_) {  // the lamp gain is the scan exposure
+    Vec3 r = negScanRgb(dp, pe_ != 1.0 ? 1.0 / pe_ : 1.0);
+    if (scannerId_ != kScannerNeutral) scannerRender(scannerId_, r.data());  // the lab rendering; the black / white reference of the post map stays the neutral scan's
+    return r;
+  }
   Vec3 xyz = scanXyz(dp);
   if (scanFilm_ && pe_ != 1.0)  // no print: the exposure multiplier is the scan / projection lamp (1 / pe)
     for (double& v : xyz) v /= pe_;

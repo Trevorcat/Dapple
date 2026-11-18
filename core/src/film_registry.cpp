@@ -174,6 +174,10 @@ std::vector<StockInfo> listStocks(const FilmLibrary& lib) {
   return out;
 }
 
+int scannerProfileId(const std::string& name) { return name == "frontier" ? 0 : name == "noritsu" ? 1 : 2; }
+std::string resolveScannerName(const std::string& editValue) { return editValue == "noritsu" || editValue == "neutral" ? editValue : std::string("frontier"); }
+
+
 std::string defaultPaperFor(const FilmLibrary& lib, const std::string& filmId) {
   const FilmStock* f = lib.find(filmId);
   if (!f || f->positive()) return "none";

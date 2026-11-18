@@ -50,7 +50,7 @@ struct Film {
   bool displayRef = false;        // the source is display-referred (JPEG / PNG / HEIC): the inverse camera rendering goes in front of the film
   bool displayPlain = true;       // DisplayStages (master / RGB curves, look LUT) are the identity
   float strength = 1.f;           // film strength 0..1 (the film frame is blended with the normal render when < 1)
-  std::string stock, paper;
+  std::string stock, paper, scanner;
   float filmEv = 0.f;             // film_exp + the film exposure of the automatic match
   float printEv = 0.f;            // print exposure (EditParams::filmPrintEv)
   float black = 0.f;              // paper black (EditParams::filmBlack)

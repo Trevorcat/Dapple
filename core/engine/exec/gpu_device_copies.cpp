@@ -344,6 +344,7 @@ bool Executor::filmResolve(const GpuRun& in, filmnode::FilmResolved& r) {
   a.lib = lib.get();
   a.stock = f.stock.c_str();
   a.paper = f.paper.c_str();
+  a.scanner = f.scanner.c_str();
   for (int c = 0; c < 3; ++c) a.gain[c] = in.frame.gain[c];
   a.filmExposure = f.filmEv;
   a.printEv = f.printEv;
@@ -371,7 +372,7 @@ bool Executor::filmResolve(const GpuRun& in, filmnode::FilmResolved& r) {
   // (the repaint hook fires then); frame fields come from this frame, everything the tables depend on from the previous one, so nothing is baked here.
   // An interactive frame never bakes the 33^3 print table: it takes the exact one when cached, else the coarse 17^3 of its own values.
   if (r.quality == 1 && !deterministicMode()) r.coarse = 1;
-  if (r.quality == 1 && haveLastFilmR_ && (r.stock != lastFilmR_.stock || r.paper != lastFilmR_.paper) && !filmnode::tablesCachedFor(r) && !deterministicMode()) {
+  if (r.quality == 1 && haveLastFilmR_ && (r.stock != lastFilmR_.stock || r.paper != lastFilmR_.paper || r.scanner != lastFilmR_.scanner) && !filmnode::tablesCachedFor(r) && !deterministicMode()) {
     const char* off = std::getenv("DAPPLE_FILM_STOCK_FALLBACK");
     if (filmnode::stockTablesReady(r)) {
       // the stock's raw + curves tables are cached: the frame shows its OWN stock, its coarse print table is a ~25 ms bake; the exact tables of

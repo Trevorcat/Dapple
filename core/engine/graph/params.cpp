@@ -165,6 +165,8 @@ ParamRegistry::ParamRegistry() {
       });
   add("filmPaper", G, [](const ParamInputs& in, Hasher& h) { h.str(in.edit.filmPaper); },
       [](ParamInputs& in, int v) { return perturbString(in.edit.filmPaper, v, {"", "none", "kodak_endura_premier"}); });
+  add("filmScanner", G, [](const ParamInputs& in, Hasher& h) { h.str(in.edit.filmScanner); },
+      [](ParamInputs& in, int v) { return perturbString(in.edit.filmScanner, v, {"", "noritsu", "neutral"}); });
   add("lutPath", G, [](const ParamInputs& in, Hasher& h) { h.str(in.edit.lutPath); },
       [](ParamInputs& in, int v) { return perturbString(in.edit.lutPath, v, {"", "a.cube", "b.cube"}); });
 

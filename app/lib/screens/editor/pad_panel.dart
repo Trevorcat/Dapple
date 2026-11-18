@@ -16,6 +16,7 @@ import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 
 import '../../model/bases.dart';
+import '../../model/film_names.dart' show kDefaultScanner, kPaperNone, kScannerIds, scannerDisplayName;
 import '../../model/pad_model.dart';
 import '../../model/params.dart';
 import '../../theme/tokens.dart';
@@ -878,10 +879,19 @@ class PaperEditor extends StatelessWidget {
         if (stock == null) return const SizedBox.shrink();
         final def = cat.defaultPaperOf(stock);
         final cur = ctl.edit.filmPaper ?? def;
+        final scanner = ctl.edit.filmScanner ?? kDefaultScanner;
         return Align(
           alignment: Alignment.topLeft,
-          child: Wrap(spacing: 6, runSpacing: 6, children: [
-            for (final id in cat.paperIds) PanelChip(key: ValueKey('paper-$id'), label: cat.paperName(id), selected: id == cur, onTap: () => ctl.selectPaper(id == def ? null : id)),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+            Wrap(spacing: 6, runSpacing: 6, children: [
+              for (final id in cat.paperIds) PanelChip(key: ValueKey('paper-$id'), label: cat.paperName(id), selected: id == cur, onTap: () => ctl.selectPaper(id == def ? null : id)),
+            ]),
+            if (cur == kPaperNone) ...[
+              const SizedBox(height: 8),
+              Wrap(spacing: 6, runSpacing: 6, children: [
+                for (final id in kScannerIds) PanelChip(key: ValueKey('scanner-$id'), label: scannerDisplayName(id), selected: id == scanner, onTap: () => ctl.selectScanner(id)),
+              ]),
+            ],
           ]),
         );
       },

@@ -167,6 +167,8 @@ film::FilmParams refParams(const ef::FilmResolved& r, int quality) {
   film::FilmParams fp;
   fp.film = r.stock->stock;
   fp.paper = r.scan ? std::string("none") : r.paper->stock;
+  fp.scannerProfile = r.scan ? (r.scanner == 0 ? "frontier" : r.scanner == 1 ? "noritsu" : "neutral") : "";  // the lab rendering of the scan (default of the edit: frontier)
+
   fp.camera.autoExposure = false;
   fp.enlarger.printExposure = std::exp2(-double(std::clamp(r.printEv, -9.f, 9.f)));
   applyFilmPaperMapping(fp, r.black);
@@ -799,6 +801,8 @@ void fxImpl(const std::vector<std::string>& only) {
     a.lib = library().get();
     a.stock = r.stock->stock.c_str();
     a.paper = r.scan ? "none" : r.paper->stock.c_str();
+    a.scanner = r.scanner == 0 ? "frontier" : r.scanner == 1 ? "noritsu" : "neutral";
+
     for (int i = 0; i < 3; ++i) a.gain[i] = r.gain[i];
     a.warmth = r.warmth;
     a.tint = r.tint;
