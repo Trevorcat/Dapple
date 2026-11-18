@@ -791,6 +791,17 @@ void FilmSimulator::renderPixelBaked(const float rgb[3], float out[3]) const {
   impl_->ks->single(impl_->view, rgb, out, float(std::exp2(impl_->digested.camera.exposureCompensationEv)));
 }
 
+bool FilmSimulator::scanChart(double inv[60][3], double profile[9]) const {
+  const FilmModel& m = *impl_->model;
+  if (!m.negativeScan()) return false;
+  const Vec3* v = m.scanChartInverted();
+  const Mat3 mm = m.scanProfile();
+  for (int i = 0; i < 60; ++i)
+    for (int c = 0; c < 3; ++c) inv[i][c] = v[i][c];
+  for (int i = 0; i < 9; ++i) profile[i] = mm[i];
+  return true;
+}
+
 void FilmSimulator::directIntermediates(const double rgb[3], double logE[3], double density[3]) const {
   const FilmModel& m = *impl_->model;
   const Vec3 x = m.logExposure(m.exposure({rgb[0], rgb[1], rgb[2]}));

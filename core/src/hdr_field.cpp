@@ -220,6 +220,16 @@ HdrParams resolve(const HdrField& f, float strength01, float expoLog2, float iso
   return p;
 }
 
+void resolveFilmHeadroom(HdrParams& p, float strength01, float up, float down) {
+  p.s = strength01;
+  p.ls = p.hp = 0.f;
+  if (p.hi - p.lo < 1.f) return;
+  const float E0u = std::max(0.f, (p.hi - p.key) - up), E0d = std::max(0.f, (p.key - p.lo) - down);
+  const float Eup = E0u * E0u / (E0u + 1.f), Edn = E0d * E0d / (E0d + 1.f);  // soft onset: a small excess is compressed far less than its size (0.4 EV acts as 0.11 EV)
+  p.ls = strength01 * std::min(kLiftCap * (p.key - p.lo), Edn);
+  p.hp = strength01 * std::min(kPullCap * (p.hi - p.key), Eup);
+}
+
 float baseGain(const HdrParams& p, float b, float* slope) {
   float gl = 0.f, sl = 1.f;
   if (b < p.key) {
@@ -274,6 +284,168 @@ void apply(const HdrField& f, const HdrParams& p, float u, float v, float rgb[3]
   lum = kLumR * out[0] + kLumG * out[1] + kLumB * out[2];
   const float n = lum > 1e-12f ? Yg / lum : 0.f;
   for (int c = 0; c < 3; ++c) rgb[c] = out[c] * n;
+}
+
+// ---------------------------------------------------------------- row form
+namespace {
+
+constexpr int kChunk = 128;
+
+inline float fbits(std::uint32_t i) {
+  float f;
+  std::memcpy(&f, &i, 4);
+  return f;
+}
+inline std::uint32_t ubits(float f) {
+  std::uint32_t i;
+  std::memcpy(&i, &f, 4);
+  return i;
+}
+// log2 for x > 0 normal (abs error ~2e-6): exponent bits + polynomial of the mantissa in [0.707, 1.414)
+inline float flog2(float x) {
+  const std::uint32_t b = ubits(x);
+  const std::uint32_t big = (b & 0x007FFFFFu) > 0x3504F3u ? 1u : 0u;  // mantissa above sqrt(2) - 1: take the next octave
+  const float e = float(int((b >> 23) & 0xFFu) - 127 + int(big));
+  const float m = fbits((b & 0x007FFFFFu) | ((127u - big) << 23));
+  const float x1 = m - 1.f;  // minimax polynomial of log2(1 + x1) on [-0.293, 0.414], abs error 2e-6
+  float p = -2.009856274e-01f;
+  p = p * x1 + 3.216487813e-01f;
+  p = p * x1 - 3.688216833e-01f;
+  p = p * x1 + 4.793922955e-01f;
+  p = p * x1 - 7.210390278e-01f;
+  p = p * x1 + 1.442713843e+00f;
+  return e + p * x1 - 1.593166192e-06f;
+}
+// exp2 (relative error ~2e-7): integer part by bit insertion, fraction by a degree-6 polynomial
+inline float fexp2(float x) {
+  x = std::min(std::max(x, -125.f), 125.f);
+  const float t = x + 12582912.f;  // round to nearest integer through the float mantissa
+  const float n = t - 12582912.f;
+  const float f = x - n;
+  float p = 1.3333558e-3f;
+  p = p * f + 9.6181291e-3f;
+  p = p * f + 5.5504109e-2f;
+  p = p * f + 2.4022651e-1f;
+  p = p * f + 6.9314718e-1f;
+  p = p * f + 1.f;
+  return p * fbits(std::uint32_t(int(n) + 127) << 23);
+}
+inline float fsmooth(float a, float ib, float x) {  // smooth(a, b, x) with ib = 1 / (b - a)
+  const float t = std::min(std::max((x - a) * ib, 0.f), 1.f);
+  return t * t * (3.f - 2.f * t);
+}
+
+}  // namespace
+
+HdrRowConsts HdrRowConsts::make(const HdrField& f, const HdrParams& p) {
+  HdrRowConsts k;
+  k.p = p;
+  k.expNegEv = std::exp2(-p.ev);
+  k.lyn = std::log2(p.yn);
+  k.lcl = std::log2(p.yclip);
+  k.invLstep = 1.f / f.lstep;
+  k.invUp = 1.f / std::max(p.hi - p.key, 1e-6f);
+  k.invDn = 1.f / std::max(p.key - p.lo, 1e-6f);
+  return k;
+}
+
+void applyRow(const HdrField& f, const HdrRowConsts& k, const float* u, const float* v, const float* gain, float* rgb, int n) {
+  const HdrParams& p = k.p;
+  const float g3[3] = {gain ? gain[0] : 1.f, gain ? gain[1] : 1.f, gain ? gain[2] : 1.f};
+  const float ig3[3] = {g3[0] > 0.f ? 1.f / g3[0] : 0.f, g3[1] > 0.f ? 1.f / g3[1] : 0.f, g3[2] > 0.f ? 1.f / g3[2] : 0.f};
+  const float zmax = float(f.nb - 1), gwm = float(f.gw - 1), ghm = float(f.gh - 1);
+  const float lfloor = std::log2(kFloor), lhi = f.lmin + zmax * f.lstep;
+  const float lyn = k.lyn, lcl = k.lcl, key = p.key, lo = p.lo, hi = p.hi, ls675 = p.ls * 6.75f, hp = p.hp, ev = p.ev;
+  const float kExpSc = (1.f - kKappa) / 3.f;
+  const float yn5 = 0.5f * p.yn, iyn = 1.f / (11.5f * p.yn);
+  const std::size_t sy = std::size_t(f.gw) * 2, sz = std::size_t(f.gh) * f.gw * 2;
+  for (int i0 = 0; i0 < n; i0 += kChunk) {
+    const int m = std::min(kChunk, n - i0);
+    float R[kChunk], G[kChunk], B[kChunk], Y[kChunk], LY[kChunk], LC[kChunk], BB[kChunk];
+    float* px = rgb + 3 * std::size_t(i0);
+    for (int i = 0; i < kChunk; ++i) {
+      const int j = i < m ? i : m - 1;
+      R[i] = std::max(px[3 * j] * g3[0], 0.f);
+      G[i] = std::max(px[3 * j + 1] * g3[1], 0.f);
+      B[i] = std::max(px[3 * j + 2] * g3[2], 0.f);
+      Y[i] = kLumR * R[i] + kLumG * G[i] + kLumB * B[i];
+      LY[i] = flog2(std::max(Y[i], 1e-9f));
+      LC[i] = std::max(LY[i] - ev, lfloor);  // = log2(max(Y 2^-ev, kFloor))
+    }
+    // base layer: trilinear slice of the grid. The cell indices and fractions come from a vectorised pass, the gathers follow (scalar)
+    int OFF[kChunk];
+    float FX[kChunk], FY[kChunk], FZ[kChunk], LCC[kChunk];
+    const int gwi = f.gw, ghi = f.gh;
+    for (int i = 0; i < kChunk; ++i) {
+      const int j = i < m ? i : m - 1;
+      const float lc0 = LC[i];
+      const float gx = std::min(std::max(u[i0 + j], 0.f), 1.f) * gwm, gy = std::min(std::max(v[i0 + j], 0.f), 1.f) * ghm;
+      const float gz = std::min(std::max((lc0 - f.lmin) * k.invLstep, 0.f), zmax);
+      const int x0 = std::min(int(gx), gwi - 2), y0 = std::min(int(gy), ghi - 2), z0 = std::min(int(gz), f.nb - 2);
+      FX[i] = gx - float(x0), FY[i] = gy - float(y0), FZ[i] = gz - float(z0);
+      OFF[i] = ((z0 * ghi + y0) * gwi + x0) * 2;
+      LCC[i] = std::min(std::max(lc0, f.lmin), lhi);
+    }
+    const float* gd = f.g.data();
+    for (int i = 0; i < kChunk; ++i) {
+      const float fx = FX[i], fy = FY[i], fz = FZ[i];
+      const float* c = gd + OFF[i];
+      float acc[4] = {0.f, 0.f, 0.f, 0.f};  // {num, den} of the cell x0 and of x0 + 1
+      for (int dz = 0; dz < 2; ++dz) {
+        const float wz = dz ? fz : 1.f - fz;
+        for (int dy = 0; dy < 2; ++dy) {
+          const float wzy = wz * (dy ? fy : 1.f - fy);
+          const float* q = c + std::size_t(dz) * sz + std::size_t(dy) * sy;
+          const float w0 = wzy * (1.f - fx), w1 = wzy * fx;
+          acc[0] += w0 * q[0], acc[1] += w0 * q[1], acc[2] += w1 * q[2], acc[3] += w1 * q[3];
+        }
+      }
+      BB[i] = acc[0] + acc[2];  // num; den follows
+      LCC[i] = (BB[i] + kPrior * LCC[i]) / (acc[1] + acc[3] + kPrior) + ev;
+    }
+    for (int i = 0; i < kChunk; ++i) BB[i] = LCC[i];
+    float O[3][kChunk];
+#pragma clang loop vectorize(enable) interleave(enable)
+    for (int i = 0; i < kChunk; ++i) {
+      const float b = BB[i], L = LC[i] + ev;
+      // gainEv (baseGain + detail), branchless
+      const float tdn = std::min(std::max((b - lo) * k.invDn, 0.f), 1.f), qdn = 1.f - tdn;
+      const float uup = std::min(std::max((b - key) * k.invUp, 0.f), 1.f);
+      const bool below = b < key;
+      float gl = below ? ls675 * tdn * qdn * qdn : -hp * uup * uup;
+      const float slDn = (b > lo) ? 1.f + ls675 * (qdn * qdn - 2.f * tdn * qdn) * k.invDn : 1.f;
+      const float slUp = (b < hi) ? 1.f - hp * 2.f * uup * k.invUp : 1.f;
+      const float sl = below ? slDn : slUp;
+      const float fadeUp = fsmooth(lyn, 1.f / 3.f, b), fadeDn = 1.f - fsmooth(lcl - 0.4f, 1.f / 0.37f, L);
+      gl = gl > 0.f ? gl * fadeUp : (gl < 0.f ? gl * fadeDn : gl);
+      const float kc = std::min(0.5f * (1.f / std::max(sl, 0.4f) - 1.f), 0.35f);
+      const float det = std::min(std::max(L - b, -1.5f), 1.5f) * kc * fsmooth(lyn + 3.f, 0.25f, b);
+      const float gE = gl + det;  // log2 of the gain: g = 2^gE, cbrt(g) = 2^(gE/3), and the chroma exponent needs no pow
+      const float g = fexp2(gE);
+      const float scDn = fexp2(gE * kExpSc);
+      const float scUp = 1.f + (fsmooth(yn5, iyn, Y[i]) - 1.f) * std::min((g - 1.f) * 2.f, 1.f);
+      const float sc = gE < 0.f ? scDn : (gE > 0.f ? scUp : 1.f);
+      const float Yg = g * Y[i];
+      // chroma in the cube-root space, divided by cbrt(g Y): channel c becomes s_c = 1 + (cbrt(rgb_c / Y) - 1) sc, out_c = g Y s_c^3 / sum(lum_c s_c^3)
+      // (sc == 1 gives s_c^3 = rgb_c / Y, so the step is exactly rgb * g)
+      const float in[3] = {R[i], G[i], B[i]};
+      float s3[3];
+      for (int c = 0; c < 3; ++c) {
+        const float t = in[c] > 0.f ? fexp2((flog2(std::max(in[c], 1e-30f)) - LY[i]) * (1.f / 3.f)) : 0.f;
+        const float s = std::max(1.f + (t - 1.f) * sc, 0.f);
+        s3[c] = s * s * s;
+      }
+      const float S = kLumR * s3[0] + kLumG * s3[1] + kLumB * s3[2];
+      const float nrm = Yg * S > 1e-12f ? Yg / S : 0.f;
+      const bool plain = Y[i] <= 1e-9f || sc == 1.f;
+      for (int c = 0; c < 3; ++c) O[c][i] = (plain ? in[c] * g : s3[c] * nrm) * ig3[c];
+    }
+    for (int i = 0; i < m; ++i) {
+      px[3 * i] = O[0][i];
+      px[3 * i + 1] = O[1][i];
+      px[3 * i + 2] = O[2][i];
+    }
+  }
 }
 
 }  // namespace hdr

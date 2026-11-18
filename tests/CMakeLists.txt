@@ -54,7 +54,7 @@ else()
 endif()
 # One ctest entry per test (`dapple_film_tests --list` prints the ids; an unknown id fails with exit code 2, so this
 # list cannot silently drift from the executable).
-set(DAPPLE_FILM_TEST_IDS profiles colorimetry upsample grey spec_vectors baked_vs_direct dir_params render_paths
+set(DAPPLE_FILM_TEST_IDS profiles colorimetry upsample grey negative_scan scan_profile scan_fit spec_vectors baked_vs_direct dir_params render_paths
     smoke_all gauss_mixture spatial_plans grain_stats spatial_render glare_enlarger spatial_extras editparams_json
     develop_film film_match c_api validation strong_guarantee robust_render render_rows pack_format cache_keys concurrency
     pool_exceptions kernel_exp library_errors print_const)
@@ -698,3 +698,11 @@ foreach(_t present.loop_view film.c_api demosaic.wire_cancel engine.gpu_concurre
     set_tests_properties(${_t} PROPERTIES RUN_SERIAL TRUE)
   endif()
 endforeach()
+
+# v8: the scene range fit in front of the film (docs/engine/pipeline-architecture.md section 18)
+add_executable(dapple_film_fit_tests engine/film_fit_tests.cpp)
+target_link_libraries(dapple_film_fit_tests PRIVATE dapple_core)
+target_include_directories(dapple_film_fit_tests PRIVATE ${PROJECT_SOURCE_DIR}/core/include ${PROJECT_SOURCE_DIR}/core/src)
+target_compile_definitions(dapple_film_fit_tests PRIVATE DAPPLE_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+add_test(NAME engine.film_fit COMMAND dapple_film_fit_tests WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+set_tests_properties(engine.film_fit PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)

@@ -29,6 +29,8 @@ struct CpuFrame::Impl {
   engine::point::Blocks b;      // geometry, warp, gain, HDR, look grain, radii scale of this frame (point::resolveFrame + hdrBind)
   FilmRun fr;
   HdrParams hdrP;
+  HdrParams filmFitP;  // v8: the scene range fit in front of the film (b.filmFit)
+  hdr::HdrRowConsts hdrK, filmFitK;  // per-frame constants of hdr::applyRow
   std::optional<LutSampler> sample;
   mutable std::once_flag opOnce;
   mutable std::optional<PointOp> overflowOp;
@@ -63,6 +65,16 @@ struct CpuFrame::Impl {
       const engine::point::Hdr& hdr = b.hdr;
       hdrP.s = hdr.s, hdrP.ev = hdr.ev, hdrP.key = hdr.key, hdrP.yn = hdr.yn, hdrP.yclip = hdr.yclip;
       hdrP.lo = hdr.lo, hdrP.hi = hdr.hi, hdrP.ls = hdr.ls, hdrP.hp = hdr.hp;
+      hdrK = hdr::HdrRowConsts::make(*hdr.field, hdrP);
+    }
+    if (fr.stock) {
+      filmFitBind(r, r.p, source, b.filmFit);
+      if (b.filmFit.active()) {
+        const engine::point::Hdr& h = b.filmFit;
+        filmFitP.s = h.s, filmFitP.ev = h.ev, filmFitP.key = h.key, filmFitP.yn = h.yn, filmFitP.yclip = h.yclip;
+        filmFitP.lo = h.lo, filmFitP.hi = h.hi, filmFitP.ls = h.ls, filmFitP.hp = h.hp;
+        filmFitK = hdr::HdrRowConsts::make(*h.field, filmFitP);
+      }
     }
     local = engine::localadj::bind(r.p, source, opt.spatial == SpatialQuality::Interactive);
     valid = true;
@@ -85,6 +97,35 @@ struct CpuFrame::Impl {
     float u, v;
     srcUV(x, y, u, v);
     hdr::apply(*b.hdr.field, hdrP, u, v, v3);
+  }
+
+  // v8: the film's input pixel (pre-gain, linear ProPhoto: the weights of hdr::apply are the space's own) of output pixel (x, y) through the scene
+  // range fit: gained, compressed, back to the pre-gain domain (the film applies its gain itself).
+  void filmFitPixel(int x, int y, float* p, const float g[3]) const {
+    float u, v;
+    srcUV(x, y, u, v);
+    float lin[3] = {std::max(0.f, p[0] * g[0]), std::max(0.f, p[1] * g[1]), std::max(0.f, p[2] * g[2])};
+    hdr::apply(*b.filmFit.field, filmFitP, u, v, lin);
+    for (int c = 0; c < 3; ++c) p[c] = g[c] > 0.f ? lin[c] / g[c] : 0.f;
+  }
+  bool filmFitOn() const { return b.filmFit.active(); }
+
+  // Row forms of the two above: n pixels from output column x0 of row y, in place (hdr::applyRow, the vectorised twin of hdr::apply).
+  void hdrRow(int x0, int n, int y, float* px) const { fitRow(*b.hdr.field, hdrK, nullptr, x0, n, y, px); }
+  void filmFitRow(int x0, int n, int y, float* px, const float g[3]) const { fitRow(*b.filmFit.field, filmFitK, g, x0, n, y, px); }
+  void fitRow(const HdrField& fld, const hdr::HdrRowConsts& k, const float* gain, int x0, int n, int y, float* px) const {
+    constexpr int kBlk = 256;
+    float u[kBlk], v[kBlk];
+    for (int i0 = 0; i0 < n; i0 += kBlk) {
+      const int m = std::min(kBlk, n - i0);
+      if (!b.geo.useGeo) {
+        const float vv = (float(y) + 0.5f) / float(in.height), iw = 1.f / float(in.width);
+        for (int i = 0; i < m; ++i) u[i] = (float(x0 + i0 + i) + 0.5f) * iw, v[i] = vv;
+      } else {
+        for (int i = 0; i < m; ++i) srcUV(x0 + i0 + i, y, u[i], v[i]);
+      }
+      hdr::applyRow(fld, k, u, v, gain, px + 3 * std::size_t(i0), m);
+    }
   }
 
   void fetchPixel(int x, int y, float v[3]) const {

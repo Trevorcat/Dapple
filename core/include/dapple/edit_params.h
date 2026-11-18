@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -137,7 +138,7 @@ struct EditParams {
   float filmPrintEv = 0.f;
   // Automatic film exposure overrides (docs/engine/pipeline-architecture.md section 18), normalised -1..1, 0 = automatic:
   // filmShoot moves the film EV between the under / over edge of the stock's usable range, filmPrint the print / scan exposure
-  // between a dark and a light median, filmBlack the paper black (-1 matte, 0 a scanned negative black just above display black, +1 display black), filmLatitude the
+  // by +-1 stop (a relative print exposure: the automatic print EV + filmPrint stops, +1 lighter; kFilmPrintStops in film_match.h), filmBlack the paper black (-1 matte, 0 a scanned negative black just above display black, +1 display black), filmLatitude the
   // in-range fraction the stock is rescued to (0.55 .. 0.80 .. 0.98).
   float filmShoot = 0.f, filmPrint = 0.f, filmBlack = 0.f, filmLatitude = 0.f;
   // Film white balance (胶片白平衡), -1..1: -1 = the scene light fully neutralised (the scene white reaches the film as its own reference
@@ -151,6 +152,9 @@ struct EditParams {
   std::string filmSkinPhoto;
   // Internal, not serialised: CIE xy of the scene's as-shot illuminant (the C layer sets it from the RAW's white balance; 0 = unknown).
   float filmSceneX = 0.f, filmSceneY = 0.f;
+  // Internal, not serialised: v9, the median L* of the standard render of this edit (film_match.h filmHeadroom), 1 L* steps; the scene range fit in front of the film
+  // places its ramp with it (the match writes it with filmKeyEv / filmPrintEv; NaN = none).
+  float filmTargetL = std::numeric_limits<float>::quiet_NaN();
 
   // Internal, not serialised: the colour space the render is written in. 0 = sRGB (every preview and the default export), 1 = Display P3
   // (export only; set by the C layer from the export option "colorSpace"). Part of every colour cache key.

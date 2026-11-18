@@ -71,9 +71,23 @@ std::shared_ptr<HdrField> buildField(const std::vector<float>& lum, int pw, int 
 // `targetRange` T: EV range the frame's tone curve shows well (point::hdrBind derives it from the tone table).
 float sliceBase(const HdrField& f, float u, float v, float lc0);  // base EV (exposure-free) at source position (u, v) for a pixel of log luminance lc0
 HdrParams resolve(const HdrField& f, float strength01, float expoLog2, float iso, const float gain[3], float targetRange);
+// v9 film variant: `p` is the result of resolve() with an unreachable range (range ends, key, no compression yet); `up` / `down` = EV from the
+// key that the film + print chain renders before paper white / black. Each end compresses its own excess (hi - key - up, key - lo - down), full
+// share at `strength01`, the caps stay (kLiftCap / kPullCap). A scene inside both ends is left untouched (ls = hp = 0).
+void resolveFilmHeadroom(HdrParams& p, float strength01, float up, float down);
 
 // CPU reference: multiplies rgb (anchored linear, after the gain) by the HDR gain at normalised source position (u, v) in [0,1].
 void apply(const HdrField& f, const HdrParams& p, float u, float v, float rgb[3]);
+// Per-frame constants of applyRow (log2 of the noise floor / clip, reciprocals): built once per frame, shared by all rows.
+struct HdrRowConsts {
+  HdrParams p;
+  float expNegEv = 1.f, lyn = 0.f, lcl = 0.f, invLstep = 2.f, invUp = 1.f, invDn = 1.f;
+  static HdrRowConsts make(const HdrField& f, const HdrParams& p);
+};
+// Row form of apply (same algorithm; fast log2 / exp2, ~1e-6 relative error each; written to auto-vectorise): n pixels of interleaved rgb at
+// normalised source positions (u[i], v[i]). `gain` (3 values or null): rgb is multiplied by it (clamped >= 0) before the curve and divided
+// by it after (0 stays 0), as the film's fit does around apply().
+void applyRow(const HdrField& f, const HdrRowConsts& k, const float* u, const float* v, const float* gain, float* rgb, int n);
 // The gain in EV for a pixel of anchored log luminance L whose base is b (shared with the GLSL twin): exposed for tests.
 float gainEv(const HdrParams& p, float L, float b);
 // Base EV -> EV gain (the curve with fixed ends) and its slope d(b + gain)/db, for tests.

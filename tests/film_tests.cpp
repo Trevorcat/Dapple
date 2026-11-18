@@ -79,6 +79,22 @@ std::shared_ptr<FilmLibrary> library() {
   return g_lib;
 }
 
+// The paper a test about the print path uses for [id]: the default paper, or Portra Endura where the default is the scan (still negatives).
+std::string printPaperFor(const FilmLibrary& lib, const std::string& id) {
+  std::string p = film::defaultPaperFor(lib, id);
+  const FilmStock* s = lib.find(id);
+  if (p == "none" && s && !s->positive() && !s->isPrintMedium()) {  // the paper the profile is made for (info.target_print), the previous default
+    const FilmStock* t = s->targetPrint.empty() ? nullptr : lib.find(s->targetPrint);
+    p = t && t->isPrintMedium() ? s->targetPrint : "kodak_portra_endura";
+  }
+  return p;
+}
+
+// Sets the film of an edit for a test of the print path: the stock and its print paper.
+void useStock(EditParams& e, const std::string& id) {
+  e.filmStock = id;
+  if (const auto l = library()) e.filmPaper = printPaperFor(*l, id);
+}
 FilmParams noSpatial(const std::string& film = "kodak_portra_400", const std::string& paper = "kodak_portra_endura") {
   FilmParams p;
   p.film = film;
@@ -103,9 +119,9 @@ void testProfiles() {
   CHECK(p4->referenceIlluminant == "D55" && p4->viewingIlluminant == "D50");
   // each stock names the paper it is made to be printed on (info.target_print), and the default paper follows it
   CHECK(p4->targetPrint == "kodak_portra_endura");
-  CHECK(film::defaultPaperFor(*lib, "kodak_portra_400") == "kodak_portra_endura");
-  CHECK(film::defaultPaperFor(*lib, "fujifilm_pro_400h") == "fujifilm_crystal_archive_typeii");
-  CHECK(film::defaultPaperFor(*lib, "fujifilm_xtra_400") == "fujifilm_crystal_archive_typeii");
+  CHECK(film::defaultPaperFor(*lib, "kodak_portra_400") == "none");
+  CHECK(film::defaultPaperFor(*lib, "fujifilm_pro_400h") == "none");
+  CHECK(film::defaultPaperFor(*lib, "fujifilm_xtra_400") == "none");
   CHECK(film::defaultPaperFor(*lib, "kodak_vision3_500t") == "kodak_2383");
   CHECK(film::defaultPaperFor(*lib, "kodak_kodachrome_64") == "none");
   CHECK(p4->logSensitivity.size() == 81 * 3 && p4->channelDensity.size() == 81 * 3 && p4->baseDensity.size() == 81);
@@ -295,6 +311,43 @@ void testGreyNeutral() {
   }
 }
 
+// A colour negative with no print goes through the lab scanner model: positive, neutral ramp neutral and monotone, mid-grey not orange.
+void testNegativeScan() {
+  for (const char* film : {"kodak_portra_400", "kodak_gold_200", "kodak_ektar_100", "fujifilm_pro_400h"}) {
+    FilmSimulator sim(library());
+    std::string err;
+    if (!sim.setParams(noSpatial(film, "none"), &err)) continue;  // stock not in the pack
+    float prevL = -1;
+    bool mono = true;
+    double worstAb = 0, lMin = 1e9, lMax = -1e9;
+    for (int i = 0; i < 60; ++i) {
+      const double v = 0.004 * std::pow(250.0, i / 59.0);  // 0.004 .. 1
+      const double rgb[3] = {v, v, v};
+      double o[3];
+      sim.renderPixelDirect(rgb, o);
+      const float f[3] = {float(o[0]), float(o[1]), float(o[2])};
+      const auto l = lab(f);
+      if (l.L < prevL - 1e-3f) mono = false;
+      prevL = l.L;
+      lMin = std::min<double>(lMin, l.L);
+      lMax = std::max<double>(lMax, l.L);
+      if (l.L >= 30 && l.L <= 80) worstAb = std::max(worstAb, std::max(std::fabs(double(l.a)), std::fabs(double(l.b))));
+    }
+    const double g[3] = {0.184, 0.184, 0.184};
+    double o[3];
+    sim.renderPixelDirect(g, o);
+    const float fg[3] = {float(o[0]), float(o[1]), float(o[2])};
+    const auto lg = lab(fg);
+    std::printf("  negative scan %-20s: neutral |a*|,|b*| max %.2f at L* 30..80, ramp L* %.1f..%.1f, grey L* %.1f C %.2f\n", film, worstAb, lMin, lMax,
+                double(lg.L), lg.C());
+    CHECK(mono);
+    CHECK(worstAb < 2.0);
+    CHECK(lg.C() < 3.0);
+    CHECK(lg.L > 25 && lg.L < 75);
+    CHECK(lMax > 80 && lMin < 15);
+  }
+}
+
 void testSpecVectors() {
   // Informational comparison with the reference values of spec 01 s2.10 / 02 s8 (our own spectral
   // upsampling table differs from the reference's, so we only assert loose agreement).
@@ -365,7 +418,7 @@ void testBakedVsDirect() {
   for (const Case& c : {Case{"kodak_portra_400", "kodak_portra_endura", 33}, Case{"kodak_ektar_100", "kodak_supra_endura", 33},
                         Case{"fujifilm_pro_400h", "fujifilm_crystal_archive_typeii", 33}, Case{"kodak_portra_400", "kodak_portra_endura", 17},
                         Case{"kodak_portra_400", "kodak_portra_endura", 65}, Case{"kodak_ektachrome_100", "none", 33},
-                        Case{"kodak_vision3_500t", "kodak_2383", 33}}) {
+                        Case{"kodak_vision3_500t", "kodak_2383", 33}, Case{"kodak_portra_400", "none", 33}}) {
     FilmSimulator sim(library());
     FilmParams p = noSpatial(c.film, c.paper);
     p.settings.lutResolution = c.lut;
@@ -1180,7 +1233,7 @@ double channelMean(const ImageF& a, int c) {
 
 EditParams filmEdit(const char* stock = "kodak_portra_400") {
   EditParams p;
-  p.filmStock = stock;
+  useStock(p, stock);  // a still negative is printed on its paper here (the default is the scan): these tests are about the print path
   p.sharpen = 0.f;  // the detail defaults would add their own spatial work to every comparison
   p.nrColor = 0.f;
   return p;
@@ -1252,7 +1305,18 @@ void testEditParamsFilmJson() {
     CHECK(schema.find(std::string("\"") + k + "\"") != std::string::npos);
 }
 
+// v8: the scene range fit in front of the film (point::filmFitBind) changes the input of these checks of the film model / the metering; they run without it
+// (tests/engine/film_fit_tests.cpp covers the fit itself).
+static void fitOff() {
+#ifdef _WIN32
+  _putenv_s("DAPPLE_FILM_RANGE_FIT", "0");
+#else
+  setenv("DAPPLE_FILM_RANGE_FIT", "0", 1);
+#endif
+}
+
 void testFilmMatch() {
+  fitOff();
   auto lib = library();
   CHECK(lib != nullptr);
   if (!lib) return;
@@ -1264,7 +1328,7 @@ void testFilmMatch() {
   SourceImage bright = src;
   for (float& v : bright.linear.data) v *= 0.3f;
   EditParams p;
-  p.filmStock = "kodak_portra_400";
+  useStock(p, "kodak_portra_400");
   EditParams plain = p;
   plain.filmStock.clear();
   CHECK(filmMatchKey(plain).empty());
@@ -1372,7 +1436,7 @@ void testFilmMatch() {
     const FilmLatitude lat = filmLatitude(*st);
     CHECK(lat.ok && lat.reversal);
     EditParams rp;
-    rp.filmStock = id;
+    useStock(rp, id);
     FilmMatchInfo mi;
     const FilmExposure fe = matchFilmExposure(rp, cam, nullptr, src, &mi, &split);
     const float logH = std::log10(mi.p995 / 0.184f) + fe.filmEv * 0.30103f;
@@ -1456,12 +1520,12 @@ void testFilmMatch() {
     // stage 1 and the convention are identical for all stocks of one image; the print constant does not depend on the image
     FilmMatchInfo mn1, mn2, mr1, mr2, dim1;
     EditParams pn = p, pr = p;
-    pr.filmStock = "kodak_kodachrome_64";
+    useStock(pr, "kodak_kodachrome_64");
     const FilmExposure en1 = matchFilmExposure(pn, cam, nullptr, src, &mn1);
-    pn.filmStock = "kodak_ektar_100";
+    useStock(pn, "kodak_ektar_100");
     const FilmExposure en2 = matchFilmExposure(pn, cam, nullptr, src, &mn2);
     const FilmExposure er1 = matchFilmExposure(pr, cam, nullptr, src, &mr1);
-    pr.filmStock = "fujifilm_velvia_100";
+    useStock(pr, "fujifilm_velvia_100");
     const FilmExposure er2 = matchFilmExposure(pr, cam, nullptr, src, &mr2);
     std::printf("  v5 scene EV %+.3f  meter %+.3f  film EV shared: N400C %+.2f N100 %+.2f R64 %+.2f R100B %+.2f\n", mn1.evScene, mn1.evMeter, mn1.sharedEv, mn2.sharedEv, mr1.sharedEv, mr2.sharedEv);
     CHECK(mn1.evScene == mn2.evScene && mn1.evScene == mr1.evScene && mn1.evScene == mr2.evScene);
@@ -1472,8 +1536,11 @@ void testFilmMatch() {
     FilmMatchInfo srcP;
     const FilmExposure es = matchFilmExposure(p, cam, nullptr, src, &srcP);
     std::printf("  v5 portra 400 print const: bright scene %+.3f (delta %+.2f), dim scene %+.3f (delta %+.2f)\n", srcP.printConst, srcP.printDelta, dim1.printConst, dim1.printDelta);
-    if (srcP.printDelta == 0.f && dim1.printDelta == 0.f) CHECK(srcP.printConst == dim1.printConst);
-    CHECK(srcP.printConst == filmPrintConstantAt(lib, "kodak_portra_400", film::defaultPaperFor(*lib, "kodak_portra_400"), srcP.printDelta));
+    // v7 solves the print EV per image (printConst is that solved value), so "one constant per stock + paper" holds only in v5
+    if (!FilmMatchOptions::fromEnv().v7) {
+      if (srcP.printDelta == 0.f && dim1.printDelta == 0.f) CHECK(srcP.printConst == dim1.printConst);
+      CHECK(srcP.printConst == filmPrintConstantAt(lib, "kodak_portra_400", printPaperFor(*lib, "kodak_portra_400"), srcP.printDelta));
+    }
     CHECK(dim1.evScene < srcP.evScene - 0.3f);  // the dim scene gets less compensation than the bright one
     (void)en1; (void)en2; (void)er1; (void)er2; (void)ed1; (void)es;
     // EV_scene formula: 50 -> 0, clamps
@@ -1482,7 +1549,7 @@ void testFilmMatch() {
     CHECK(sceneKeyEv(70.f) > sceneKeyEv(60.f));
     // the print constant puts the grey card (box speed + convention) at L* 50 relative to the paper white
     for (const char* id : {"kodak_portra_400", "kodak_vision3_250d"}) {
-      const std::string paper = film::defaultPaperFor(*lib, id);
+      const std::string paper = printPaperFor(*lib, id);
       const float pc = filmPrintConstant(lib, id, paper);
       FilmParams fpp;
       fpp.film = id;
@@ -1507,7 +1574,7 @@ void testFilmMatch() {
     {
       FilmMatchInfo mw;
       EditParams rw = p;
-      rw.filmStock = "kodak_kodachrome_64";
+      useStock(rw, "kodak_kodachrome_64");
       SourceImage wide = src;  // 14 stops
       for (int y = 0; y < wide.linear.height; ++y)
         for (int x = 0; x < wide.linear.width; ++x) {
@@ -1535,13 +1602,15 @@ void testFilmMatch() {
       // sits at the paper black. The negative keeps more of both.
       std::printf("  14 stop ramp near the paper black (L<8): R64 %.1f%%  N400C %.1f%%; L>90: R64 %.1f%%  N400C %.1f%%\n", 100 * sr.dark, 100 * sn.dark, 100 * sr.high, 100 * sn.high);
       CHECK(sr.dark > 0.10f && sr.high > 0.20f);  // shadows compressed onto the paper black, highlights rolled into the shoulder
-      CHECK(sn.high < sr.high && sn.dark + sn.high < sr.dark + sr.high);
+      // v7: the negative's print is solved to the same median as the slide's, so its highlights are no longer saved at the cost of the median; the share
+      // lost at both ends together is still smaller
+      CHECK(sn.dark + sn.high < sr.dark + sr.high);
     }
     // overrides: film_shoot, film_print, film_black, film_latitude
     {
       auto at = [&](const char* id, float shoot, float print, float black, float lat, const SourceImage& sc, FilmMatchInfo* inf = nullptr) {
         EditParams e = p;
-        e.filmStock = id;
+        useStock(e, id);
         e.filmShoot = shoot;
         e.filmPrint = print;
         e.filmBlack = black;
@@ -1575,14 +1644,14 @@ void testFilmMatch() {
         CHECK(mht.fracFinal + 1e-4f >= mlt.fracFinal);
       }
       // neither end of the film_print axis is dead: a slide without paper may lift the scan above the automatic cap, and every stock
-      // moves the median at least kFilmPrintMinStepL where the paper allows
+      // moves the print by kFilmPrintStops (v9: relative) where the paper allows
       {
         const SourceImage* frames[2] = {&src, &bright};
         for (const char* id : {"fujifilm_velvia_100", "kodak_kodachrome_64", "kodak_portra_400"}) {
           const bool slide = std::string(id) != "kodak_portra_400";
           for (const SourceImage* sc : frames) {
             EditParams e = p;
-            e.filmStock = id;
+            useStock(e, id);
             if (slide) e.filmPaper = "none";
             const FilmPadInfo pad = filmPadFor(e, cam, nullptr, *sc);
             const auto a0 = at(id, 0, 0, 0, 0, *sc), alo = at(id, 0, -1, 0, 0, *sc), ahi = at(id, 0, 1, 0, 0, *sc);
@@ -1591,6 +1660,11 @@ void testFilmMatch() {
             std::printf("  print ends %s %s: median L* %.1f %.1f %.1f  print EV %+.2f %+.2f %+.2f  effective lo %d hi %d\n", id, sc == &src ? "frame A" : "frame B", ll, l0, lh,
                         alo.second.printEv, a0.second.printEv, ahi.second.printEv, pad.effectiveLo[1], pad.effectiveHi[1]);
             CHECK(ll <= l0 + 1e-3f && lh >= l0 - 1e-3f);  // an end never moves the other way
+            {  // v9: a relative print exposure: each end is at most kFilmPrintStops from the automatic print EV (the paper range may cut it), and the two ends together span about 2 stops
+              const float dHi = ahi.second.printEv - a0.second.printEv, dLo = a0.second.printEv - alo.second.printEv;
+              CHECK(dHi <= kFilmPrintStops + 1e-3f && dLo <= kFilmPrintStops + 1e-3f && dHi >= -1e-3f && dLo >= -1e-3f);
+              if (!slide) CHECK(dHi + dLo > 0.9f);
+            }
             if (slide) {
               CHECK(ahi.second.printEv > a0.second.printEv + 0.2f && ahi.second.printEv <= a0.second.printEv + kFilmScanLiftEv + 1e-3f);
               CHECK(lh > l0 + 2.f);
@@ -1614,7 +1688,8 @@ void testFilmMatch() {
               const float l = lstats(withExposure(a.first, a.second), *sc).median;
               std::printf("  shoot %+.1f %s %s: film EV %+.2f (auto %+.2f) scan EV %+.2f (auto %+.2f) median L* %.1f (auto %.1f)\n", sh, id, sc == &src ? "frame A" : "frame B", a.second.filmEv,
                           a0.second.filmEv, a.second.printEv, a0.second.printEv, l, l0);
-              CHECK(std::fabs(l - l0) < 1.5f);                              // the brightness stays
+              // v7: a slide held only by the scan exposure, which is capped at display white: an under-exposed slide darkens (the v5 hold used the lamp window)
+              if (sh > 0.f || !FilmMatchOptions::fromEnv().v7) CHECK(std::fabs(l - l0) < 1.5f);  // the brightness stays
               CHECK(std::fabs(a.second.filmEv - a0.second.filmEv) > 0.05f);  // the film exposure still moves: the picture differs
               CHECK((sh < 0.f) == (a.second.filmEv < a0.second.filmEv));
             }
@@ -1623,7 +1698,7 @@ void testFilmMatch() {
       // a negative scanned directly (paper 直接扫描 is selectable for any stock): film_shoot holds the median too
       for (const SourceImage* sc : {static_cast<const SourceImage*>(&src), static_cast<const SourceImage*>(&bright)}) {
         EditParams e = p;
-        e.filmStock = "kodak_portra_400";
+        useStock(e, "kodak_portra_400");
         e.filmPaper = "none";
         const float l0 = lstats(withExposure(e, matchFilmExposure(e, cam, nullptr, *sc)), *sc).median;
         for (float sh : {-1.f, 1.f}) {
@@ -1674,7 +1749,7 @@ void testFilmMatch() {
         };
         auto edit = [&](const char* id, double cct, float wbv) {
           EditParams e = p;
-          e.filmStock = id;
+          useStock(e, id);
           e.filmWb = wbv;
           if (cct > 0) sceneXy(cct, e.filmSceneX, e.filmSceneY);
           return e;
@@ -1730,7 +1805,9 @@ void testFilmMatch() {
             const float sh = float(i % 3 - 1), pr2 = float(i / 3 - 1);
             const auto r = at(id, sh, pr2, 0, 0, *sc);
             const Stat st = lstats(withExposure(r.first, r.second), *sc);
-            const bool ok = st.median >= 23.f && st.median <= 90.f && st.black < 0.35f && st.white < 0.35f;
+            // v9: film_print is a relative +-1 stop, so a bright frame may reach the paper white limit (L* ~92); v7: an under-exposed slide darkens (scan cap)
+            const bool slideDark = (std::string(id) == "fujifilm_velvia_100" || std::string(id) == "kodak_kodachrome_64") && sh < 0.f;
+            const bool ok = (st.median >= 23.f || slideDark) && st.median <= 93.f && st.black < 0.35f && st.white < 0.4f;  // (a bright slide frame at +1 stop: 36 % white)
             ++total;
             if (!ok) {
               ++bad;
@@ -1742,7 +1819,7 @@ void testFilmMatch() {
       // film_wb pad labels: the scene and the stock's reference colour temperature, and whether the axis does anything
       for (const char* id : {"kodak_portra_400", "kodak_ektar_100", "fujifilm_pro_400h", "kodak_vision3_500t", "kodak_kodachrome_64"}) {
         EditParams e = p;
-        e.filmStock = id;
+        useStock(e, id);
         { double xx, yy; cctToXy(3200.0, xx, yy); e.filmSceneX = float(xx), e.filmSceneY = float(yy); }
         const FilmPadInfo pad = filmPadFor(e, cam, nullptr, src);
         CHECK(pad.ok);
@@ -1878,6 +1955,7 @@ void testFilmMatch() {
 }
 
 void testDevelopFilmIntegration() {
+  fitOff();
   auto lib = library();
   CHECK(lib != nullptr);
   if (!lib) return;
@@ -2171,7 +2249,7 @@ void testDevelopFilmIntegration() {
     FilmSimulator oracle(lib);
     FilmParams fpar;
     fpar.film = p.filmStock;
-    fpar.paper = film::defaultPaperFor(*lib, p.filmStock);
+    fpar.paper = printPaperFor(*lib, p.filmStock);
     fpar.camera.autoExposure = false;
     applyFilmPaperMapping(fpar);  // the develop pipeline's paper-to-screen mapping
     fpar.disableSpatialAndStochastic();
@@ -2303,7 +2381,7 @@ void testFilmCApi() {
   dapple_film_set_pack_path(path.c_str());  // lazy path: nothing is read until first use
   CHECK(loaded());
   // default paper
-  CHECK(film::defaultPaperFor(*lib, "kodak_portra_400") == "kodak_portra_endura");
+  CHECK(film::defaultPaperFor(*lib, "kodak_portra_400") == "none");
   CHECK(film::defaultPaperFor(*lib, "fujifilm_velvia_100") == "none");
   CHECK(film::defaultPaperFor(*lib, "kodak_vision3_500t") == "kodak_2383");
 }
@@ -2831,7 +2909,7 @@ void testPrintConstants() {
   std::error_code ec;
   fs::remove_all(dir, ec);
   setFilmCalibrationDisk(dir.string(), "test");
-  const std::string id = "kodak_ektar_100", paper = film::defaultPaperFor(*lib, id);
+  const std::string id = "kodak_ektar_100", paper = printPaperFor(*lib, id);
   const int first = filmPrintConstantsPrefill(lib, id, paper);
   CHECK(first == 15);
   CHECK(filmPrintConstantsPrefill(lib, id, paper) == 0);
@@ -2861,7 +2939,7 @@ void testPrintConstants() {
   for (const std::string& id : lib->names()) {
     const FilmStock* st = lib->find(id);
     if (!st || st->isPrintMedium()) continue;
-    const std::string paper = film::defaultPaperFor(*lib, id);
+    const std::string paper = printPaperFor(*lib, id);
     if (paper.empty() || paper == "none") {
       CHECK(filmPrintConstant(lib, id, paper, 0.f) == 0.f);  // a slide / scan: no constant
       continue;
@@ -2882,7 +2960,7 @@ void testPrintConstants() {
     double maxLv = 0, sum = 0;
     std::size_t cnt = 0;
     for (const char* sid : {"kodak_portra_800_push2", "kodak_ektar_100", "fujifilm_pro_400h"}) {
-      const std::string sp = film::defaultPaperFor(*lib, sid);
+      const std::string sp = printPaperFor(*lib, sid);
       ImageF in(96, 64);
       for (int y = 0; y < in.height; ++y)
         for (int x = 0; x < in.width; ++x) {
@@ -2927,6 +3005,172 @@ void testLibraryErrors() {
   CHECK(film::lastLibraryError().empty());
 }
 
+// ---- shared lab scanner profile ---------------------------------------------------------------------------------------
+
+namespace scanfit {
+const char* kStill[] = {"fujifilm_c200",    "fujifilm_pro_400h", "fujifilm_xtra_400",      "kodak_ektar_100",         "kodak_gold_200", "kodak_portra_160",
+                        "kodak_portra_400", "kodak_portra_800",  "kodak_portra_800_push1", "kodak_portra_800_push2", "kodak_ultramax_400"};
+const char* kCine[] = {"kodak_verita_200d", "kodak_vision3_50d", "kodak_vision3_250d", "kodak_vision3_200t", "kodak_vision3_500t"};
+const char* kPatchName[24] = {"dark skin", "light skin", "blue sky", "foliage",  "blue flower", "bluish green", "orange", "purplish blue",
+                              "mod. red",  "purple",     "yellow grn", "orange yl", "blue",       "green",        "red",    "yellow",
+                              "magenta",   "cyan",       "white",      "n8",        "n6.5",       "n5",           "n3.5",   "black"};
+
+struct Chart {
+  std::string name;
+  Vec3 inv[kScanChartN];
+};
+
+bool chartOf(const char* film, Chart& c) {
+  FilmSimulator sim(library());
+  std::string err;
+  if (!sim.setParams(noSpatial(film, "none"), &err)) return false;
+  double inv[60][3], m[9];
+  if (!sim.scanChart(inv, m)) return false;
+  c.name = film;
+  for (int i = 0; i < kScanChartN; ++i) c.inv[i] = {inv[i][0], inv[i][1], inv[i][2]};
+  return true;
+}
+
+double hueOf(const Vec3& l) { return std::atan2(l[2], l[1]) * 180.0 / 3.14159265358979; }
+double dHue(const Vec3& o, const Vec3& t) {
+  double d = hueOf(o) - hueOf(t);
+  while (d > 180) d -= 360;
+  while (d < -180) d += 360;
+  return d;
+}
+Vec3 outLab(const Mat3& m, const Vec3& inv) { return scanLabOfRgb(scanProfiled(m, inv)); }
+double meanDe(const Mat3& m, const Chart& c, bool de2000) {
+  double s = 0;
+  for (int i = 0; i < 24; ++i) {
+    const Vec3 t = scanLabOfRgb(scanChartGoal(i)), o = outLab(m, c.inv[i]);
+    s += de2000 ? scanDeltaE2000(o, t) : scanDeltaE76(o, t);
+  }
+  return s / 24;
+}
+double interDe(const Mat3& ma, const Chart& a, const Mat3& mb, const Chart& b) {
+  double s = 0;
+  for (int i = 0; i < 24; ++i) s += scanDeltaE76(outLab(ma, a.inv[i]), outLab(mb, b.inv[i]));
+  return s / 24;
+}
+Chart meanChart(const std::vector<Chart>& st) {
+  Chart mean;
+  mean.name = "mean";
+  for (int i = 0; i < kScanChartN; ++i) {
+    mean.inv[i] = {0, 0, 0};
+    for (const Chart& c : st)
+      for (int k = 0; k < 3; ++k) mean.inv[i][k] += c.inv[i][k] / double(st.size());
+  }
+  return mean;
+}
+}  // namespace scanfit
+
+// Experiment driver (DAPPLE_SCAN_FIT=1, or a part of a candidate's name): candidate scanner bands / error metrics, per-stock vs shared profile.
+// Prints the numbers of docs/engine/pipeline-architecture.md 18.x; the shipped constants are the chosen candidate.
+void testScanFit() {
+  const char* only = std::getenv("DAPPLE_SCAN_FIT");
+  if (!only) return;
+  using namespace scanfit;
+  struct Cand {
+    const char* name;
+    double c[3], sigma;
+    const char* lamp;
+  };
+  const Cand cands[] = {{"old 650/540/450 s30 D50", {650, 540, 450}, 30, "D50"},
+                        {"660/545/470 s30 D50", {660, 545, 470}, 30, "D50"},
+                        {"660/545/460 s30 D50", {660, 545, 460}, 30, "D50"},
+                        {"660/545/480 s30 D50", {660, 545, 480}, 30, "D50"},
+                        {"670/550/475 s30 D50", {670, 550, 475}, 30, "D50"},
+                        {"660/550/470 s30 D50", {660, 550, 470}, 30, "D50"}};
+  ScanSetup& su = scanSetup();
+  const ScanSetup keep = su;
+  for (const Cand& cd : cands) {
+    if (only[0] != '1' && std::string(cd.name).find(only) == std::string::npos) continue;
+    for (int m = 0; m < 3; ++m) su.centreNm[m] = cd.c[m];
+    su.sigmaNm = cd.sigma;
+    su.lamp = cd.lamp;
+    su.perStock = true;
+    std::vector<Chart> st, all;
+    for (const char* f : kStill) {
+      Chart c;
+      if (chartOf(f, c)) st.push_back(c);
+    }
+    all = st;
+    for (const char* f : kCine) {
+      Chart c;
+      if (chartOf(f, c)) all.push_back(c);
+    }
+    const Chart mean = meanChart(st);
+    for (int variant = 0; variant < 4; ++variant) {  // metric x memory weight
+      const int de2000 = 1;
+      su.memoryWeight = 4.0;
+      su.ridge = variant == 0 ? 0.0 : variant == 1 ? 10.0 : variant == 2 ? 30.0 : 100.0;
+      const Mat3 sh = fitScanProfile(mean.inv, de2000 != 0);
+      std::printf("== %s  metric %s ridge %.0f  shared M [%.6f, %.6f, %.6f, %.6f, %.6f, %.6f, %.6f, %.6f, %.6f]\n", cd.name, de2000 ? "dE2000" : "dE76", su.ridge, sh[0], sh[1],
+                  sh[2], sh[3], sh[4], sh[5], sh[6], sh[7], sh[8]);
+      std::vector<Mat3> per;
+      for (const Chart& c : all) per.push_back(fitScanProfile(c.inv, de2000 != 0));
+      for (size_t k = 0; k < all.size(); ++k)
+        std::printf("   %-26s per-stock dE76 %5.2f dE00 %5.2f | shared dE76 %5.2f dE00 %5.2f %s\n", all[k].name.c_str(), meanDe(per[k], all[k], false),
+                    meanDe(per[k], all[k], true), meanDe(sh, all[k], false), meanDe(sh, all[k], true), k >= st.size() ? "(cine)" : "");
+      size_t ip = 0;
+      for (size_t k = 0; k < all.size(); ++k)
+        if (all[k].name == "kodak_portra_400") ip = k;
+      for (const char* o : {"kodak_gold_200", "kodak_ektar_100", "fujifilm_pro_400h", "kodak_ultramax_400", "kodak_portra_160"})
+        for (size_t k = 0; k < all.size(); ++k)
+          if (all[k].name == o)
+            std::printf("   chart dE76 portra_400 vs %-20s per-stock %5.2f  shared %5.2f\n", o, interDe(per[ip], all[ip], per[k], all[k]),
+                        interDe(sh, all[ip], sh, all[k]));
+      // blue / cyan / green / red / yellow ... patches on portra_400 (1-based ColorChecker numbers)
+      for (int pn : {13, 18, 14, 15, 16, 8, 3}) {
+        const int i = pn - 1;
+        const Vec3 t = scanLabOfRgb(scanChartGoal(i));
+        const Vec3 a = outLab(per[ip], all[ip].inv[i]), b = outLab(sh, all[ip].inv[i]);
+        std::printf("   patch %2d %-13s tgt L%5.1f C%5.1f h%6.1f | per-stock dE76 %5.1f dE00 %5.1f dh %+6.1f dC %+6.1f | shared dE76 %5.1f dE00 %5.1f dh %+6.1f dC %+6.1f\n",
+                    pn, kPatchName[i], t[0], std::hypot(t[1], t[2]), hueOf(t), scanDeltaE76(a, t), scanDeltaE2000(a, t), dHue(a, t),
+                    std::hypot(a[1], a[2]) - std::hypot(t[1], t[2]), scanDeltaE76(b, t), scanDeltaE2000(b, t), dHue(b, t),
+                    std::hypot(b[1], b[2]) - std::hypot(t[1], t[2]));
+      }
+    }
+  }
+  su = keep;
+}
+
+// The shared profile is the one the model ships: refitting on the mean inverted chart of the still colour negatives lands on the constants,
+// every colour negative stays within a chart error that keeps the colours recognisable, and the stocks stay apart on the same profile.
+void testScanSharedProfile() {
+  using namespace scanfit;
+  std::vector<Chart> st;
+  for (const char* f : kStill) {
+    Chart c;
+    if (chartOf(f, c)) st.push_back(c);
+  }
+  if (st.empty()) return;
+  const Chart mean = meanChart(st);
+  const ScanSetup& su = scanSetup();
+  const Mat3 fit = fitScanProfile(mean.inv, su.de2000);
+  double worst = 0;
+  for (int k = 0; k < 9; ++k) worst = std::max(worst, std::fabs(fit[k] - su.shared[k]));
+  std::printf("  shared scan profile: refit vs shipped max |dM| %.4f\n", worst);
+  CHECK(worst < 0.02);
+  for (int r = 0; r < 3; ++r) CHECK_NEAR(su.shared[r * 3] + su.shared[r * 3 + 1] + su.shared[r * 3 + 2], 1.0, 1e-5);
+  double sumDe = 0;
+  for (const Chart& c : st) {
+    const double de = meanDe(su.shared, c, false);
+    std::printf("  shared scan profile %-26s chart dE76 %.2f\n", c.name.c_str(), de);
+    CHECK(de < 9.0);
+    sumDe += de;
+  }
+  CHECK(sumDe / double(st.size()) < 7.0);
+  for (const Chart& c : st)
+    if (c.name == "kodak_portra_400")
+      for (const Chart& o : st)
+        if (o.name == "kodak_gold_200" || o.name == "kodak_ektar_100" || o.name == "fujifilm_pro_400h") {
+          const double d = interDe(su.shared, c, su.shared, o);
+          std::printf("  shared scan profile chart dE76 portra_400 vs %-20s %.2f\n", o.name.c_str(), d);
+          CHECK(d > 1.0);
+        }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2939,6 +3183,9 @@ int main(int argc, char** argv) {
                      {"colorimetry", "colorimetry + CAM16", testColorimetry},
                      {"upsample", "spectral upsampling table", testUpsampleTable},
                      {"grey", "grey neutral through Portra 400 + Endura", testGreyNeutral},
+                     {"negative_scan", "negative with no print: lab scanner model", testNegativeScan},
+                     {"scan_profile", "shared lab scanner profile for colour negatives", testScanSharedProfile},
+                     {"scan_fit", "lab scanner candidate fit (DAPPLE_SCAN_FIT=1)", testScanFit},
                      {"spec_vectors", "spec reference vectors (info)", testSpecVectors},
                      {"baked_vs_direct", "baked vs direct dE2000", testBakedVsDirect},
                      {"dir_params", "DIR, params JSON, rebake", testDirAndParams},

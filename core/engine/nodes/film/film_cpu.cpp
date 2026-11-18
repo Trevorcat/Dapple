@@ -806,7 +806,7 @@ NodeDesc tablePrintScanDesc() {  // 33^3 film density -> display sRGB LUT, glare
 }
 NodeDesc exposureDesc() {  // gain (white balance x exposure x film exposure) folded into the input matrix; local adjustments' stage L (40.7)
   ParamMask m = ParamGroups::get().wb;
-  m.add(keys({"exposure", "film_exp", "ctx.filmKeyEv", "ctx.camera", "ctx.source", "ctx.filmLib", "local", "ctx.quality"}));
+  m.add(keys({"exposure", "film_exp", "ctx.filmKeyEv", "ctx.camera", "ctx.source", "ctx.filmLib", "local", "ctx.quality", "hdr", "modern", "filmPaper", "ctx.filmTargetL"}));  // + the scene range fit in front of the film (v8: field of the source + wb + exposure, strength max(auto, hdr), range of stock + paper)
   NodeDesc d = imageDesc(NodeType::FilmExposure, "FilmExposure", Footprint::Point, 2, 2, m);
   d.inputDomain[1] = Domain::Table;  // FilmTableRaw
   d.inSpace[0] = Space::Source;

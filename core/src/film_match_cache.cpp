@@ -77,7 +77,7 @@ std::string filmMatchKeyLean(const EditParams& p) {
   // The key stays complete for those; otherwise a warmth / tint drag is not a new match.
   std::shared_ptr<const film::FilmLibrary> lib = film::defaultLibrary();
   const film::FilmStock* s = lib ? lib->find(p.filmStock) : nullptr;
-  const bool needsMedian = p.filmPrint != 0.f || !s || (p.filmShoot != 0.f && (s->positive() || p.filmPaper == "none"));
+  const bool needsMedian = FilmMatchOptions::fromEnv().v7 || p.filmPrint != 0.f || !s || (p.filmShoot != 0.f && (s->positive() || p.filmPaper == "none"));
   if (!needsMedian) k.filmWarmth = k.filmTint = k.filmWb = 0.f;
   return toJson(k);
 }
@@ -96,7 +96,7 @@ FilmExposure matchFilmExposureCached(const EditParams& p, const CameraProfile& c
   const EditParams ref = developEdit(p);
   // everything matchFilmExposure reads: the develop edit (JSON: tone, colour, geometry, vignette, nrColor, sharpRadius, exposure ...), the look LUT, the as-shot
   // illuminant (not serialised); camera and proxy are fixed per session
-  const std::string baseKey = toJson(ref) + "|" + lutId + "|" + std::to_string(p.exposure) + "|" + std::to_string(p.filmSceneX) + "," + std::to_string(p.filmSceneY);
+  const std::string baseKey = toJson(ref) + "|" + lutId + "|" + std::to_string(p.exposure) + "|" + std::to_string(p.filmSceneX) + "," + std::to_string(p.filmSceneY) + "|" + p.filmStock + "|" + paper;  // v8: the scene range fit depends on the stock + paper
   if (!cache.haveBase || cache.baseKey != baseKey) {
     cache.haveBase = false;
     engine::point::Params r = engine::point::resolve(ref, camera, lut);
@@ -110,11 +110,23 @@ FilmExposure matchFilmExposureCached(const EditParams& p, const CameraProfile& c
       cache.keyL0 = medianLightness(renderMatchProxy(ref0, camera, lut, proxy));
       cache.keyL0Key = l0Key;
     }
+    cache.keyT = opt.v7 ? medianLightness(renderMatchProxy(ref, camera, lut, proxy)) : 0.f;  // v7 target: the develop render at the user's exposure
+    cache.keyQ = opt.v7 ? filmTargetKey(cache.keyT) : std::nanf("");
     float g0[3];
     const float expGain = std::exp2(p.exposure);
     for (int c = 0; c < 3; ++c) g0[c] = cache.gain[c] / expGain;
-    cache.st = sceneLumaStats(proxy, cache.gain);
-    cache.st0 = sceneLumaStats(proxy, g0);
+    // v8: the film is exposed through the scene range fit: the statistics are those of the fitted picture
+    ImageF fitted;
+    {
+      EditParams fe = p;
+      fe.filmStrength = 100.f;
+      fe.filmTargetL = cache.keyQ;
+      engine::point::Hdr fit;
+      engine::point::filmFitBind(r, fe, proxy, fit);
+      if (!engine::point::filmFitImage(fit, cache.gain, proxy.linear, fitted)) fitted = ImageF();
+    }
+    cache.st = fitted.empty() ? sceneLumaStats(proxy, cache.gain) : sceneLumaStats(fitted, proxy.linear, cache.gain);
+    cache.st0 = fitted.empty() ? sceneLumaStats(proxy, g0) : sceneLumaStats(fitted, proxy.linear, g0);
     cache.baseKey = baseKey;
     cache.haveBase = true;
     cache.series.clear();
@@ -143,6 +155,7 @@ FilmExposure matchFilmExposureCached(const EditParams& p, const CameraProfile& c
   fp.filmStrength = 100.f;
   fp.filmExposure = 0.f;
   fp.vignette = 0.f;
+  fp.filmTargetL = cache.keyQ;
   bool approx = false;
   MeterInputs mi;
   mi.lib = lib;
@@ -151,6 +164,7 @@ FilmExposure matchFilmExposureCached(const EditParams& p, const CameraProfile& c
   mi.st0 = cache.st0;
   mi.stFull = cache.st;
   mi.keyL0 = cache.keyL0;
+  if (opt.v7) mi.targetL = cache.keyT;
   mi.shoot = p.filmShoot;
   mi.print = p.filmPrint;
   mi.latitude = p.filmLatitude;
@@ -173,7 +187,8 @@ FilmExposure matchFilmExposureCached(const EditParams& p, const CameraProfile& c
     ++cache.rendered;
     return L;
   };
-  const FilmExposure fe = solveMeter(mi, nullptr);
+  FilmExposure fe = solveMeter(mi, nullptr);
+  fe.targetL = cache.keyQ;
   cache.lastApprox = approx;
   // First frame of a film_print drag: the first print solve renders the proxy several times. Once per (photo, edit, stock) a background thread renders the
   // medians on a 1 EV grid around the automatic print exposure, so the drag finds them (merged above on the next call).

@@ -124,6 +124,7 @@ void setFilmClockForTest(double (*fn)()) {
 EditParams withFilmKey(DappleSession* s, EditParams params, const char* lutPath, bool interactive) {
   params.filmKeyEv = 0.f;
   params.filmPrintEv = 0.f;
+  params.filmTargetL = std::numeric_limits<float>::quiet_NaN();
   params.filmSceneX = s->source.meta.asShotIlluminantXy[0];  // film white balance: the scene's as-shot illuminant (0 = unknown)
   params.filmSceneY = s->source.meta.asShotIlluminantXy[1];
   // skin protection: the id prefix of this photo's AI planes (faceskin / bodyskin); the engine looks them up in the raster store and does nothing when they are not there
@@ -168,6 +169,7 @@ EditParams withFilmKey(DappleSession* s, EditParams params, const char* lutPath,
       repaintSoon = ev != target.filmEv || pev != target.printEv;
       params.filmKeyEv = ev;
       params.filmPrintEv = pev;
+      params.filmTargetL = target.targetL;
       dapple::ftrace::with([&](dapple::ftrace::Rec& x) {
         x.matchKind = kind;
         x.filmEv = ev;
@@ -185,6 +187,7 @@ EditParams withFilmKey(DappleSession* s, EditParams params, const char* lutPath,
         } else {
           params.filmKeyEv = e.ev.filmEv;
           params.filmPrintEv = e.ev.printEv;
+          params.filmTargetL = e.ev.targetL;
           dapple::ftrace::with([&](dapple::ftrace::Rec& x) {
             x.matchKind = kind;
             x.filmEv = e.ev.filmEv;
@@ -223,6 +226,7 @@ EditParams withFilmKey(DappleSession* s, EditParams params, const char* lutPath,
   });
   params.filmKeyEv = ev.filmEv;
   params.filmPrintEv = ev.printEv;
+  params.filmTargetL = ev.targetL;
   if (asyncOn && interactive && !uncached) {  // the first frame of a drag solved for itself: the next ones ease from what it showed
     std::lock_guard<std::mutex> lock(s->keyMtx);
     s->filmUsed = {true, params.filmStock, ev.filmEv, ev.printEv, filmNowSeconds()};

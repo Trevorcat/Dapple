@@ -264,6 +264,11 @@ ParamRegistry::ParamRegistry() {
         in.edit.filmPrintEv = v ? 0.5f : -0.5f;
         return true;
       });
+  add("ctx.filmTargetL", C, [](const ParamInputs& in, Hasher& h) { h.f32(std::isfinite(in.edit.filmTargetL) ? in.edit.filmTargetL : -1.f); },
+      [](ParamInputs& in, int v) {
+        in.edit.filmTargetL = v ? 62.f : 41.f;
+        return true;
+      });
   add("ctx.filmScene", C, [](const ParamInputs& in, Hasher& h) { h.f32(in.edit.filmSceneX), h.f32(in.edit.filmSceneY); },
       [](ParamInputs& in, int v) {
         in.edit.filmSceneX = v ? 0.33f : 0.40f;

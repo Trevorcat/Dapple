@@ -406,7 +406,7 @@ void hdrBind(const Params& rp, const SourceImage& source, engine::point::Hdr& ou
   out = engine::point::Hdr{};
   if (!(effectiveHdr(rp.p) > 0.f) || !source.sceneReferred) return;
   const FilmRun fr = resolveFilm(rp.p);
-  if (fr.stock && fr.strength > 0.f) return;  // the film branch takes the source before this stage (not implemented there)
+  if (fr.stock && fr.strength > 0.f) return;  // the film branch takes the source before this stage: its range fit is filmFitBind (v8, below), not this block
   const float expoLog2 = rp.p.exposure + rp.camera->baselineExposureEv;
   float gain[3];
   sceneGain(rp, source, gain);
@@ -418,6 +418,57 @@ void hdrBind(const Params& rp, const SourceImage& source, engine::point::Hdr& ou
   if (!hp.active()) return;  // the scene fits the range the tone curve shows: nothing to compress
   out.s = hp.s, out.ev = hp.ev, out.key = hp.key, out.yn = hp.yn, out.yclip = hp.yclip, out.lo = hp.lo, out.hi = hp.hi, out.ls = hp.ls, out.hp = hp.hp;
   out.field = f;
+}
+
+
+// ---- v8: scene range fit in front of the film (docs/engine/pipeline-architecture.md section 18, v8) ---------------------------------------
+bool filmFitEnabled() {
+  const char* e = std::getenv("DAPPLE_FILM_RANGE_FIT");  // read per frame (a getenv), so a test can switch it
+  return !(e && e[0] == '0');
+}
+
+// The internal strength of the automatic fit (hdr's 0..1 scale; the user's `hdr` 100 is kHdrUserMax). v9: hdr::resolveFilmHeadroom compresses, at each
+// end, the scene's base range beyond the film's headroom (filmHeadroom up / down from the key), full share, capped as hdr (slope >= 0.3 / 0.4, never inverts).
+constexpr float kFilmFitStrength = 1.0f;
+
+void filmFitBind(const Params& rp, const EditParams& edit, const SourceImage& source, engine::point::Hdr& out) {
+  out = engine::point::Hdr{};
+  if (!filmFitEnabled() || !source.sceneReferred || source.linear.empty()) return;
+  const FilmRun fr = resolveFilm(edit);
+  if (!fr.stock || !(fr.strength > 0.f)) return;
+  const float expoLog2 = rp.p.exposure + rp.camera->baselineExposureEv;
+  float gain[3];
+  sceneGain(rp, source, gain);
+  const std::shared_ptr<const HdrField> f = hdr::fieldFor(rp.hdrProxy ? *rp.hdrProxy : source, rp.wb);
+  if (!f) return;
+  const float s = std::max(kFilmFitStrength, kHdrUserMax * std::clamp(effectiveHdr(edit), 0.f, 100.f) / 100.f);
+  // v9: the range ends and the key of the scene (no compression asked yet), then the film's headroom around that key (film_match.h filmHeadroom)
+  HdrParams hp = hdr::resolve(*f, s, expoLog2, source.meta.iso, gain, 1e9f);
+  if (hp.hi - hp.lo < 1.f) return;
+  float up = 0.f, down = 0.f;
+  if (!filmHeadroom(fr.lib, edit.filmStock, fr.paper, edit.filmTargetL, hp.key - std::log2(0.18f), up, down)) return;
+  hdr::resolveFilmHeadroom(hp, s, up, down);
+  out.range = hp.hi - hp.lo, out.shown = up + down;
+  if (!hp.active()) return;  // the scene fits the film's headroom at both ends: untouched
+  out.s = hp.s, out.ev = hp.ev, out.key = hp.key, out.yn = hp.yn, out.yclip = hp.yclip, out.lo = hp.lo, out.hi = hp.hi, out.ls = hp.ls, out.hp = hp.hp;
+  out.field = f;
+}
+
+bool filmFitImage(const engine::point::Hdr& fit, const float gain[3], const ImageF& in, ImageF& out) {
+  if (!fit.active() || in.empty()) return false;
+  HdrParams hp;
+  hp.s = fit.s, hp.ev = fit.ev, hp.key = fit.key, hp.yn = fit.yn, hp.yclip = fit.yclip, hp.lo = fit.lo, hp.hi = fit.hi, hp.ls = fit.ls, hp.hp = fit.hp;
+  out = in;
+  for (int y = 0; y < in.height; ++y) {
+    float* row = out.row(y);
+    for (int x = 0; x < in.width; ++x) {
+      float* p = row + 3 * x;
+      float v[3] = {std::max(0.f, p[0] * gain[0]), std::max(0.f, p[1] * gain[1]), std::max(0.f, p[2] * gain[2])};
+      hdr::apply(*fit.field, hp, (float(x) + 0.5f) / float(in.width), (float(y) + 0.5f) / float(in.height), v);
+      for (int c = 0; c < 3; ++c) p[c] = gain[c] > 0.f ? v[c] / gain[c] : 0.f;
+    }
+  }
+  return true;
 }
 
 

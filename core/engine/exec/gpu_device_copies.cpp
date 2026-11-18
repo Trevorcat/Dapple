@@ -258,9 +258,9 @@ std::shared_ptr<DeviceBuffer> Executor::ensureGeoAux(const GpuRun& in, int& warp
   const point::Blocks& P = in.frame;
   std::vector<float> data;
   std::uint64_t key = 0;
-  if (P.hdr.active()) {
-    data = P.hdr.field->g;
-    key = P.hdr.field->id;
+  if (const point::Hdr* H = P.hdr.active() ? &P.hdr : P.filmFit.active() ? &P.filmFit : nullptr) {  // the HDR gain field, or the film's scene range fit (same field type)
+    data = H->field->g;
+    key = H->field->id;
   }
   if (P.warp.active()) {
     key = key * 1099511628211ull ^ (P.warp.field->id * 0x9E3779B97F4A7C15ull + 0x5245534841504555ull);  // "RESHAPE"

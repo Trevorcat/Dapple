@@ -205,6 +205,29 @@ struct RawLutParams {
 std::shared_ptr<RawLut> bakeRawLut(const FilmStock& film, const UpsampleTable& up, const RawLutParams& rp,
                                    const Spec& iRef, double wx, double wy, const Mat3& mIn);
 
+// Lab scanner of a colour negative with no print (film_model.cpp, docs/engine/pipeline-architecture.md section 18.x). The setup holds the
+// shipped constants; tests may change it to compare candidates (not thread safe, single threaded test code only).
+struct ScanSetup {
+  double centreNm[3];
+  double sigmaNm;
+  const char* lamp;
+  bool de2000;    // the profile fit minimises CIEDE2000 (else CIE76)
+  bool perStock;  // fit the 3x3 on each stock's own chart (the first version) instead of the shared lab profile
+  double memoryWeight;  // weight of the skin / sky / foliage patches (and their pastel mixes) in the profile fit
+  double ridge;         // penalty on the off-diagonal entries of the profile (keeps the unmixing gentle, in colour-difference units per unit squared)
+  Mat3 shared;    // the shared lab profile: one matrix for every colour negative
+};
+ScanSetup& scanSetup();
+constexpr int kScanChartN = 60;  // 24 ColorChecker patches + 18 chromatic ones at half saturation + the same 18 as light tints (skies, pastel colours of real photos)
+Vec3 scanChartTarget(int i);                        // linear sRGB of training patch i (0..23 the chart, 24..41 chart patch i-24 mixed 50 % with its own grey, 42..59 chart patch i-42 mixed 50 % with light grey)
+Vec3 scanChartGoal(int i);                          // what the scanner should deliver: the patch with the scanner tone curve on its luminance
+Vec3 scanProfiled(const Mat3& m, const Vec3& inv);  // tone(m * inv): scanner output (linear) for inverted values inv
+Vec3 scanLabOfRgb(const Vec3& linRgb);              // CIELAB (D65 white) of a linear sRGB colour
+double scanDeltaE76(const Vec3& a, const Vec3& b);  // Lab, Lab
+double scanDeltaE2000(const Vec3& a, const Vec3& b);
+// Matrix with row sums 1 that maps the inverted chart values onto the chart (least squares start, pattern search on the colour difference).
+Mat3 fitScanProfile(const Vec3 inv[kScanChartN], bool de2000, double* meanDe = nullptr);
+
 // Double precision model. Owns everything derived from (stocks, non-spatial params).
 class FilmModel {
  public:
@@ -312,6 +335,30 @@ class FilmModel {
   Vec3 dMidDir_{};
   Vec3 dMinFilm_{}, dMaxFilm_{};
   Vec3 dMinScan_{}, dMaxScan_{};
+
+  // Lab scanner for a colour negative with no print (docs/engine/pipeline-architecture.md section 18): narrow-band channel densities of the
+  // developed film are inverted per channel (base / slope calibrated on the stock's own grey ramp), neutral-balanced along the ramp,
+  // profiled to sRGB with one 3x3 matrix (row sums 1) and passed through the scanner's default tone curve.
+  bool negScan_ = false;
+  Spec scanSens_[3]{};        // scanner lamp * channel sensitivity
+  double scanNorm_[3]{};      // the lamp through clear air
+  Vec3 scanBase_{}, scanGamma_{}, scanGrey_{};  // clear-film density, mid-scale slope (density per log10 exposure), 18 % grey density
+  std::vector<double> scanCorrX_[3], scanCorrD_[3];  // grey-ramp balance: ln(inverted value) -> ln correction
+  Mat3 scanM_{};
+  Vec3 scanInv_[kScanChartN]{};
+  double scanFitDe_ = 0;
+  void buildNegScan();
+  Vec3 scanDensity(const Vec3& dp) const;
+  Vec3 scanInvert(const Vec3& dp) const;
+  Vec3 negScanRgb(const Vec3& dp, double gain) const;
+
+ public:
+  bool negativeScan() const { return negScan_; }
+  Vec3 scanSlope() const { return scanGamma_; }
+  Vec3 scanBaseDensity() const { return scanBase_; }
+  double scanFitDeltaE() const { return scanFitDe_; }
+  const Vec3* scanChartInverted() const { return scanInv_; }  // the chart through exposure, develop, scan, inversion (before the profile)
+  Mat3 scanProfile() const { return scanM_; }
 };
 
 }  // namespace dapple::film::detail

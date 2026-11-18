@@ -336,6 +336,9 @@ class FilmSimulator {
   void renderPixelBaked(const float rgb[3], float out[3]) const;
   // Intermediates of the direct path, for tests: log10 exposure and developed density.
   void directIntermediates(const double rgb[3], double logE[3], double density[3]) const;
+  // Lab scanner of a colour negative with no print (tests, docs 18.x): the 60 training patches (24 chart, 18 half saturated, 18 light tints) through exposure / develop / scan / inversion
+  // (inv, before the profile) and the profile matrix in use; false if the film is not a scanned colour negative.
+  bool scanChart(double inv[60][3], double profile[9]) const;
 
   static float meterEv(const ImageF& img, const std::string& method);
   const char* kernelName() const;  // "avx2", "sse2", "neon", "scalar"
@@ -373,8 +376,8 @@ struct StockInfo {
   std::string paper;  // the paper a negative gets when the edit names none (defaultPaperFor); "" for slides and papers
 };
 std::vector<StockInfo> listStocks(const FilmLibrary& lib);
-// Paper used when EditParams::filmPaper is empty: a cine print film for cine stocks, "none" (scan) for slides,
-// kodak_portra_endura for the rest.
+// Paper used when EditParams::filmPaper is empty: a cine print film (kodak_2383) for cine stocks, "none" (the film is scanned, the
+// lab-scanner model) for still negatives and slides. A print paper for a still negative is an explicit choice.
 std::string defaultPaperFor(const FilmLibrary& lib, const std::string& filmId);
 
 // Exclusive lease on a simulator for (film, paper): the baked tables of the last use are kept, so a render whose

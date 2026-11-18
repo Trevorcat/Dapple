@@ -82,6 +82,7 @@ struct Blocks {
   Warp warp;
   float gain[3] = {1.f, 1.f, 1.f};  // white balance * exposure, applied to the source before the tone stage (the film's input gain)
   Hdr hdr;
+  Hdr filmFit;  // v8: the scene range fit in front of the film (point::filmFitBind): the same field and curve as `hdr`, applied to the film's input only
   float lookGrain = 0.f;      // the look's grain (slider units) the Grain block adds (0 when a film at full strength brings its own)
   float spatialScale = 1.f;   // radii scale of the neighbourhood stages (full-picture long edge / 2048; region, region source applied)
   // GPU export of a downscaled picture: extra output sharpening after the Lanczos resize (EngineSession::exportGpu); makes the graph contain a

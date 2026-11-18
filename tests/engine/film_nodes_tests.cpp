@@ -247,16 +247,16 @@ std::size_t diffCount(const ImageF& a, const ImageF& b, double* maxAbs = nullptr
 // ---- equiv ------------------------------------------------------------------------------------------------------------------
 void testEquiv() {
   const Case cases[] = {
-      {"portra400+endura, all effects", "kodak_portra_400", "", 640, 427},
-      {"portra400, interactive tier", "kodak_portra_400", "", 640, 427, 1},
+      {"portra400+endura, all effects", "kodak_portra_400", "kodak_portra_endura", 640, 427},
+      {"portra400, interactive tier", "kodak_portra_400", "kodak_portra_endura", 640, 427, 1},
       {"velvia100 scan (slide)", "fujifilm_velvia_100", "", 480, 320},
-      {"warmth/tint/film exposure/gain", "kodak_portra_400", "", 400, 267, 2, 40.f, 60.f, 30.f, -20.f, 0.7f, {1.3f, 1.f, 1.6f}},
-      {"odd size 331x197", "kodak_ektar_100", "", 331, 197},
-      {"no grain, no halation", "fujifilm_pro_400h", "", 320, 213, 2, 0.f, 0.f},
+      {"warmth/tint/film exposure/gain", "kodak_portra_400", "kodak_portra_endura", 400, 267, 2, 40.f, 60.f, 30.f, -20.f, 0.7f, {1.3f, 1.f, 1.6f}},
+      {"odd size 331x197", "kodak_ektar_100", "kodak_portra_endura", 331, 197},
+      {"no grain, no halation", "fujifilm_pro_400h", "kodak_portra_endura", 320, 213, 2, 0.f, 0.f},
       {"cine vision3_500t + 2383", "kodak_vision3_500t", "", 360, 240},
       {"portra800 push, supra paper", "kodak_portra_800_push1", "kodak_supra_endura", 300, 200},
-      {"tiny 33x17", "kodak_portra_400", "", 33, 17},
-      {"spatial off (quality 0)", "kodak_portra_400", "", 320, 213, 0},
+      {"tiny 33x17", "kodak_portra_400", "kodak_portra_endura", 33, 17},
+      {"spatial off (quality 0)", "kodak_portra_400", "kodak_portra_endura", 320, 213, 0},
   };
   for (const Case& c : cases) {
     EditParams e = editFor(c);
@@ -301,6 +301,7 @@ std::uint64_t fnv(const V& v) { return fnv(v.data(), v.size()); }
 void testRebake() {
   EditParams e;
   e.filmStock = "kodak_portra_400";
+  e.filmPaper = "kodak_portra_endura";
   ef::FilmResolved r0 = resolvedFor(e, 640, 427, 2);
   EditParams e2 = e;
   e2.filmWarmth = 35.f;
@@ -535,6 +536,7 @@ int conformance(const NodeRegistry& reg, bool verbose, int quality, bool keepGra
   const ParamRegistry& P = ParamRegistry::instance();
   EditParams e;
   e.filmStock = "kodak_portra_400";
+  e.filmPaper = "kodak_portra_endura";
   e.filmHalation = 70.f;
   e.filmGrain = 80.f;
   const int W = 72, H = 56;

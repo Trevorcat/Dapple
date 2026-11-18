@@ -23,6 +23,19 @@ Walk::Walk(GpuRecorder& rec, const GpuRun& run, bool wholeFrame) : r(rec), in(ru
   };
 }
 
+namespace {
+// v8: the uniforms of film_src's scene range fit (point::filmFitBind; hdr_apply.glsl is the GLSL twin of hdr::apply). `u.h0..h3, u.fg`.
+template <class U>
+void fitUniforms(U& u, const point::Blocks& P) {
+  const point::Hdr& h = P.filmFit;
+  u.h0[0] = h.s, u.h0[1] = h.ev, u.h0[2] = h.key, u.h0[3] = h.yn;
+  u.h1[0] = h.yclip, u.h1[1] = float(h.field->gw), u.h1[2] = float(h.field->gh), u.h1[3] = float(h.field->nb);
+  u.h2[0] = h.field->lmin, u.h2[1] = h.field->lstep, u.h2[2] = h.lo, u.h2[3] = h.hi;
+  u.h3[0] = h.ls, u.h3[1] = h.hp;
+  for (int c = 0; c < 3; ++c) u.fg[c] = P.gain[c];
+}
+}  // namespace
+
 SolveRes* Walk::solveOf(NodeId id) {
   for (SolveRes& s : solves)
     if (s.node == id) return &s;
@@ -47,6 +60,7 @@ filmnode::FilmSrc Walk::filmInputQuarter() {
     float geoA[4], geoB[4], geoC[4];
     std::int32_t c[4];
     float q[4];
+    float h0[4], h1[4], h2[4], h3[4], fg[4];
     WarpU w;
   } u{};
   u.a[0] = P.geo.srcW;
@@ -66,10 +80,12 @@ filmnode::FilmSrc Walk::filmInputQuarter() {
   }
   u.q[0] = job.src.l2kx, u.q[1] = job.src.l2ky, u.q[2] = float(job.src.l2w), u.q[3] = float(job.src.l2h);
   const bool warpOn = P.warp.active() && job.src.warp >= 0;
+  const bool fitOn = P.filmFit.active() && job.lut.hdr >= 0;  // v8: the scene range fit, in front of the film
   if (warpOn) warpUniform(P.warp, job.src, u.w);
-  const hal::PipelineH p = r.pl("film_src", {{0, 2}, {4, warpOn ? 1 : 0}});
+  if (fitOn) fitUniforms(u, P);
+  const hal::PipelineH p = r.pl("film_src", {{0, 2}, {1, fitOn ? 1 : 0}, {4, warpOn ? 1 : 0}});
   if (!p) return {};
-  r.g.dispatch("film_src", p, {GpuGraph::R(job.src.l2), GpuGraph::W(g), GpuGraph::R(warpOn ? job.src.warp : r.g.externalBuf(r.gBuf))}, r.gx(qw), r.gy(qh), &u, sizeof u);
+  r.g.dispatch("film_src", p, {GpuGraph::R(job.src.l2), GpuGraph::W(g), GpuGraph::R(warpOn ? job.src.warp : (fitOn ? job.lut.hdr : r.g.externalBuf(r.gBuf)))}, r.gx(qw), r.gy(qh), &u, sizeof u);
   return {g, 0, 0};
 }
 
@@ -86,12 +102,14 @@ filmnode::FilmSrc Walk::filmInputRect(int wx0, int wy0, int ww, int wh) {
     if (!recordLocalFilmIn(r, ln, g)) return {};
     return {g, 0, 0};
   }
-  if (P.geo.useGeo) {
+  const bool fitOn = P.filmFit.active() && job.lut.hdr >= 0;  // v8: the scene range fit, in front of the film (a frame without geometry then takes the identity mapping below)
+  if (P.geo.useGeo || fitOn) {
     struct U {
       std::int32_t a[4], b[4];
       float geoA[4], geoB[4], geoC[4];
       std::int32_t c[4];
       float q[4];
+      float h0[4], h1[4], h2[4], h3[4], fg[4];
       WarpU w;
     } u{};
     u.a[0] = P.geo.srcW;
@@ -102,24 +120,32 @@ filmnode::FilmSrc Walk::filmInputRect(int wx0, int wy0, int ww, int wh) {
     u.b[1] = job.src.oy;
     u.b[2] = wx0;  // origin of this image in the picture
     u.b[3] = wy0;
-    u.geoA[0] = P.geo.cs;
-    u.geoA[1] = P.geo.sn;
-    u.geoA[2] = P.geo.fw;
-    u.geoA[3] = P.geo.fh;
-    u.geoB[0] = P.geo.ox0;
-    u.geoB[1] = P.geo.oy0;
-    u.geoB[2] = P.geo.stepX;
-    u.geoB[3] = P.geo.stepY;
-    u.geoC[0] = P.geo.fullW;
-    u.geoC[1] = P.geo.fullH;
-    u.c[0] = P.geo.rot;
-    u.c[1] = P.geo.flip ? 1 : 0;
+    if (P.geo.useGeo) {
+      u.geoA[0] = P.geo.cs;
+      u.geoA[1] = P.geo.sn;
+      u.geoA[2] = P.geo.fw;
+      u.geoA[3] = P.geo.fh;
+      u.geoB[0] = P.geo.ox0;
+      u.geoB[1] = P.geo.oy0;
+      u.geoB[2] = P.geo.stepX;
+      u.geoB[3] = P.geo.stepY;
+      u.geoC[0] = P.geo.fullW;
+      u.geoC[1] = P.geo.fullH;
+      u.c[0] = P.geo.rot;
+      u.c[1] = P.geo.flip ? 1 : 0;
+    } else {  // no geometry: the identity mapping of the output onto the source grid (exact index, as the quarter-scale input)
+      u.geoA[0] = 1.f, u.geoA[1] = 0.f, u.geoA[2] = float(P.geo.srcW), u.geoA[3] = float(P.geo.srcH);
+      u.geoB[0] = u.geoB[1] = 0.f, u.geoB[2] = u.geoB[3] = 1.f;
+      u.geoC[0] = float(P.geo.srcW), u.geoC[1] = float(P.geo.srcH);
+      u.c[0] = 0, u.c[1] = 0;
+    }
     const bool warpOn = P.warp.active() && job.src.warp >= 0;
     if (warpOn) warpUniform(P.warp, job.src, u.w);
-    const hal::PipelineH p = r.pl("film_src", {{0, P.geo.exact ? 1 : 2}, {4, warpOn ? 1 : 0}});
+    if (fitOn) fitUniforms(u, P);
+    const hal::PipelineH p = r.pl("film_src", {{0, P.geo.useGeo && !P.geo.exact ? 2 : 1}, {1, fitOn ? 1 : 0}, {4, warpOn ? 1 : 0}});
     if (!p) return {};
     const H g = r.g.transient(hal::Format::RGBA32F, std::uint32_t(ww), std::uint32_t(wh));
-    r.g.dispatch("film_src", p, {GpuGraph::R(job.src.img), GpuGraph::W(g), GpuGraph::R(warpOn ? job.src.warp : r.g.externalBuf(r.gBuf))}, r.gx(ww),
+    r.g.dispatch("film_src", p, {GpuGraph::R(job.src.img), GpuGraph::W(g), GpuGraph::R(warpOn ? job.src.warp : (fitOn ? job.lut.hdr : r.g.externalBuf(r.gBuf)))}, r.gx(ww),
                  r.gy(wh), &u, sizeof u);
     return {g, 0, 0};
   }

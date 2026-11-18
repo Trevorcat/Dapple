@@ -384,12 +384,14 @@ struct VideoFrameSession::Impl {
     held = cfg.params;
     held.filmKeyEv = 0.f;
     held.filmPrintEv = 0.f;
+    held.filmTargetL = std::numeric_limits<float>::quiet_NaN();
     held.filmSceneX = cfg.sceneIlluminantX;
     held.filmSceneY = cfg.sceneIlluminantY;
     if (!held.filmStock.empty() && !isModernId(held.filmStock)) {
       const FilmExposure ev = matchFilmExposure(held, cfg.camera, cfg.lut.get(), *proxy);
       held.filmKeyEv = ev.filmEv;
       held.filmPrintEv = ev.printEv;
+      held.filmTargetL = ev.targetL;
     }
     point = std::make_unique<engine::point::Params>(engine::point::resolve(held, cfg.camera, cfg.lut.get()));
     engine::point::setToneProxy(*point, proxy.get());

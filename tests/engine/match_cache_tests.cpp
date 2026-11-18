@@ -179,7 +179,9 @@ int main(int argc, char** argv) {
   {
     EditParams a = base, b = base;
     b.filmWarmth = 30.f, b.filmTint = -20.f;
-    CHECK(filmMatchKeyLean(a) == filmMatchKeyLean(b), "warmth / tint must not be part of the key without film_print");
+    // v7 solves the print to the target key on every match, so the print filtration is always part of the key (v5: only with film_print)
+    if (FilmMatchOptions::fromEnv().v7) CHECK(filmMatchKeyLean(a) != filmMatchKeyLean(b), "v7: warmth / tint must be part of the key");
+    else CHECK(filmMatchKeyLean(a) == filmMatchKeyLean(b), "warmth / tint must not be part of the key without film_print");
     a.filmPrint = b.filmPrint = 0.3f;
     CHECK(filmMatchKeyLean(a) != filmMatchKeyLean(b), "warmth / tint must be part of the key with film_print");
     EditParams c = base;

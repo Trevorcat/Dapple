@@ -29,8 +29,9 @@ void main() {
       expect(c.inGroup(FilmGroup.cinema).length, 4);
       expect(c.papers.length, 8, reason: '6 papers + 2 print films');
       expect(c.stocks.length, 20);
-      expect(c.defaultPaperOf(c.stock('kodak_portra_400')!), 'kodak_portra_endura');
+      expect(c.defaultPaperOf(c.stock('kodak_portra_400')!), kPaperNone);
       expect(c.defaultPaperOf(c.stock('kodak_vision3_500t')!), 'kodak_2383');
+      expect(c.defaultPaperOf(c.stock('fujifilm_pro_400h')!), kPaperNone);
       expect(c.stock('kodak_portra_400')!.printed, isTrue);
       expect(c.stock('fujifilm_velvia_100')!.printed, isFalse);
       // names come from the single table; an id the table does not know shows a neutral label, never the engine's (trademarked) name

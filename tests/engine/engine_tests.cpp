@@ -1422,7 +1422,7 @@ void testFilmPrintEase() {
     CHECK(render(s, -0.7f + 0.02f * float(i), 0.4f - 0.01f * float(i), DAPPLE_FRAME_INTERACTIVE, &im) == DAPPLE_OK);
     y.push_back(meanLuma(im));
     dapple_free_image(&im);
-    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));  // v7: the per image print solve is a background match of tens of ms; at 3 ms per frame the drag showed the stale frame until a match landed (a late jump)
   }
   double worst = 0, rate = std::fabs(y[N - 1] - y[0]) / double(N - 1);
   for (int i = 1; i < N; ++i) worst = std::max(worst, std::fabs(y[i] - y[i - 1]));

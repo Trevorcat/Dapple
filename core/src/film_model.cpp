@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "film_internal.h"
@@ -18,6 +20,20 @@ namespace {
 // deepest shadows keep separation and land above display black; a highlight shoulder rolls off the luminance above kShoulderKnee.
 constexpr double kFilmToeLift = 0.004, kFilmToeWidth = 0.02, kFilmShoulderKnee = 0.25, kFilmShoulderStrength = 1.0;
 constexpr double kLog2_10 = 3.32192809488736234787;
+
+// Lab scanner (Frontier / Noritsu like) for a colour negative with no print. Narrow-band RGB channels, a flat lamp, and the scanner's default
+// tone curve: a gentle S around mid-grey (log contrast kScanContrast) with a long soft shoulder (white asymptote kScanWhite, sharpness kScanShoulderK).
+constexpr double kScanMidGrey = 0.184;
+constexpr double kScanContrast = 1.12, kScanWhite = 1.0, kScanShoulderK = 1.5;
+constexpr double kScanFitEv = 1.0;     // slope fit window around the grey, stops
+constexpr double kScanRampEv = 10.0;   // grey ramp for the neutral balance: +-stops, quarter-stop steps
+
+inline double scanTone(double x) {
+  if (x < 0) return -scanTone(-x);
+  if (x <= 0) return 0;
+  const double p = kScanMidGrey * std::pow(x / kScanMidGrey, kScanContrast);
+  return p / std::pow(1.0 + std::pow(p / kScanWhite, kScanShoulderK), 1.0 / kScanShoulderK);
+}
 inline double pow10neg(double d) { return std::exp2(-d * kLog2_10); }
 inline double nan0(float v) { return std::isnan(v) ? 0.0 : double(v); }
 
@@ -232,6 +248,168 @@ std::shared_ptr<RawLut> bakeRawLut(const FilmStock& film, const UpsampleTable& u
   return lut;
 }
 
+// ---- lab scanner profile (colour negative with no print) -------------------------------------------------
+
+ScanSetup& scanSetup() {
+  // bands 660 / 545 / 470 nm (sigma 30) on the D50 lamp; shared matrix = CIEDE2000 fit (memory-colour weight 4, ridge 10) on the mean inverted training patches of the 11
+  // still colour negatives, tone curve included (docs 18.x)
+  static ScanSetup s{{660.0, 545.0, 470.0}, 30.0, "D50", true, false, 4.0, 10.0,
+                     {1.047596, -0.054334, 0.006739, 0.009763, 1.016128, -0.025891, 0.051272, -0.008540, 0.957269}};
+  return s;
+}
+
+namespace {
+const unsigned char kChartSrgb[kScanChartN][3] = {
+    {115, 82, 68},  {194, 150, 130}, {98, 122, 157}, {87, 108, 67},  {133, 128, 177}, {103, 189, 170}, {214, 126, 44}, {80, 91, 166},
+    {193, 90, 99},  {94, 60, 108},   {157, 188, 64}, {224, 163, 46}, {56, 61, 150},   {70, 148, 73},   {175, 54, 60},  {231, 199, 31},
+    {187, 86, 149}, {8, 133, 161},   {243, 243, 242}, {200, 200, 200}, {160, 160, 160}, {122, 122, 121}, {85, 85, 85},  {52, 52, 52}};
+}  // namespace
+
+// What the scanner should deliver for a training patch: the patch with the scanner's tone curve applied to its luminance (colour kept). The
+// profile is fitted with the per-channel tone curve behind it, so the curve's saturation gain is part of what the matrix compensates.
+Vec3 scanChartGoal(int i) {
+  Vec3 c = scanChartTarget(i);
+  const double y = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+  const double s = y > 1e-9 ? scanTone(y) / y : 1.0;
+  for (double& v : c) v *= s;
+  return c;
+}
+
+Vec3 scanProfiled(const Mat3& m, const Vec3& inv) {
+  Vec3 r = mul(m, inv);
+  for (double& v : r) v = scanTone(v);
+  return r;
+}
+
+Vec3 scanChartTarget(int i) {
+  const int k = i < 24 ? i : i < 42 ? i - 24 : i - 42;
+  Vec3 c{srgbEotf(kChartSrgb[k][0] / 255.0), srgbEotf(kChartSrgb[k][1] / 255.0), srgbEotf(kChartSrgb[k][2] / 255.0)};
+  const double y = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+  if (i >= 42) for (double& v : c) v = 0.5 * (v + 0.9);  // light tint (sky, pastel)
+  else if (i >= 24) for (double& v : c) v = 0.5 * (v + y);  // half saturation at the same luminance
+  return c;
+}
+
+Vec3 scanLabOfRgb(const Vec3& rgb) {
+  static const Vec3 wh = mul(srgbToXyz(), Vec3{1, 1, 1});
+  const Vec3 xyz = mul(srgbToXyz(), rgb);
+  auto f = [](double t) { return t > 216.0 / 24389.0 ? std::cbrt(t) : (24389.0 / 27.0 * t + 16.0) / 116.0; };
+  const double fx = f(xyz[0] / wh[0]), fy = f(xyz[1] / wh[1]), fz = f(xyz[2] / wh[2]);
+  return {116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)};
+}
+
+double scanDeltaE76(const Vec3& a, const Vec3& b) {
+  return std::sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
+}
+
+double scanDeltaE2000(const Vec3& l1, const Vec3& l2) {
+  constexpr double pi = 3.14159265358979323846, r2d = 180.0 / pi;
+  const double C1 = std::hypot(l1[1], l1[2]), C2 = std::hypot(l2[1], l2[2]);
+  const double Cb = 0.5 * (C1 + C2), Cb7 = std::pow(Cb, 7.0);
+  const double G = 0.5 * (1.0 - std::sqrt(Cb7 / (Cb7 + std::pow(25.0, 7.0))));
+  const double a1 = (1 + G) * l1[1], a2 = (1 + G) * l2[1];
+  const double c1 = std::hypot(a1, l1[2]), c2 = std::hypot(a2, l2[2]);
+  auto hue = [&](double b, double a) {
+    if (a == 0 && b == 0) return 0.0;
+    double h = std::atan2(b, a) * r2d;
+    return h < 0 ? h + 360.0 : h;
+  };
+  const double h1 = hue(l1[2], a1), h2 = hue(l2[2], a2);
+  const double dL = l2[0] - l1[0], dC = c2 - c1;
+  double dh = 0;
+  if (c1 * c2 != 0) {
+    dh = h2 - h1;
+    if (dh > 180) dh -= 360;
+    else if (dh < -180) dh += 360;
+  }
+  const double dH = 2 * std::sqrt(c1 * c2) * std::sin(dh * 0.5 / r2d);
+  const double Lb = 0.5 * (l1[0] + l2[0]), cb = 0.5 * (c1 + c2);
+  double hb = h1 + h2;
+  if (c1 * c2 != 0) {
+    if (std::fabs(h1 - h2) > 180) hb += hb < 360 ? 360 : -360;
+    hb *= 0.5;
+  }
+  const double T = 1 - 0.17 * std::cos((hb - 30) / r2d) + 0.24 * std::cos(2 * hb / r2d) + 0.32 * std::cos((3 * hb + 6) / r2d) -
+                   0.20 * std::cos((4 * hb - 63) / r2d);
+  const double dth = 30 * std::exp(-((hb - 275) / 25) * ((hb - 275) / 25));
+  const double cb7 = std::pow(cb, 7.0);
+  const double Rc = 2 * std::sqrt(cb7 / (cb7 + std::pow(25.0, 7.0)));
+  const double Sl = 1 + 0.015 * (Lb - 50) * (Lb - 50) / std::sqrt(20 + (Lb - 50) * (Lb - 50));
+  const double Sc = 1 + 0.045 * cb, Sh = 1 + 0.015 * cb * T;
+  const double Rt = -std::sin(2 * dth / r2d) * Rc;
+  const double x = dL / Sl, y = dC / Sc, z = dH / Sh;
+  return std::sqrt(x * x + y * y + z * z + Rt * y * z);
+}
+
+Mat3 fitScanProfile(const Vec3 inv[kScanChartN], bool de2000, double* meanDe) {
+  Vec3 tgt[kScanChartN], tl[kScanChartN];
+  double wt[kScanChartN], wsum = 0;  // memory colours (skin, sky, foliage) and the neutrals count more than the saturated patches
+  for (int i = 0; i < kScanChartN; ++i) {
+    const int k = i < 24 ? i : i < 42 ? i - 24 : i - 42;
+    wt[i] = k < 4 ? scanSetup().memoryWeight : k >= 18 ? 1.5 : 1.0;
+    wsum += wt[i];
+  }
+  for (int i = 0; i < kScanChartN; ++i) {
+    tgt[i] = scanChartTarget(i);
+    tl[i] = scanLabOfRgb(scanChartGoal(i));
+  }
+  auto meanErr = [&](const Mat3& m) {
+    double sum = 0;
+    for (int i = 0; i < kScanChartN; ++i) {
+      const Vec3 a = scanLabOfRgb(scanProfiled(m, inv[i]));
+      sum += wt[i] * (de2000 ? scanDeltaE2000(a, tl[i]) : scanDeltaE76(a, tl[i]));
+    }
+    double off = 0;
+    for (int j = 0; j < 3; ++j)
+      for (int e = 0; e < 3; ++e)
+        if (e != j) off += m[j * 3 + e] * m[j * 3 + e];
+    return sum / wsum + scanSetup().ridge * off;
+  };
+  Mat3 M{1, 0, 0, 0, 1, 0, 0, 0, 1};
+  for (int j = 0; j < 3; ++j) {  // start: per row least squares of the relative error, row j = (a, b, 1 - a - b)
+    double A00 = 0, A01 = 0, A11 = 0, B0 = 0, B1 = 0;
+    for (int i = 0; i < kScanChartN; ++i) {
+      const double w = wt[i] / ((tgt[i][j] + 0.02) * (tgt[i][j] + 0.02));
+      const double u = inv[i][0] - inv[i][2], v = inv[i][1] - inv[i][2], r = tgt[i][j] - inv[i][2];
+      A00 += w * u * u;
+      A01 += w * u * v;
+      A11 += w * v * v;
+      B0 += w * u * r;
+      B1 += w * v * r;
+    }
+    const double det = A00 * A11 - A01 * A01;
+    double a = j == 0, b = j == 1;
+    if (std::fabs(det) > 1e-12) {
+      a = (B0 * A11 - B1 * A01) / det;
+      b = (A00 * B1 - A01 * B0) / det;
+    }
+    M[j * 3] = a;
+    M[j * 3 + 1] = b;
+    M[j * 3 + 2] = 1.0 - a - b;
+  }
+  double best = meanErr(M);
+  for (double step = 0.1; step > 1e-4; step *= 0.5)  // refine the six free entries on the colour difference itself (pattern search)
+    for (int it = 0; it < 60; ++it) {
+      bool moved = false;
+      for (int k = 0; k < 6; ++k)
+        for (int sg = -1; sg <= 1; sg += 2) {
+          Mat3 t = M;
+          const int j = k / 2, e = k % 2;
+          t[j * 3 + e] += sg * step;
+          t[j * 3 + 2] = 1.0 - t[j * 3] - t[j * 3 + 1];
+          const double de = meanErr(t);
+          if (de < best - 1e-9) {
+            best = de;
+            M = t;
+            moved = true;
+          }
+        }
+      if (!moved) break;
+    }
+  if (meanDe) *meanDe = best;
+  return M;
+}
+
 // ---- FilmModel -------------------------------------------------------------------------------------------
 
 namespace {
@@ -390,6 +568,8 @@ void FilmModel::init() {
     const Vec3 x = logExposure(exposureScaled(Vec3{0.184, 0.184, 0.184}, 1.0));
     dMidDir_ = develop(x);
   }
+  negScan_ = scanFilm_ && !film_.positive();
+  if (negScan_) buildNegScan();
   if (!scanFilm_) {
     if (p_.settings.neutralPrintFilters) solveNeutral();
     buildEnlarger(p_.enlarger.cFilterNeutral, p_.enlarger.mFilterNeutral + p_.enlarger.mFilterShift,
@@ -609,6 +789,7 @@ Vec3 FilmModel::scanOut(const Vec3& dp) const {
 }
 
 Vec3 FilmModel::scanLinear(const Vec3& dp, bool glare) const {
+  if (negScan_) return negScanRgb(dp, pe_ != 1.0 ? 1.0 / pe_ : 1.0);  // the lamp gain is the scan exposure
   Vec3 xyz = scanXyz(dp);
   if (scanFilm_ && pe_ != 1.0)  // no print: the exposure multiplier is the scan / projection lamp (1 / pe)
     for (double& v : xyz) v /= pe_;
@@ -621,6 +802,147 @@ Vec3 FilmModel::scanLinear(const Vec3& dp, bool glare) const {
   if (glare && !scanFilm_ && gl.active && gl.percent > 0 && !p_.debug.deactivateStochasticEffects)
     for (int c = 0; c < 3; ++c) xyz[c] += gl.percent / 100.0 * xyzIll_[c];
   return mul(xyzToRgb_, xyz);
+}
+
+// ---- lab scanner for a negative with no print ------------------------------------------------------------
+
+// Channel density -log10(T_c) of the developed film (base + dyes) in the scanner's narrow bands, T_c normalised by the lamp through clear air.
+Vec3 FilmModel::scanDensity(const Vec3& dp) const {
+  double t[3] = {0, 0, 0};
+  for (int l = 0; l < kN; ++l) {
+    if (!paperValid_[l]) continue;
+    const double T = pow10neg(paperBase_[l] + paperDye_[0][l] * dp[0] + paperDye_[1][l] * dp[1] + paperDye_[2][l] * dp[2]);
+    for (int c = 0; c < 3; ++c) t[c] += scanSens_[c][l] * T;
+  }
+  Vec3 d;
+  for (int c = 0; c < 3; ++c) d[c] = -std::log10(std::max(t[c] / scanNorm_[c], 1e-12));
+  return d;
+}
+
+// Per channel inversion log E_c = (density_c - base_c) / gamma_c, referred to the 18 % grey (equal for the three channels there), then the
+// grey-ramp balance (the neutral ramp stays neutral through toe and shoulder); positive linear value, 0.184 = mid-grey.
+Vec3 FilmModel::scanInvert(const Vec3& dp) const {
+  const Vec3 d = scanDensity(dp);
+  Vec3 x;
+  for (int c = 0; c < 3; ++c) {
+    double ln = std::log(kScanMidGrey) + (d[c] - scanGrey_[c]) / scanGamma_[c] * 2.302585092994046;
+    const auto& X = scanCorrX_[c];
+    const auto& D = scanCorrD_[c];
+    if (!X.empty()) {
+      if (ln <= X.front()) ln += D.front();
+      else if (ln >= X.back()) ln += D.back();
+      else {
+        const int hi = int(std::upper_bound(X.begin(), X.end(), ln) - X.begin());
+        const double f = (ln - X[hi - 1]) / std::max(X[hi] - X[hi - 1], 1e-12);
+        ln += D[hi - 1] + f * (D[hi] - D[hi - 1]);
+      }
+    }
+    x[c] = std::exp(ln);
+  }
+  return x;
+}
+
+Vec3 FilmModel::negScanRgb(const Vec3& dp, double gain) const {
+  Vec3 x = scanInvert(dp);
+  for (double& v : x) v *= gain;
+  Vec3 r = mul(scanM_, x);
+  for (double& v : r) v = scanTone(v);
+  return r;
+}
+
+void FilmModel::buildNegScan() {
+  Spec lamp;
+  const ScanSetup& su = scanSetup();
+  if (std::string(su.lamp) == "E") lamp.fill(1.0);  // flat (LED) lamp
+  else if (!illuminant(su.lamp, lamp)) {
+    negScan_ = false;
+    return;
+  }
+  for (int c = 0; c < 3; ++c) {
+    scanNorm_[c] = 0;
+    for (int l = 0; l < kN; ++l) {
+      const double z = (wavelength(l) - su.centreNm[c]) / su.sigmaNm;
+      scanSens_[c][l] = lamp[l] * std::exp(-0.5 * z * z);
+      if (paperValid_[l]) scanNorm_[c] += scanSens_[c][l];
+    }
+    if (!(scanNorm_[c] > 0)) {
+      negScan_ = false;
+      return;
+    }
+  }
+  // the model's own neutral exposure (sRGB grey adapted to the film white), develop chain, no spatial effects
+  const Mat3 mD65 = mul(adaptationMatrix(cat16(), kD65x, kD65y, wx_, wy_), srgbToXyz());
+  auto dpAt = [&](double ev) {
+    const double v = kScanMidGrey * std::exp2(ev);
+    return develop(logExposure(exposureScaled(Vec3{v, v, v}, 1.0, &mD65)));
+  };
+  auto greyAt = [&](double ev) { return scanDensity(dpAt(ev)); };
+  scanBase_ = scanDensity({0, 0, 0});  // the clear film: the lowest-density end
+  scanGrey_ = greyAt(0.0);
+  {  // mid-scale slope: least squares over +-kScanFitEv around the grey
+    double sx = 0, sxx = 0, n = 0;
+    Vec3 sy{0, 0, 0}, sxy{0, 0, 0};
+    for (double ev = -kScanFitEv; ev <= kScanFitEv + 1e-9; ev += 0.25) {
+      const double x = ev * 0.30102999566398120;
+      const Vec3 d = greyAt(ev);
+      sx += x;
+      sxx += x * x;
+      n += 1;
+      for (int c = 0; c < 3; ++c) {
+        sy[c] += d[c];
+        sxy[c] += x * d[c];
+      }
+    }
+    for (int c = 0; c < 3; ++c) scanGamma_[c] = std::max((n * sxy[c] - sx * sy[c]) / (n * sxx - sx * sx), 0.05);
+  }
+  scanM_ = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+  for (int c = 0; c < 3; ++c) scanCorrX_[c].clear(), scanCorrD_[c].clear();
+  {  // neutral balance along the grey ramp: each channel's inverted value is moved onto the geometric mean of the three
+    const int nr = int(std::lround(2 * kScanRampEv / 0.25)) + 1;
+    std::vector<double> X[3], G(nr);
+    for (int i = 0; i < nr; ++i) {
+      const Vec3 x = scanInvert(dpAt(-kScanRampEv + 0.25 * i));
+      double lg = 0;
+      for (int c = 0; c < 3; ++c) {
+        X[c].push_back(std::log(std::max(x[c], 1e-12)));
+        lg += X[c].back();
+      }
+      G[i] = lg / 3.0;
+    }
+    for (int c = 0; c < 3; ++c)
+      for (int i = 0; i < nr; ++i) {
+        double xv = X[c][i];
+        if (i > 0 && xv < scanCorrX_[c].back() + 1e-9) xv = scanCorrX_[c].back() + 1e-9;  // strictly increasing (flat toe / shoulder)
+        scanCorrX_[c].push_back(xv);
+        scanCorrD_[c].push_back(G[i] - X[c][i]);
+      }
+  }
+  // Lab profile: the ColorChecker patches through exposure -> develop -> scan -> inversion. A lab profiles its scanner once and every colour
+  // negative goes through the same matrix (the stocks keep their own dye / sensitivity character, the per-stock part is only the neutral
+  // calibration above); setup.perStock fits each stock on its own chart instead (comparison only).
+  Vec3 tgt[kScanChartN];
+  for (int i = 0; i < kScanChartN; ++i) {
+    tgt[i] = scanChartTarget(i);
+    scanInv_[i] = scanInvert(develop(logExposure(exposureScaled(tgt[i], 1.0, &mD65))));
+  }
+  const Vec3* inv = scanInv_;
+  if (su.perStock) scanM_ = fitScanProfile(scanInv_, su.de2000, &scanFitDe_);
+  else {
+    scanM_ = su.shared;
+    double sum = 0;
+    for (int i = 0; i < kScanChartN; ++i)
+      sum += scanDeltaE76(scanLabOfRgb(scanProfiled(scanM_, inv[i])), scanLabOfRgb(scanChartGoal(i)));
+    scanFitDe_ = sum / kScanChartN;
+  }
+  if (const char* dbg = std::getenv("DAPPLE_FILM_SCAN_DEBUG"); dbg && dbg[0] == '2')
+    for (int i = 0; i < 24; ++i) {
+      const Vec3 o = mul(scanM_, inv[i]);
+      std::fprintf(stderr, "  patch %2d tgt %.3f %.3f %.3f inv %.3f %.3f %.3f out %.3f %.3f %.3f\n", i, tgt[i][0], tgt[i][1], tgt[i][2], inv[i][0], inv[i][1], inv[i][2], o[0], o[1], o[2]);
+    }
+  if (std::getenv("DAPPLE_FILM_SCAN_DEBUG"))
+    std::fprintf(stderr, "negscan %s: base %.3f %.3f %.3f gamma %.3f %.3f %.3f grey %.3f %.3f %.3f fit dE76 %.2f M [%.3f %.3f %.3f; %.3f %.3f %.3f; %.3f %.3f %.3f]\n",
+                 film_.referenceIlluminant.c_str(), scanBase_[0], scanBase_[1], scanBase_[2], scanGamma_[0], scanGamma_[1], scanGamma_[2], scanGrey_[0],
+                 scanGrey_[1], scanGrey_[2], scanFitDe_, scanM_[0], scanM_[1], scanM_[2], scanM_[3], scanM_[4], scanM_[5], scanM_[6], scanM_[7], scanM_[8]);
 }
 
 Vec3 FilmModel::printScan(const Vec3& d, Vec3* linRgb) const {
@@ -689,7 +1011,10 @@ void FilmModel::buildPostMap() {
   postToeL_ = 0;
   const auto& sc = p_.scanner;
   Vec3 dLo, dHi;
-  if (scanFilm_) {  // the reachable clear film (the lowest density of the curves) and the densest film
+  if (negScan_) {  // the clear film is the scanner's black, the densest film its white (the inversion's maximum)
+    dLo = {0, 0, 0};
+    dHi = dMax_;
+  } else if (scanFilm_) {  // the reachable clear film (the lowest density of the curves) and the densest film
     const int fn = int(film_.logExposure.size());
     for (int c = 0; c < 3; ++c) {
       double lo = 1e30, hi = -1e30;
@@ -704,6 +1029,7 @@ void FilmModel::buildPostMap() {
     const double y0 = scanXyz(dLo)[1], y1 = scanXyz(dHi)[1];
     if (y0 < y1) std::swap(dLo, dHi);  // lowest density = brightest
   } else {
+    // print path
     const int pn = int(paperAxis_.size());
     for (int c = 0; c < 3; ++c) {
       double lo = 1e30, hi = -1e30;
@@ -717,11 +1043,11 @@ void FilmModel::buildPostMap() {
     }
   }
   auto shown = [&](const Vec3& dp) {
-    Vec3 rgb = mul(xyzToRgb_, scanXyz(dp));
+    Vec3 rgb = negScan_ ? negScanRgb(dp, 1.0) : mul(xyzToRgb_, scanXyz(dp));
     if (p_.io.outputGamutCompress) rgb = compressOutput(cam_, *cmax_, rgb);
     return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
   };
-  const double Yw = shown(dLo), Yb = shown(dHi);
+  const double Yw = negScan_ ? shown(dHi) : shown(dLo), Yb = negScan_ ? shown(dLo) : shown(dHi);
   const double lw = sc.whiteCorrection ? srgbEotf(sc.whiteLevel) : Yw;
   // black: 0 = the paper's true relative luminance plus the scanned-negative toe (applyPost), +1 = display black (v4), -1 = a matte lifted black
   const double mix = std::clamp(sc.blackCorrection ? 1.0 : sc.blackMix, -1.0, 1.0);

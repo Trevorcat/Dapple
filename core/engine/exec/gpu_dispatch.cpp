@@ -156,6 +156,8 @@ int EngineSession::runOnGpu(const GpuRun& run, GpuOut& go) {
 int EngineSession::renderGpu(FrameJob& job, const ParamSet& ps, const BakedLut& bake, const FrameDraft& draft, FrameResult& out) {
   const auto t0 = Clock::now();
   point::Blocks fp = draft.point;
+  engine::point::filmFitBind(job.point, job.point.p, job.src, fp.filmFit);  // v8: the film's scene range fit (film_src applies it)
+  if (fp.supported && fp.filmFit.active() && draft.blocks.local.active()) fp.supported = false, fp.why = "film range fit with local adjustments (local_film_in has no fit)";
   engine::point::hdrBind(job.point, job.src, fp.hdr, &bake.tone);  // single-image HDR: the field comes from the CPU source
   if (!fp.supported) {
     ++stats_.gpuUnsupported;
@@ -236,6 +238,8 @@ int EngineSession::renderExactGpu(const EditParams& params, const engine::point:
   const std::shared_ptr<const BakedLut> bake = engine::point::bake(point, src, 65, nullptr, false);
   if (!bake) return 1;
   engine::point::hdrBind(point, src, fp.hdr, &bake->tone);
+  engine::point::filmFitBind(point, point.p, src, fp.filmFit);
+  if (fp.filmFit.active() && fb.local.active()) return 1;  // local_film_in has no fit: the CPU executor
   const bool tiled = opt.mode == ExecMode::TiledExport;
   const int tile = opt.tile > 0 ? opt.tile : (x->caps().unifiedMemory ? 1024 : 2048);
   PlanRequest rq = session::request(fp.geo.outW, fp.geo.outH, tiled ? ExecMode::TiledExport : ExecMode::Whole, tiled ? tile : 0, std::size_t(1) << 30,
@@ -345,6 +349,8 @@ int EngineSession::exportGpu(GpuExport& e, GpuStats* stats, std::string* err) {
   if (!bake) return bail(-1, "tables");
   point::Blocks fp = draft.point;
   engine::point::hdrBind(e.point, e.image, fp.hdr, &bake->tone);
+  engine::point::filmFitBind(e.point, e.point.p, e.image, fp.filmFit);
+  if (fp.filmFit.active() && draft.blocks.local.active()) return bail(1, "unsupported on the GPU: film range fit with local adjustments");
   // mobile / unified memory: tile 1024 keeps the export pool near 320 MB (pixel-architecture.md 16 rule 8)
   const int tile = e.tile > 0 ? e.tile : (x->caps().unifiedMemory ? 1024 : 2048);
   PlanRequest rq = session::request(fp.geo.outW, fp.geo.outH, ExecMode::TiledExport, tile, std::size_t(1) << 30, FrameView{&fp, &draft.blocks});

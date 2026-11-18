@@ -60,8 +60,8 @@ String filmDisplayName(String id, [String? engineName]) => kFilmDisplayNames[id]
 /// Cinema negatives (the engine reports them as plain negatives; the UI groups them apart).
 bool isCinemaStock(String id) => id.contains('_vision3_');
 
-/// Print paper a negative gets when the user did not pick one (the engine's own default, docs/film/README.md).
-const String kDefaultPaper = 'kodak_portra_endura';
+/// Paper a still negative gets when the user did not pick one: none, the film is scanned (the engine's own default, docs/film/README.md). A print paper is an explicit choice (paper row).
+const String kDefaultPaper = 'none';
 const String kDefaultCinemaPaper = 'kodak_2383';
 
 /// Paper id meaning "no print: scan the film itself" (the `film_paper` wire value).

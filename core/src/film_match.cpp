@@ -63,6 +63,9 @@ FilmMatchOptions FilmMatchOptions::fromEnv() {
   if (const char* v = std::getenv("DAPPLE_FILM_MATCH_V4")) {
     if (v[0] && v[0] != '0') o.mode = FilmMatchMode::Window;
   }
+  if (const char* v = std::getenv("DAPPLE_FILM_MATCH_V5")) {
+    if (v[0] && v[0] != '0') o.v7 = false;
+  }
   if (const char* v = std::getenv("DAPPLE_FILM_MATCH_PULL")) o.mode = FilmMatchMode::Pull, o.pull = std::strtof(v, nullptr);
   if (full && full[0] && full[0] != '0') o.mode = FilmMatchMode::Full, o.pull = 1.f, o.latitude = false;
   if (const char* v = std::getenv("DAPPLE_FILM_MATCH_NEG_BIAS")) o.negativeBiasEv = std::strtof(v, nullptr);
@@ -182,6 +185,7 @@ static SceneStats sceneLumaStatsImpl(const ImageF& lin, const ImageF& clipSrc, c
 }
 
 SceneStats sceneLumaStats(const ImageF& lin, const float gain[3]) { return sceneLumaStatsImpl(lin, lin, gain); }
+SceneStats sceneLumaStats(const ImageF& lin, const ImageF& clipSrc, const float gain[3]) { return sceneLumaStatsImpl(lin, clipSrc, gain); }
 
 SceneStats sceneLumaStats(const SourceImage& src, const float gain[3]) {
   if (src.sceneReferred || !film::detail::displayInverseEnabled()) return sceneLumaStatsImpl(src.linear, src.linear, gain);
@@ -190,6 +194,28 @@ SceneStats sceneLumaStats(const SourceImage& src, const float gain[3]) {
   for (std::size_t i = 0; i < src.linear.data.size(); i += 3) film::detail::displayInverseApply(di, &src.linear.data[i], &inv.data[i]);
   return sceneLumaStatsImpl(inv, src.linear, gain);
 }
+
+// v8: the film is exposed through the scene range fit (point::filmFitBind): the metering reads the statistics of the picture the film will see.
+// The fit is a function of the proxy, the white balance, the exposure and the stock + paper (the edit `p` carries the film; `r` is the develop
+// resolve of the match, film cleared). The clipping fraction still counts the picture's own white.
+namespace {
+struct FitProxy {
+  ImageF img;  // the fitted picture, pre-gain domain; empty = no fit (scene inside the range the film shows, or switched off)
+  SceneStats stats(const SourceImage& proxy, const float gain[3]) const {
+    return img.empty() ? sceneLumaStats(proxy, gain) : sceneLumaStatsImpl(img, proxy.linear, gain);
+  }
+};
+FitProxy fitProxyFor(const engine::point::Params& r, const EditParams& p, const SourceImage& proxy, const float gain[3], float targetKey) {
+  FitProxy f;
+  EditParams e = p;
+  e.filmStrength = 100.f;
+  e.filmTargetL = targetKey;  // v9: the fit places its headroom ramp at the standard render's median (filmTargetKey: 1 L* steps, NaN = none)
+  engine::point::Hdr fit;
+  engine::point::filmFitBind(r, e, proxy, fit);
+  if (!engine::point::filmFitImage(fit, gain, proxy.linear, f.img)) f.img = ImageF();
+  return f;
+}
+}  // namespace
 
 namespace {
 constexpr float kLog2of10 = 0.30103f;  // log10(2): log10 H per stop
@@ -393,7 +419,9 @@ FilmPrintRange filmPrintRange(const std::shared_ptr<const film::FilmLibrary>& li
   r.yBlack = float(yOfLightness(lb));
   r.hiL = lightnessOfY(double(r.yWhite) * std::pow(10.0, -double(kPaperWhiteMarginD)));
   r.loL = lightnessOfY(double(r.yBlack) * std::pow(10.0, double(kPaperBlackMarginD)));
-  if (scan && r.yWhite > 1e-4f)
+  // (a negative scanned by the lab scanner model has no clear-film white to protect: the lamp gain is the scan exposure, the tone shoulder
+  // clips softly; it keeps the full kFilmMaxPrintEv travel)
+  if (scan && st->positive() && r.yWhite > 1e-4f)
     r.maxPrintEv = std::clamp(float(std::log2(std::pow(10.0, -double(kPaperWhiteMarginD)) / double(r.yWhite))), -kFilmMaxPrintEv, kFilmMaxPrintEv);
   std::lock_guard<std::mutex> lock(mtx);
   cache[key] = r;
@@ -485,9 +513,9 @@ float meterEv(const SceneStats& st0) {
   return std::log2(kFilmGreyCard / st0.logMean);
 }
 
-float sceneKeyEv(float keyL) {
+float sceneKeyEv(float keyL, float defScale) {
   const double Y = std::max(yOfLightness(double(keyL)), 1e-4);
-  float scale = kFilmSceneKeyScale;  // DAPPLE_FILM_SCENE_EV_SCALE overrides (1 = the previous default)
+  float scale = defScale;  // DAPPLE_FILM_SCENE_EV_SCALE overrides (v5 default kFilmSceneKeyScale, v7 default 1)
   if (const char* v = std::getenv("DAPPLE_FILM_SCENE_EV_SCALE")) scale = std::strtof(v, nullptr);
   return std::clamp(scale * float(std::log2(Y / double(kFilmGreyCard))) / kFilmSystemGamma, kFilmSceneEvMin, kFilmSceneEvMax);
 }
@@ -869,10 +897,6 @@ float shootEv(const SceneStats& st, const FilmLatitude& lat, float autoEv, float
   return autoEv + std::fabs(s) * (ev - autoEv);
 }
 
-float targetDisplayL(const FilmPrintRange& r, float relL) {
-  const float y = r.yWhite * float(yOfLightness(double(relL)));
-  return std::clamp(lightnessOfY(double(y)), r.loL, r.hiL);
-}
 // A scan (no print) may be exposed above the automatic lamp cap: raise the print range to `newMax` stops (the white limit follows).
 void liftScanRange(FilmPrintRange& r, float newMax) {
   if (!(newMax > r.maxPrintEv)) return;
@@ -888,6 +912,109 @@ float scanCompUpEv() { return compEv(kFilmScanCompUpEv, "DAPPLE_FILM_SCAN_COMP_U
 float scanCompDownEv() { return compEv(kFilmScanCompDownEv, "DAPPLE_FILM_SCAN_COMP_DOWN_EV"); }
 }  // namespace
 
+namespace {
+float encodedLightness(const double o[3]) {
+  const float rl = color::srgbDecode(float(std::clamp(o[0], 0.0, 1.0))), gl = color::srgbDecode(float(std::clamp(o[1], 0.0, 1.0))),
+              bl = color::srgbDecode(float(std::clamp(o[2], 0.0, 1.0)));
+  const float Y = std::clamp(0.2126f * rl + 0.7152f * gl + 0.0722f * bl, 0.f, 1.f);
+  return Y > 0.008856f ? 116.f * std::cbrt(Y) - 16.f : 903.3f * Y;
+}
+}  // namespace
+// v9: the headroom of the film + print chain around the scene key, see film_match.h.
+bool filmHeadroom(const std::shared_ptr<const film::FilmLibrary>& lib, const std::string& filmId, const std::string& paperId, float targetL,
+                  float keyOffsetEv, float& up, float& down) try {
+  up = down = 0.f;
+  if (!lib) return false;
+  const film::FilmStock* st = lib->find(filmId);
+  if (!st || st->isPrintMedium()) return false;
+  const bool scan = paperId == "none" || !lib->find(paperId);
+  const bool haveT = std::isfinite(targetL);
+  const int tq = haveT ? int(std::lround(targetL)) : -1000;  // cache: the target to 1 L*, the key to a quarter stop
+  const float keyOff = 0.25f * std::round(std::clamp(keyOffsetEv, -6.f, 6.f) * 4.f);
+  static std::mutex mtx;
+  static std::map<std::string, std::pair<float, float>> cache;
+  const std::string key = filmId + "|" + (scan ? std::string("none") : paperId) + "|" + std::to_string(std::uintptr_t(lib.get())) +
+                          (filmPaperMappingEnabled() ? "|m|" : "|") + std::to_string(tq) + "|" + std::to_string(int(keyOff * 4.f));
+  {
+    std::lock_guard<std::mutex> lock(mtx);
+    auto it = cache.find(key);
+    if (it != cache.end()) return up = it->second.first, down = it->second.second, true;
+  }
+  FilmPrintRange range = filmPrintRange(lib, filmId, paperId);
+  if (!range.ok) return false;
+  film::FilmParams fp;
+  fp.film = filmId;
+  fp.paper = scan ? std::string("none") : paperId;
+  fp.camera.autoExposure = false;
+  applyFilmPaperMapping(fp);
+  fp.disableSpatialAndStochastic();
+  const bool reversal = st->positive();
+  const double conv = reversal ? kFilmReversalBiasEv : kFilmNegativeBiasEv;
+  float printEv = scan ? 0.f : filmPrintConstant(lib, filmId, paperId, 0.f);
+  constexpr int kN = 73, kI0 = 36;  // -9 .. +9 EV around the key, quarter steps
+  float L[kN];
+  film::FilmSimulator sim(lib);
+  const bool ok = sim.probeUniform(fp, [&](const film::FilmSimulator::UniformEval& eval) {
+    auto lAt = [&](float rel, float shift, float pev) {
+      const double g = double(kFilmGreyCard) * std::exp2(conv + double(keyOff + rel + shift));
+      const double rgb[3] = {g, g, g};
+      double o[3];
+      eval(rgb, std::exp2(-double(pev)), o);
+      return encodedLightness(o);
+    };
+    float shift = 0.f;
+    if (haveT) {  // the print / scan exposure that puts the key at the target; a slide whose scan ran out moves the film EV (as v7 does)
+      if (range.scan) liftScanRange(range, std::max(range.maxPrintEv, printEv) + scanCompUpEv());
+      auto solveAt = [&](float sh, FilmMatchInfo* o) {
+        auto pl = [&](float e) { return lAt(0.f, sh, e); };
+        return solvePrintEv(pl, targetL, range, o, 0.2f, printEv);
+      };
+      FilmMatchInfo mi;
+      float pe = solveAt(0.f, &mi);
+      const bool bound = mi.printBound == PrintBound::PaperWhite || mi.printBound == PrintBound::PaperBlack || mi.printBound == PrintBound::SolverLimit;
+      if ((reversal || range.scan) && bound && std::fabs(mi.printL - targetL) > 3.f) {
+        const float dir = mi.printL < targetL ? 1.f : -1.f;
+        float good = 0.f, bad = dir * 4.f;
+        FilmMatchInfo e;
+        float pb = solveAt(bad, &e);
+        if (std::fabs(e.printL - targetL) <= 3.f) {
+          for (int i = 0; i < 6; ++i) {
+            const float mid = 0.5f * (good + bad);
+            FilmMatchInfo t2;
+            const float pm = solveAt(mid, &t2);
+            if (std::fabs(t2.printL - targetL) <= 3.f) bad = mid, pb = pm;
+            else good = mid;
+          }
+        }
+        shift = bad, pe = pb;
+      }
+      printEv = pe;
+    }
+    for (int i = 0; i < kN; ++i) L[i] = lAt(0.25f * float(i - kI0), shift, printEv);
+  });
+  if (!ok) return false;
+  const float hiL = range.lWhite - 4.f, loL = range.lBlack + 4.f;
+  up = down = 9.f;
+  for (int i = kI0; i + 1 < kN; ++i)
+    if (L[i + 1] >= hiL) {
+      up = 0.25f * float(i - kI0) + 0.25f * std::clamp((hiL - L[i]) / std::max(L[i + 1] - L[i], 1e-3f), 0.f, 1.f);
+      break;
+    }
+  if (L[kI0] >= hiL) up = 0.f;
+  for (int i = kI0; i > 0; --i)
+    if (L[i - 1] <= loL) {
+      down = 0.25f * float(kI0 - i) + 0.25f * std::clamp((L[i] - loL) / std::max(L[i] - L[i - 1], 1e-3f), 0.f, 1.f);
+      break;
+    }
+  if (L[kI0] <= loL) down = 0.f;
+  std::lock_guard<std::mutex> lock(mtx);
+  cache[key] = {up, down};
+  return true;
+} catch (...) {
+  up = down = 0.f;
+  return false;
+}
+
 FilmExposure solveMeter(const MeterInputs& in, FilmMatchInfo* info) try {
   FilmMatchInfo local;
   FilmMatchInfo& mi = info ? *info : local;
@@ -897,7 +1024,8 @@ FilmExposure solveMeter(const MeterInputs& in, FilmMatchInfo* info) try {
   if (stock) lat = filmLatitude(*stock);
   mi.meterY = in.st0.logMean;
   mi.evMeter = meterEv(in.st0);
-  mi.evScene = sceneKeyEv(in.keyL0);
+  const bool v7 = std::isfinite(in.targetL) && bool(in.medianL);
+  mi.evScene = sceneKeyEv(in.keyL0, v7 ? 1.f : kFilmSceneKeyScale);
   mi.keyL0 = in.keyL0;
   mi.p2 = in.stFull.p2, mi.p50 = in.stFull.p50, mi.p995 = in.stFull.p995, mi.clipFrac = in.stFull.clipFrac;
   const float conv = reversal ? kFilmReversalBiasEv : in.negativeBiasEv;
@@ -917,7 +1045,7 @@ FilmExposure solveMeter(const MeterInputs& in, FilmMatchInfo* info) try {
   float holdTarget = 0.f, holdPrint = 0.f;
   bool hold = false;
   FilmPrintRange holdRange;
-  if (in.shoot != 0.f && in.medianL) {
+  if (!v7 && in.shoot != 0.f && in.medianL) {
     holdRange = filmPrintRange(in.lib, in.film, in.paper);
     if (holdRange.ok && (reversal || holdRange.scan)) {
       hold = true;
@@ -967,6 +1095,62 @@ FilmExposure solveMeter(const MeterInputs& in, FilmMatchInfo* info) try {
   float printEv = reversal ? filmPrintConstant(in.lib, in.film, in.paper, 0.f)
                            : filmPrintConstantAt(in.lib, in.film, in.paper, mi.printDelta);
   mi.printConst = printEv;
+  if (v7) {
+    // v7: the film EV is the character of the exposure; the print / scan exposure is solved per image to the target key (the develop render's
+    // median at the user's exposure), within what the paper / scan reaches (solvePrintEv clamps and reports the bound).
+    FilmPrintRange range = filmPrintRange(in.lib, in.film, in.paper);
+    if (range.ok) {
+      const float hint = printEv;
+      if (range.scan) liftScanRange(range, std::max(range.maxPrintEv, hint) + scanCompUpEv());
+      int evals = 0;
+      auto solveAt = [&](float fev, FilmMatchInfo* o) {
+        auto pl = [&](float e) { ++evals; return in.medianL(fev, e); };
+        return solvePrintEv(pl, in.targetL, range, o, 0.5f, hint);
+      };
+      printEv = solveAt(filmEv, &mi);
+      // a slide (scan) whose scan exposure ran out: move the film EV toward the target inside the latitude window (re-solving the scan each step)
+      float wlo = 0.f, whi = 0.f;
+      const bool bound = mi.printBound == PrintBound::PaperWhite || mi.printBound == PrintBound::PaperBlack || mi.printBound == PrintBound::SolverLimit;
+      if ((reversal || range.scan) && in.shoot == 0.f && bound && std::fabs(mi.printL - in.targetL) > 3.f && lat.ok &&
+          filmExposureWindow(lat, in.stFull, wlo, whi)) {
+        const bool up = mi.printL < in.targetL;
+        const float edge = std::clamp(up ? whi : wlo, -9.f, 9.f);
+        if (up ? edge > filmEv : edge < filmEv) {
+          FilmMatchInfo bestInfo;
+          float good = filmEv, badEv = edge, best = edge;
+          float bestPe = solveAt(edge, &bestInfo);
+          if (std::fabs(bestInfo.printL - in.targetL) <= 3.f) {  // the window end reaches it: bisect for the smallest move that does
+            for (int i = 0; i < 4; ++i) {
+              const float mid = 0.5f * (good + badEv);
+              FilmMatchInfo t2;
+              const float pm = solveAt(mid, &t2);
+              if (std::fabs(t2.printL - in.targetL) <= 3.f) badEv = mid, best = mid, bestPe = pm, bestInfo = t2;
+              else good = mid;
+            }
+          }
+          {
+            filmEv = best;
+            printEv = bestPe;
+            mi.keyL = bestInfo.keyL, mi.printL = bestInfo.printL, mi.printBound = bestInfo.printBound;
+            mi.shootEv = mi.ev = filmEv;
+            mi.printDelta = filmEv - shared;
+            mi.fracFinal = inRangeFraction(in.stFull, lat, filmEv);
+            if (!in.stFull.logH0.empty()) {
+              const auto& v = in.stFull.logH0;
+              mi.fracBelowToe = float(std::lower_bound(v.begin(), v.end(), lat.toe - filmEv * 0.30103f) - v.begin()) / float(v.size());
+              mi.fracAboveShoulder = float(v.end() - std::upper_bound(v.begin(), v.end(), lat.shoulder - filmEv * 0.30103f)) / float(v.size());
+              scenePlacement(lat, in.stFull, filmEv, &mi.stopsBelowToe, &mi.stopsAboveShoulder);
+            }
+          }
+        }
+      }
+      mi.printConst = printEv;
+      mi.printEvals = evals;
+      if (std::getenv("DAPPLE_MATCH_TRACE"))
+        std::fprintf(stderr, "v7: film EV %+.2f print EV %+.2f target %.1f median %.1f bound %d medianL evals %d\n", filmEv, printEv, in.targetL, mi.printL,
+                     int(mi.printBound), evals);
+    }
+  }
   if (hold) {
     FilmMatchInfo held;
     auto pl = [&](float e) { return in.medianL(filmEv, e); };
@@ -979,23 +1163,32 @@ FilmExposure solveMeter(const MeterInputs& in, FilmMatchInfo* info) try {
     FilmPrintRange range = filmPrintRange(in.lib, in.film, in.paper);
     if (range.ok) {
       const float s = std::clamp(in.print, -1.f, 1.f);
+      const float hiL0 = range.hiL;  // the usable white before a scan lift: the lift moves the lamp cap, not the median ceiling
       if (range.scan && s > 0.f) {  // no print: the positive end may lift the scan above the automatic cap by a bounded amount
         const float cap = std::max(range.maxPrintEv, printEv);
         const float raised = cap + kFilmScanLiftEv * s;
         range.hiL = lightnessOfY(yOfLightness(double(range.hiL)) * std::exp2(double(raised - range.maxPrintEv)));
         range.maxPrintEv = raised;
       }
-      const float lAuto = in.medianL(filmEv, printEv);
-      const float lEnd = targetDisplayL(range, s < 0.f ? kFilmPrintDarkL : kFilmPrintLightL);
-      // -1 never brightens and +1 never darkens; each end moves the median by at least kFilmPrintMinStepL (the automatic median may
-      // already lie beyond the end of the band), within what the paper / scan reaches (solvePrintEv clamps into the range)
-      const float lTo = s < 0.f ? std::min(lEnd, lAuto - kFilmPrintMinStepL) : std::max(lEnd, lAuto + kFilmPrintMinStepL);
-      const float tgt = lAuto + (lTo - lAuto) * std::fabs(s);
-      auto pl = [&](float e) { return in.medianL(filmEv, e); };
+      // v9: film_print is a relative print exposure: the automatic (solved) print EV +- kFilmPrintStops at the ends (s > 0 = lighter), the same number
+      // of stops on any photo; clamped into what the paper / scan reaches (the median stays inside [loL, hiL] unless the automatic one already lies
+      // beyond it, then the end that moves away from it is free and the other never moves against its sign).
       const float autoPrint = printEv;
-      const float hint = filmPrintStartHint();
-      printEv = solvePrintEv(pl, tgt, range, &mi, 0.35f, std::isfinite(hint) ? hint : 0.f);
-      printEv = s > 0.f ? std::max(printEv, autoPrint) : std::min(printEv, autoPrint);  // the end of the pad never moves the other way
+      const float evLim = range.scan ? range.maxPrintEv : kFilmMaxPrintEv;
+      float ev = std::clamp(autoPrint + s * kFilmPrintStops, -kFilmMaxPrintEv, std::max(evLim, autoPrint));
+      float lNew = in.medianL(filmEv, ev);
+      const float lAuto = in.medianL(filmEv, autoPrint), tHi = std::max(hiL0, lAuto), tLo = std::min(range.loL, lAuto);
+      if (lNew > tHi || lNew < tLo) {
+        const float tgt = std::clamp(lNew, tLo, tHi);
+        auto pl = [&](float e) { return in.medianL(filmEv, e); };
+        FilmMatchInfo clampInfo;
+        ev = solvePrintEv(pl, tgt, range, &clampInfo, 0.35f, ev);
+        ev = s > 0.f ? std::clamp(ev, autoPrint, autoPrint + s * kFilmPrintStops) : std::clamp(ev, autoPrint + s * kFilmPrintStops, autoPrint);
+        lNew = clampInfo.printL;
+        mi.printBound = clampInfo.printBound;
+      }
+      mi.printL = lNew;
+      printEv = ev;
     }
   }
   mi.printEv = printEv;
@@ -1082,11 +1275,14 @@ FilmPadInfo filmPadFor(const EditParams& p, const CameraProfile& camera, const L
   ref.filmKeyEv = ref.filmPrintEv = 0.f;
   ref.clarity = ref.texture = ref.dehaze = ref.grain = 0.f;
   ref.sharpen = ref.nrLuma = 0.f;
-  float gain[3], keyL0;
+  float gain[3], keyL0, keyT;
+  FitProxy fit;
   {
     engine::point::Params r = engine::point::resolve(ref, camera, lut);
     engine::point::setToneProxy(r, &proxy);
     engine::point::sceneGain(r, proxy, gain);
+    keyT = opt.v7 ? medianLightness(renderMatchProxy(ref, camera, lut, proxy)) : std::nanf("");
+    fit = fitProxyFor(r, p, proxy, gain, filmTargetKey(keyT));
     EditParams ref0 = ref;
     ref0.exposure = 0.f;
     keyL0 = medianLightness(renderMatchProxy(ref0, camera, lut, proxy));
@@ -1100,13 +1296,15 @@ FilmPadInfo filmPadFor(const EditParams& p, const CameraProfile& camera, const L
   fp->filmStrength = 100.f;
   fp->filmExposure = 0.f;
   fp->vignette = 0.f;
+  fp->filmTargetL = filmTargetKey(keyT);
   MeterInputs in;
   in.lib = lib;
   in.film = p.filmStock;
   in.paper = paper;
-  in.st0 = sceneLumaStats(proxy, g0);
-  in.stFull = sceneLumaStats(proxy, gain);
+  in.st0 = fit.stats(proxy, g0);
+  in.stFull = fit.stats(proxy, gain);
   in.keyL0 = keyL0;
+  in.targetL = keyT;
   in.shoot = p.filmShoot;
   in.print = p.filmPrint;
   in.latitude = p.filmLatitude;
@@ -1141,11 +1339,16 @@ FilmExposure matchFilmExposure(const EditParams& p, const CameraProfile& camera,
   ref.sharpen = ref.nrLuma = 0.f;
   float target;
   float gain[3];
+  FitProxy fit;
+  const FilmMatchOptions opt = optIn ? *optIn : FilmMatchOptions::fromEnv();
+  float tKey;  // v9: the target the scene range fit places its headroom with (v5 has none: the automatic placement)
   {
     engine::point::Params r = engine::point::resolve(ref, camera, lut);
     engine::point::setToneProxy(r, &proxy);
     target = medianLightness(renderMatchProxy(ref, camera, lut, proxy));
+    tKey = opt.v7 ? filmTargetKey(target) : std::nanf("");
     engine::point::sceneGain(r, proxy, gain);
+    fit = fitProxyFor(r, p, proxy, gain, tKey);
   }
 
   // the film alone (strength 100), spatial stages off
@@ -1155,14 +1358,14 @@ FilmExposure matchFilmExposure(const EditParams& p, const CameraProfile& camera,
   fp.vignette = 0.f;
   fp.filmKeyEv = 0.f;
   fp.filmPrintEv = 0.f;
+  fp.filmTargetL = tKey;
   auto render = [&](const EditParams& e) {
     return medianLightness(renderMatchProxy(e, camera, lut, proxy));
   };
 
   FilmMatchInfo local;
   FilmMatchInfo& mi = info ? *info : local;
-  const FilmMatchOptions opt = optIn ? *optIn : FilmMatchOptions::fromEnv();
-  const SceneStats st = sceneLumaStats(proxy, gain);
+  const SceneStats st = fit.stats(proxy, gain);
   std::shared_ptr<const film::FilmLibrary> lib = film::defaultLibrary();
   const film::FilmStock* stock = lib ? lib->find(p.filmStock) : nullptr;
 
@@ -1172,7 +1375,7 @@ FilmExposure matchFilmExposure(const EditParams& p, const CameraProfile& camera,
       return render(fp);
     };
     const float evMatch = solveFilmKeyEv(evalAt, target, &mi);
-    return {resolveFilmKeyEv(stock, st, evMatch, opt, &mi), 0.f};
+    return {resolveFilmKeyEv(stock, st, evMatch, opt, &mi), 0.f, tKey};
   }
 
   std::string paper = p.filmPaper;
@@ -1192,7 +1395,7 @@ FilmExposure matchFilmExposure(const EditParams& p, const CameraProfile& camera,
     const float printEv = solvePrintEv(printL, target, range, &mi);
     mi.filmL = mi.printL;
     mi.ev = filmEv;
-    return {filmEv, printEv};
+    return {filmEv, printEv, tKey};
   }
 
   // v5: metering (stock independent) -> film exposure; print = per stock + paper constant (film_match.h, solveMeter)
@@ -1209,9 +1412,10 @@ FilmExposure matchFilmExposure(const EditParams& p, const CameraProfile& camera,
   mi_in.lib = lib;
   mi_in.film = p.filmStock;
   mi_in.paper = paper;
-  mi_in.st0 = sceneLumaStats(proxy, g0);
+  mi_in.st0 = fit.stats(proxy, g0);
   mi_in.stFull = st;
   mi_in.keyL0 = keyL0;
+  if (opt.v7) mi_in.targetL = target;  // v7: the print / scan is solved to the develop render's key at the user's exposure
   mi_in.shoot = p.filmShoot;
   mi_in.print = p.filmPrint;
   mi_in.latitude = p.filmLatitude;
@@ -1221,7 +1425,8 @@ FilmExposure matchFilmExposure(const EditParams& p, const CameraProfile& camera,
     fp.filmPrintEv = pev;
     return render(fp);
   };
-  const FilmExposure fe = solveMeter(mi_in, &mi);
+  FilmExposure fe = solveMeter(mi_in, &mi);
+  fe.targetL = tKey;
   mi.targetL = target;
   fp.filmKeyEv = fe.filmEv;
   fp.filmPrintEv = fe.printEv;
