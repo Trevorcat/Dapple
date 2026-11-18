@@ -106,6 +106,11 @@ PointU pointUniforms(const FilmResolved& r, const GpuFilmTables& tb, int w, int 
   u.misc[0] = tb.curveInvDx;
   u.misc[1] = 1.f;
   u.misc[2] = r.displayRef ? 1.f : 0.f;  // display-referred source: film_point.comp drInverse in front of the input matrix
+  // the scene range fit (film_point.comp fitApply) rides in the unused w components: weights of the neutral axis in m0.w m1.w m2.w, neutral offsets in dq0.w dq1.w dq2.w,
+  // dq3.w = 1 when the input carries the packed terms (the uniform block is at its 256-byte limit)
+  u.m0[3] = tb.fitW[0], u.m1[3] = tb.fitW[1], u.m2[3] = tb.fitW[2];
+  u.dq[0][3] = tb.fitK[0], u.dq[1][3] = tb.fitK[1], u.dq[2][3] = tb.fitK[2];
+  u.dq[3][3] = r.fitGpu ? 1.f : 0.f;
   return u;
 }
 
@@ -692,6 +697,14 @@ bool uploadGpuTables(gpu::Core& core, const FilmTablesHandle& tb, GpuFilmTables&
   out.curveN = cur.curveN;
   out.lutN = pr.lutN;
   std::copy(raw.mIn, raw.mIn + 12, out.mIn);
+  {  // the neutral axis of the film's log exposure for the scene range fit (dapple/film_fit.h)
+    fd::KView v{};
+    v.mIn = raw.mIn;
+    v.rawN = raw.rawN;
+    v.rawStride = raw.rawN + 2;
+    v.raw = raw.raw.data();
+    fd::fitNeutral(v, out.fitW, out.fitK);
+  }
   std::copy(cur.gamma, cur.gamma + 4, out.gamma);
   out.curveX0 = cur.curveX0;
   out.curveInvDx = cur.curveInvDx;

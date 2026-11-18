@@ -182,8 +182,9 @@ bool runFilmFrame(const FilmResolved& r, const FilmTablesHandle& tb, const float
 
   if (!pl.any()) {  // no spatial effect: the fused point chain (the CPU group of FilmExposure -> FilmDevelop -> FilmPrintScan)
     float mi[12];
-    const fd::KView view = viewOf(tb.raw.get(), tb.curves.get(), tb.print.get(), r.gain, mi, r.displayRef);
-    parallelFor(H, [&](int y) { ks.block(view, in + std::size_t(y) * inStride, out + std::size_t(y) * outStride, W, 1.f); }, 4);
+    fd::FitView fv;
+    const fd::KView view = viewOf(tb.raw.get(), tb.curves.get(), tb.print.get(), r.gain, mi, r.displayRef, &r.fit, &fv);
+    parallelFor(H, [&](int y) { ks.block(view, in + std::size_t(y) * inStride, out + std::size_t(y) * outStride, W, 1.f, std::size_t(y) * std::size_t(W)); }, 4);
     T.totalMs = msSince(tStart);
     return true;
   }
@@ -312,6 +313,7 @@ struct FilmBands::Impl {
   bool spatial = false, preMix = false, haloMix = false, dir = false, dirHalf = false;
   fd::MixtureBands pre[3], halo[3], dirM[3];
   fd::KView viewRaw{}, viewCur{}, viewAll{};
+  fd::FitView fvRaw, fvAll;
   float miRaw[12] = {}, miAll[12] = {}, miCur[12] = {};
   std::size_t kept = 0;
   int passes = 0;
@@ -332,7 +334,7 @@ struct FilmBands::Impl {
           [&](int k) {
             thread_local std::vector<float> row;
             if (row.size() < std::size_t(3) * W) row.resize(std::size_t(3) * W);
-            ks.exposure(viewRaw, rgb.data() + std::size_t(k) * W * 3, row.data(), W, 1.f);
+            ks.exposure(viewRaw, rgb.data() + std::size_t(k) * W * 3, row.data(), W, 1.f, std::size_t(s0 + k) * std::size_t(W));
             float* d[3] = {E.row(0, s0 + k), E.row(1, s0 + k), E.row(2, s0 + k)};
             for (int x = 0; x < W; ++x) d[0][x] = row[3 * x], d[1][x] = row[3 * x + 1], d[2][x] = row[3 * x + 2];
           },
@@ -440,9 +442,9 @@ bool FilmBands::init(const FilmFrameArgs& a, InputRows in, std::string* why) {
   if (pl.boost) return no("film: highlight boost (a maximum of the whole frame) is not streamed");
   m.in = std::move(in);
   m.W = m.r.w, m.H = m.r.h;
-  m.viewRaw = viewOf(m.tb.raw.get(), nullptr, nullptr, m.r.gain, m.miRaw, m.r.displayRef);
+  m.viewRaw = viewOf(m.tb.raw.get(), nullptr, nullptr, m.r.gain, m.miRaw, m.r.displayRef, &m.r.fit, &m.fvRaw);
   m.viewCur = viewOf(nullptr, m.tb.curves.get(), nullptr, nullptr, m.miCur);
-  m.viewAll = viewOf(m.tb.raw.get(), m.tb.curves.get(), m.tb.print.get(), m.r.gain, m.miAll, m.r.displayRef);
+  m.viewAll = viewOf(m.tb.raw.get(), m.tb.curves.get(), m.tb.print.get(), m.r.gain, m.miAll, m.r.displayRef, &m.r.fit, &m.fvAll);
   m.spatial = pl.any();
   if (!m.spatial) return true;
   m.preMix = pl.preMix, m.haloMix = pl.haloMix, m.dir = pl.dirDiffuse, m.dirHalf = m.pd->dirHalf;
@@ -500,7 +502,7 @@ bool FilmBands::rows(int y0, int y1, float* out, std::size_t outStride) {
     std::vector<float> rgb(std::size_t(y1 - y0) * W * 3);
     if (!m.in(y0, y1, rgb.data())) return false;
     const fd::KernelSet& ks = fd::selectKernels();
-    parallelFor(y1 - y0, [&](int k) { ks.block(m.viewAll, rgb.data() + std::size_t(k) * W * 3, out + std::size_t(k) * outStride, W, 1.f); }, 4);
+    parallelFor(y1 - y0, [&](int k) { ks.block(m.viewAll, rgb.data() + std::size_t(k) * W * 3, out + std::size_t(k) * outStride, W, 1.f, std::size_t(y0 + k) * std::size_t(W)); }, 4);
     return true;
   }
   const FilmPlanData& pd = *m.pd;
@@ -605,6 +607,7 @@ bool filmFrameResolved(const FilmFrameArgs& a, FilmResolved& r) {
   r.coarse = a.coarse ? 1 : 0;
   r.fullLongEdge = a.fullLongEdge;
   r.displayRef = a.displayRef ? 1 : 0;
+  r.fit = a.fit;
   r.frameIndex = a.frameIndex;
   r.seed = a.frameIndex ? filmSeed(a.frameIndex) : 0u;
   return true;

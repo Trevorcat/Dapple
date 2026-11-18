@@ -35,9 +35,12 @@ inline double scanTone(double x) {
   return p / std::pow(1.0 + std::pow(p / kScanWhite, kScanShoulderK), 1.0 / kScanShoulderK);
 }
 // The scanner's tone on luminance, RGB ratios kept (Y of the scanner RGB with the weights of scanChartGoal), then a hue preserving gamut step: where
-// the largest channel would pass the shoulder's white the colour is blended toward the grey of the same luminance just enough (smooth knee from
-// kScanGamutKnee), so nothing is clipped with a hue twist and the per channel shoulder no longer desaturates the bright colours.
-constexpr double kScanGamutKnee = 0.8;
+// the largest channel would pass kScanGamutKnee the colour is blended toward the grey of the same luminance (smooth knee, asymptote
+// kScanGamutWhite), so nothing is clipped with a hue twist and the per channel shoulder no longer desaturates the bright colours.
+// The asymptote is above the display white on purpose: the 33^3 table interpolates in film density, where the largest channel grows exponentially, and
+// a knee only 0.2 wide (asymptote 1.0) has a curvature the table cannot follow (baked vs direct 0.106 dE2000 on portra_400 + none); the width of 0.45
+// keeps it at 0.09. What is left above 1 is brought in by the CAM16 output compression that follows (hue preserving as well).
+constexpr double kScanGamutKnee = 0.8, kScanGamutWhite = 1.25;
 inline void scanToneRgb(double r[3]) {
   const double y = 0.2126 * r[0] + 0.7152 * r[1] + 0.0722 * r[2];
   if (!(y > 1e-9)) {  // black / negative luminance: the odd per channel curve (all channels are tiny there)
@@ -48,7 +51,7 @@ inline void scanToneRgb(double r[3]) {
   for (int c = 0; c < 3; ++c) r[c] *= s;
   const double m = std::max(r[0], std::max(r[1], r[2]));
   if (m <= kScanGamutKnee || m - yt < 1e-9) return;
-  const double t = kScanGamutKnee, l = kScanWhite, n = (m - t) / (l - t);
+  const double t = kScanGamutKnee, l = kScanGamutWhite, n = (m - t) / (l - t);
   const double mt = std::max(t + (l - t) * n / std::sqrt(1.0 + n * n), yt + 1e-6);  // knee(m, t, l, 2), never below the grey
   const double k = std::min((mt - yt) / (m - yt), 1.0);
   for (int c = 0; c < 3; ++c) r[c] = yt + (r[c] - yt) * k;
@@ -273,8 +276,36 @@ ScanSetup& scanSetup() {
   // bands 660 / 545 / 470 nm (sigma 30) on the D50 lamp; shared matrix = CIEDE2000 fit (memory-colour weight 4, ridge 10) on the mean inverted training patches of the 11
   // still colour negatives, tone curve included (docs 18.x)
   static ScanSetup s{{660.0, 545.0, 470.0}, 30.0, "D50", true, false, 4.0, 10.0,
-                     {0.997986, -0.019568, 0.021582, 0.024607, 1.000893, -0.025500, 0.064163, 0.000053, 0.935784}};
+                     {0.997986, -0.019568, 0.021582, 0.024607, 1.000893, -0.025500, 0.064163, 0.000053, 0.935784},
+                     {{-2.5538, 3.8986, 3.5315, -0.3217, -4.6136, -2.8707, 2.2926, 1.7716, 0.5498}, {0.01650, -0.03590, -0.01130, 0.02711, 0.02187, -0.00593, -0.03139, -0.00813, 0.01502}, 0.05}};
   return s;
+}
+
+void scanCorrect(const ScanCorr& cr, double r[3]) {
+  constexpr double d2r = 3.14159265358979323846 / 180.0;
+  const double l = std::cbrt(0.4122214708 * r[0] + 0.5363325363 * r[1] + 0.0514459929 * r[2]);
+  const double m = std::cbrt(0.2119034982 * r[0] + 0.6806995451 * r[1] + 0.1073969566 * r[2]);
+  const double s = std::cbrt(0.0883024619 * r[0] + 0.2817188376 * r[1] + 0.6299787005 * r[2]);
+  const double L = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s;
+  const double a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
+  const double b = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
+  const double C = std::hypot(a, b);
+  if (!(L > 1e-5) || !(C > 0)) return;
+  const double c = C / L, w = c * c / (c * c + cr.c0 * cr.c0);
+  const double h = std::atan2(b, a);
+  double dh = cr.dh[0], lk = cr.lk[0];
+  for (int n = 1; n <= kScanHarm; ++n) {
+    const double cn = std::cos(n * h), sn = std::sin(n * h);
+    dh += cr.dh[2 * n - 1] * cn + cr.dh[2 * n] * sn;
+    lk += cr.lk[2 * n - 1] * cn + cr.lk[2 * n] * sn;
+  }
+  const double hn = h + w * dh * d2r, Cn = C * std::exp(w * lk);
+  const double an = Cn * std::cos(hn), bn = Cn * std::sin(hn);
+  const double l3 = std::pow(L + 0.3963377774 * an + 0.2158037573 * bn, 3), m3 = std::pow(L - 0.1055613458 * an - 0.0638541728 * bn, 3),
+               s3 = std::pow(L - 0.0894841775 * an - 1.2914855480 * bn, 3);
+  r[0] = 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3;
+  r[1] = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3;
+  r[2] = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3;
 }
 
 namespace {
@@ -294,13 +325,26 @@ Vec3 scanChartGoal(int i) {
   return c;
 }
 
-Vec3 scanProfiled(const Mat3& m, const Vec3& inv) {
+Vec3 scanProfiled(const Mat3& m, const ScanCorr& cr, const Vec3& inv) {
   Vec3 r = mul(m, inv);
+  scanCorrect(cr, r.data());
   scanToneRgb(r.data());
   return r;
 }
 
 Vec3 scanChartTarget(int i) {
+  if (i >= 60) {  // cyan-blue (Lab hue 170..290 deg in 9 steps) at L* 50 / 70 / 85, chroma 22 and 35 / 30 / 26 (pulled in where sRGB cannot hold it)
+    const int j = i - 60, li = j / 18, hi = (j % 18) / 2, ci = j % 2;
+    const double hue = (170.0 + 15.0 * hi) * 3.14159265358979323846 / 180.0, L = li == 0 ? 50.0 : li == 1 ? 70.0 : 85.0;
+    double C = ci == 0 ? 22.0 : li == 0 ? 35.0 : li == 1 ? 30.0 : 26.0;
+    const Vec3 wh = mul(srgbToXyz(), Vec3{1, 1, 1});
+    auto finv = [](double t) { return t > 6.0 / 29.0 ? t * t * t : 3.0 * 36.0 / 841.0 * (t - 4.0 / 29.0); };
+    for (;; C *= 0.97) {
+      const double fy = (L + 16.0) / 116.0, fx = fy + C * std::cos(hue) / 500.0, fz = fy - C * std::sin(hue) / 200.0;
+      const Vec3 rgb = mul(xyzToSrgb(), Vec3{wh[0] * finv(fx), wh[1] * finv(fy), wh[2] * finv(fz)});
+      if ((rgb[0] >= 0 && rgb[1] >= 0 && rgb[2] >= 0) || C < 5.0) return {std::max(rgb[0], 0.0), std::max(rgb[1], 0.0), std::max(rgb[2], 0.0)};
+    }
+  }
   const int k = i < 24 ? i : i < 42 ? i - 24 : i - 42;
   Vec3 c{srgbEotf(kChartSrgb[k][0] / 255.0), srgbEotf(kChartSrgb[k][1] / 255.0), srgbEotf(kChartSrgb[k][2] / 255.0)};
   const double y = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
@@ -360,30 +404,50 @@ double scanDeltaE2000(const Vec3& l1, const Vec3& l2) {
   return std::sqrt(x * x + y * y + z * z + Rt * y * z);
 }
 
-Mat3 fitScanProfile(const Vec3 inv[kScanChartN], bool de2000, double* meanDe) {
+Mat3 fitScanProfile(const Vec3 inv[kScanChartN], bool de2000, double* meanDe, ScanCorr* corr, const Mat3* mStart, int nFit) {
   Vec3 tgt[kScanChartN], tl[kScanChartN];
-  double wt[kScanChartN], wsum = 0;  // memory colours (skin, sky, foliage) and the neutrals count more than the saturated patches
-  for (int i = 0; i < kScanChartN; ++i) {
-    const int k = i < 24 ? i : i < 42 ? i - 24 : i - 42;
-    wt[i] = k < 4 ? scanSetup().memoryWeight : k >= 18 ? 1.5 : 1.0;
+  double wt[kScanChartN], wsum = 0;  // (the first nFit patches only) memory colours (skin, sky, foliage) and the neutrals count more than the saturated patches; the cyan-blue ones weigh like the sky
+  for (int i = 0; i < nFit; ++i) {
+    const int k = i >= 60 ? 2 : i < 24 ? i : i < 42 ? i - 24 : i - 42;
+    wt[i] = i >= 60 ? ((i - 60) % 2 ? 0.25 : 0.75) * scanSetup().memoryWeight : k < 4 ? scanSetup().memoryWeight : k >= 18 ? 1.5 : 1.0;
+    if (i >= 60 && ((i - 60) % 18) / 2 < 2) wt[i] *= 3.0;  // the green-cyan end (Lab hue 170 / 185 deg) anchors the start of the correction: no hue regression there
     wsum += wt[i];
   }
-  for (int i = 0; i < kScanChartN; ++i) {
+  for (int i = 0; i < nFit; ++i) {
     tgt[i] = scanChartTarget(i);
     tl[i] = scanLabOfRgb(scanChartGoal(i));
   }
-  auto meanErr = [&](const Mat3& m) {
+  const ScanCorr zero{{0, 0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0, 0}, scanSetup().corr.c0};
+  // smoothness of the correction curves: the harmonics are penalised by n^2 (dh in degrees, lk in ln units), in colour-difference units
+  constexpr double kRegDh = 0.0003, kRegLk = 0.3, kAnchor = 0.0015;
+  auto meanErr = [&](const Mat3& m, const ScanCorr& cr) {
     double sum = 0;
-    for (int i = 0; i < kScanChartN; ++i) {
-      const Vec3 a = scanLabOfRgb(scanProfiled(m, inv[i]));
+    for (int i = 0; i < nFit; ++i) {
+      const Vec3 a = scanLabOfRgb(scanProfiled(m, cr, inv[i]));
       sum += wt[i] * (de2000 ? scanDeltaE2000(a, tl[i]) : scanDeltaE76(a, tl[i]));
     }
-    double off = 0;
+    double off = 0, reg = kRegDh * cr.dh[0] * cr.dh[0] + kRegLk * cr.lk[0] * cr.lk[0];
+    for (int n = 1; n <= kScanHarm; ++n)
+      for (int q = 2 * n - 1; q <= 2 * n; ++q) reg += n * n * (kRegDh * cr.dh[q] * cr.dh[q] + kRegLk * cr.lk[q] * cr.lk[q]);
+    // outside the cyan-blue sector (Oklab hue 200..300 deg) the shared matrix is already right: a weak prior keeps the correction out of the rest of the
+    // circle, so a steep Fourier edge does not leak into the greens / cyans / reds that the ring and real photos hold
+    for (int q = 0; q < 36; ++q) {
+      const double hd = 10.0 * q;
+      if (hd >= 200.0 && hd <= 300.0) continue;
+      const double h = hd * 3.14159265358979323846 / 180.0;
+      double dh = cr.dh[0], lk = cr.lk[0];
+      for (int n = 1; n <= kScanHarm; ++n) {
+        dh += cr.dh[2 * n - 1] * std::cos(n * h) + cr.dh[2 * n] * std::sin(n * h);
+        lk += cr.lk[2 * n - 1] * std::cos(n * h) + cr.lk[2 * n] * std::sin(n * h);
+      }
+      reg += kAnchor * (dh * dh + 2500.0 * lk * lk);
+    }
     for (int j = 0; j < 3; ++j)
       for (int e = 0; e < 3; ++e)
         if (e != j) off += m[j * 3 + e] * m[j * 3 + e];
-    return sum / wsum + scanSetup().ridge * off;
+    return sum / wsum + scanSetup().ridge * off + reg;
   };
+  auto meanErrM = [&](const Mat3& m) { return meanErr(m, zero); };
   Mat3 M{1, 0, 0, 0, 1, 0, 0, 0, 1};
   for (int j = 0; j < 3; ++j) {  // start: per row least squares of the relative error, row j = (a, b, 1 - a - b)
     double A00 = 0, A01 = 0, A11 = 0, B0 = 0, B1 = 0;
@@ -406,7 +470,7 @@ Mat3 fitScanProfile(const Vec3 inv[kScanChartN], bool de2000, double* meanDe) {
     M[j * 3 + 1] = b;
     M[j * 3 + 2] = 1.0 - a - b;
   }
-  double best = meanErr(M);
+  double best = meanErrM(M);
   for (double step = 0.1; step > 1e-4; step *= 0.5)  // refine the six free entries on the colour difference itself (pattern search)
     for (int it = 0; it < 60; ++it) {
       bool moved = false;
@@ -416,7 +480,7 @@ Mat3 fitScanProfile(const Vec3 inv[kScanChartN], bool de2000, double* meanDe) {
           const int j = k / 2, e = k % 2;
           t[j * 3 + e] += sg * step;
           t[j * 3 + 2] = 1.0 - t[j * 3] - t[j * 3 + 1];
-          const double de = meanErr(t);
+          const double de = meanErrM(t);
           if (de < best - 1e-9) {
             best = de;
             M = t;
@@ -425,6 +489,71 @@ Mat3 fitScanProfile(const Vec3 inv[kScanChartN], bool de2000, double* meanDe) {
         }
       if (!moved) break;
     }
+  if (corr) {  // joint refinement of matrix (6 free entries) and correction curves (14 Fourier coefficients), same pattern search
+    const bool fixedM = mStart != nullptr;  // matrix given: only the correction is fitted
+    if (mStart) M = *mStart;
+    ScanCorr C = *corr;
+    double cur = meanErr(M, C);
+    constexpr int kP = 6 + 2 * kScanCorrN;
+    double scale[kP];
+    for (int p = 0; p < kP; ++p) scale[p] = p < 6 ? 0.02 : p < 6 + kScanCorrN ? 3.0 : 0.05;
+    auto apply = [&](Mat3& m, ScanCorr& c, int p, double d) {
+      if (p < 6) {
+        const int j = p / 2, e = p % 2;
+        m[j * 3 + e] += d;
+        m[j * 3 + 2] = 1.0 - m[j * 3] - m[j * 3 + 1];
+      } else if (p < 6 + kScanCorrN) c.dh[p - 6] += d;
+      else c.lk[p - 6 - kScanCorrN] += d;
+    };
+    auto inRange = [](const ScanCorr& c) {
+      for (int k = 0; k < kScanCorrN; ++k)
+        if (std::fabs(c.dh[k]) > 30.0 || std::fabs(c.lk[k]) > 0.8) return false;
+      return true;
+    };
+    unsigned rng = 12345u;  // deterministic random directions help where the axis search stalls on the valley of the joint problem
+    auto gauss = [&]() {
+      double u = 0;
+      for (int k = 0; k < 6; ++k) {
+        rng = rng * 1664525u + 1013904223u;
+        u += (rng >> 8) / double(1 << 24);
+      }
+      return u - 3.0;
+    };
+    for (double f = 1.0; f > 1.0 / 2048.0; f *= 0.5)
+      for (int it = 0; it < 200; ++it) {
+        bool moved = false;
+        for (int p = fixedM ? 6 : 0; p < kP; ++p)
+          for (int sg = -1; sg <= 1; sg += 2) {
+            Mat3 t = M;
+            ScanCorr c = C;
+            apply(t, c, p, sg * f * scale[p]);
+            if (!inRange(c)) continue;
+            const double e = meanErr(t, c);
+            if (e < cur - 1e-9) {
+              cur = e;
+              M = t;
+              C = c;
+              moved = true;
+            }
+          }
+        for (int r = 0; r < 400; ++r) {
+          Mat3 t = M;
+          ScanCorr c = C;
+          for (int p = fixedM ? 6 : 0; p < kP; ++p) apply(t, c, p, 0.5 * gauss() * f * scale[p]);
+          if (!inRange(c)) continue;
+          const double e = meanErr(t, c);
+          if (e < cur - 1e-9) {
+            cur = e;
+            M = t;
+            C = c;
+            moved = true;
+          }
+        }
+        if (!moved) break;
+      }
+    *corr = C;
+    best = cur;
+  }
   if (meanDe) *meanDe = best;
   return M;
 }
@@ -865,6 +994,7 @@ Vec3 FilmModel::negScanRgb(const Vec3& dp, double gain) const {
   Vec3 x = scanInvert(dp);
   for (double& v : x) v *= gain;
   Vec3 r = mul(scanM_, x);
+  scanCorrect(scanCorr_, r.data());
   scanToneRgb(r.data());
   return r;
 }
@@ -915,6 +1045,7 @@ void FilmModel::buildNegScan() {
     for (int c = 0; c < 3; ++c) scanGamma_[c] = std::max((n * sxy[c] - sx * sy[c]) / (n * sxx - sx * sx), 0.05);
   }
   scanM_ = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+  scanCorr_ = ScanCorr{{0, 0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0, 0}, 1.0};
   for (int c = 0; c < 3; ++c) scanCorrX_[c].clear(), scanCorrD_[c].clear();
   {  // neutral balance along the grey ramp: each channel's inverted value is moved onto the geometric mean of the three
     const int nr = int(std::lround(2 * kScanRampEv / 0.25)) + 1;
@@ -945,12 +1076,13 @@ void FilmModel::buildNegScan() {
     scanInv_[i] = scanInvert(develop(logExposure(exposureScaled(tgt[i], 1.0, &mD65))));
   }
   const Vec3* inv = scanInv_;
-  if (su.perStock) scanM_ = fitScanProfile(scanInv_, su.de2000, &scanFitDe_);
+  if (su.perStock) scanM_ = fitScanProfile(scanInv_, su.de2000, &scanFitDe_);  // matrix only (comparison)
   else {
     scanM_ = su.shared;
+    scanCorr_ = su.corr;
     double sum = 0;
     for (int i = 0; i < kScanChartN; ++i)
-      sum += scanDeltaE76(scanLabOfRgb(scanProfiled(scanM_, inv[i])), scanLabOfRgb(scanChartGoal(i)));
+      sum += scanDeltaE76(scanLabOfRgb(scanProfiled(scanM_, scanCorr_, inv[i])), scanLabOfRgb(scanChartGoal(i)));
     scanFitDe_ = sum / kScanChartN;
   }
   if (const char* dbg = std::getenv("DAPPLE_FILM_SCAN_DEBUG"); dbg && dbg[0] == '2')

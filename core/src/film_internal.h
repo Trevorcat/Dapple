@@ -207,6 +207,15 @@ std::shared_ptr<RawLut> bakeRawLut(const FilmStock& film, const UpsampleTable& u
 
 // Lab scanner of a colour negative with no print (film_model.cpp, docs/engine/pipeline-architecture.md section 18.x). The setup holds the
 // shipped constants; tests may change it to compare candidates (not thread safe, single threaded test code only).
+// Hue-sectored correction of the scanner profile: in Oklab of the matrix output (linear sRGB primaries) the hue is rotated by dh(h) degrees and the
+// chroma scaled by exp(lk(h)); both are periodic Fourier series (harmonics 0..4: a0, a1, b1, ... a4, b4) of the Oklab hue h, ramped in by
+// w = c^2 / (c^2 + c0^2) with c = chroma / lightness (exposure independent; greys stay exactly grey), lightness unchanged.
+constexpr int kScanHarm = 4, kScanCorrN = 2 * kScanHarm + 1;  // harmonics 1..4: cos / sin pairs after the mean
+struct ScanCorr {
+  double dh[kScanCorrN];  // degrees
+  double lk[kScanCorrN];  // ln of the chroma scale
+  double c0;
+};
 struct ScanSetup {
   double centreNm[3];
   double sigmaNm;
@@ -216,17 +225,20 @@ struct ScanSetup {
   double memoryWeight;  // weight of the skin / sky / foliage patches (and their pastel mixes) in the profile fit
   double ridge;         // penalty on the off-diagonal entries of the profile (keeps the unmixing gentle, in colour-difference units per unit squared)
   Mat3 shared;    // the shared lab profile: one matrix for every colour negative
+  ScanCorr corr;  // ... and its hue-sectored correction (after the matrix)
 };
 ScanSetup& scanSetup();
-constexpr int kScanChartN = 60;  // 24 ColorChecker patches + 18 chromatic ones at half saturation + the same 18 as light tints (skies, pastel colours of real photos)
-Vec3 scanChartTarget(int i);                        // linear sRGB of training patch i (0..23 the chart, 24..41 chart patch i-24 mixed 50 % with its own grey, 42..59 chart patch i-42 mixed 50 % with light grey)
+constexpr int kScanChartN = 114;  // 24 ColorChecker patches + 18 chromatic ones at half saturation + the same 18 as light tints (skies, pastel colours of real photos) + 54 cyan-blue (Lab hues 170..290 deg, 3 lightnesses, 2 chromas)
+Vec3 scanChartTarget(int i);                        // linear sRGB of training patch i (0..23 the chart, 24..41 chart patch i-24 mixed 50 % with its own grey, 42..59 chart patch i-42 mixed 50 % with light grey, 60..113 cyan-blue)
 Vec3 scanChartGoal(int i);                          // what the scanner should deliver: the patch with the scanner tone curve on its luminance
-Vec3 scanProfiled(const Mat3& m, const Vec3& inv);  // tone(m * inv): scanner output (linear) for inverted values inv
+Vec3 scanProfiled(const Mat3& m, const ScanCorr& cr, const Vec3& inv);  // tone(correct(m * inv)): scanner output (linear) for inverted values inv
+void scanCorrect(const ScanCorr& cr, double r[3]);  // the hue-sectored correction on linear scanner RGB (Oklab hue / chroma, lightness kept, grey exact)
 Vec3 scanLabOfRgb(const Vec3& linRgb);              // CIELAB (D65 white) of a linear sRGB colour
 double scanDeltaE76(const Vec3& a, const Vec3& b);  // Lab, Lab
 double scanDeltaE2000(const Vec3& a, const Vec3& b);
 // Matrix with row sums 1 that maps the inverted chart values onto the chart (least squares start, pattern search on the colour difference).
-Mat3 fitScanProfile(const Vec3 inv[kScanChartN], bool de2000, double* meanDe = nullptr);
+// With corr != nullptr the hue-sectored correction is fitted jointly with the matrix (starting from *corr). mStart != nullptr holds the matrix at *mStart and fits the correction only; nFit limits the fit to the first nFit training patches.
+Mat3 fitScanProfile(const Vec3 inv[kScanChartN], bool de2000, double* meanDe = nullptr, ScanCorr* corr = nullptr, const Mat3* mStart = nullptr, int nFit = kScanChartN);
 
 // Double precision model. Owns everything derived from (stocks, non-spatial params).
 class FilmModel {
@@ -345,6 +357,7 @@ class FilmModel {
   Vec3 scanBase_{}, scanGamma_{}, scanGrey_{};  // clear-film density, mid-scale slope (density per log10 exposure), 18 % grey density
   std::vector<double> scanCorrX_[3], scanCorrD_[3];  // grey-ramp balance: ln(inverted value) -> ln correction
   Mat3 scanM_{};
+  ScanCorr scanCorr_{};
   Vec3 scanInv_[kScanChartN]{};
   double scanFitDe_ = 0;
   void buildNegScan();
@@ -359,6 +372,7 @@ class FilmModel {
   double scanFitDeltaE() const { return scanFitDe_; }
   const Vec3* scanChartInverted() const { return scanInv_; }  // the chart through exposure, develop, scan, inversion (before the profile)
   Mat3 scanProfile() const { return scanM_; }
+  ScanCorr scanCorrection() const { return scanCorr_; }
 };
 
 }  // namespace dapple::film::detail

@@ -28,6 +28,7 @@
 #include "engine/graph/node.h"
 #include "engine/graph/params.h"
 #include "engine/graph/types.h"
+#include "dapple/film_fit.h"
 
 namespace dapple::film { class FilmLibrary; struct FilmStock; }
 
@@ -73,7 +74,9 @@ struct FilmResolved {
   std::uint8_t clampOut = 0;     // GPU: the frame is followed by a pure clamp (strength 1, no display stages, no vignette): the last film pass may clamp itself
   std::uint8_t scan = 0;         // no paper: scan the developed film
   std::uint8_t displayRef = 0;   // the source is display-referred (JPEG / PNG / HEIC): film_kernels.h DisplayInverse in front of the input matrix
+  std::uint8_t fitGpu = 0;       // GPU: the film input comes from film_src with the scene range fit packed in its alpha (dapple/film_fit.h; film_point.comp unpacks it)
   FilmFx fx;                     // highlight boost / enlarger diffusion filter (not part of the edit schema: tests, CLI, renderer entry)
+  dapple::film::FitHook fit;      // CPU: the scene range fit fused into the log exposure (null: none); not part of any plan or table key
 };
 static_assert(sizeof(FilmResolved) <= 256);
 
@@ -161,6 +164,7 @@ struct FilmFrameArgs {
   int fullLongEdge = 0;            // scale-aware grain: long edge of the full-resolution render (0 = none)
   std::uint32_t frameIndex = 0;
   bool displayRef = false;         // display-referred source: the inverse camera rendering in front of the film (film_kernels.h)
+  dapple::film::FitHook fit;      // CPU: the scene range fit fused into the log exposure (dapple/film_fit.h); the context must outlive the render
 };
 bool filmFrameResolved(const FilmFrameArgs& a, FilmResolved& out);
 

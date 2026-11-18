@@ -170,6 +170,12 @@ vec3 tetra(vec3 d) {
   return p0 * (1.0 - fs[0]) + p1 * (fs[0] - fs[1]) + p2 * (fs[1] - fs[2]) + p3 * fs[2];
 }
 
+// The scene range fit on the log10 exposure (dapple/film_fit.h): x' = x + ds (x - w.x - k) + dl; (dl, ds) unpacked from the alpha of the film input (film_src.comp)
+vec3 fitApply(vec3 x, float pk) {
+  const vec2 t = unpackHalf2x16(floatBitsToUint(pk) ^ 0x40000000u);  // (dl, ds)
+  const float mx = dot(vec3(u.m0.w, u.m1.w, u.m2.w), x);  // weights of the neutral axis (the w components of the input matrix columns)
+  return x + (x - vec3(mx) - vec3(u.dq0.w, u.dq1.w, u.dq2.w)) * t.y + t.x;  // neutral offsets: the w components of the DIR matrix columns
+}
 vec3 qOf(ivec2 p) { return pxQ(pxCurves(0, pxLogE(texelFetch(uSrc, p, 0).rgb))); }
 
 void main() {
@@ -190,10 +196,16 @@ void main() {
     imageStore(uOut, p, h16v(vec4(qOf(p), 1.0)));
     return;
   }
-  const vec3 s = texelFetch(uSrc, p + u.lutN.yz + u.org.xy, 0).rgb;
+  const vec4 s4 = texelFetch(uSrc, p + u.lutN.yz + u.org.xy, 0);
+  const vec3 s = s4.rgb;
+  const bool fitIn = u.dq3.w > 0.5 && (MODE == 0 || MODE == 3);
   vec3 o;
   if (MODE == 0) {
     o = pxExposure(s);
+    if (fitIn) {  // the fitted linear exposure 10^x' (the CPU: film_kernels_impl.inc exposure), pixels without a term keep e
+      const vec3 xf = fitApply(pxLogE(o), s4.a);
+      if (s4.a != uintBitsToFloat(0x40000000u)) o = max(exp2(3.32192809 * xf) - 1e-10, vec3(0.0));
+    }
   } else if (MODE == 1) {
     const vec3 x = pxLogE(s);
     const vec3 q = HAS_Q ? texelFetch(uAux, p + u.org.xy, 0).rgb : pxQ(pxCurves(0, x));
@@ -223,7 +235,8 @@ void main() {
     if (u.src.z != 0) o += (texelFetch(uField, p + u.src.xy, 0).r * 0.01 - u.misc.w) * vec3(u.dmin.w, u.dscale.w, u.dsub.w);
 #endif
   } else {
-    const vec3 x = pxLogE(pxExposure(s));
+    vec3 x = pxLogE(pxExposure(s));
+    if (fitIn) x = fitApply(x, s4.a);
     const vec3 d1 = pxCurves(0, x);
     const vec3 q = pxQ(d1);
     o = tetra(pxCurves(6 * u.dim.w, x - q));

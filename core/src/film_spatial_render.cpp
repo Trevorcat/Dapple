@@ -178,7 +178,7 @@ void renderSpatial(const SpatialRenderArgs& a, const ImageF& in, ImageF& out, Sp
       [&](int y) {
         thread_local std::vector<float> row;
         if (int(row.size()) < 3 * W) row.resize(std::size_t(3) * W);
-        ks.exposure(view, in.row(y), row.data(), W, a.scale);
+        ks.exposure(view, in.row(y), row.data(), W, a.scale, std::size_t(y) * std::size_t(W));
         deinterleave(row.data(), cur[0].row(y), cur[1].row(y), cur[2].row(y), W);
         if (pl.boost) {
           float m = 0.f;

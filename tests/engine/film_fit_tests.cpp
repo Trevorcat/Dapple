@@ -15,6 +15,9 @@
 #include "dapple/film.h"
 #include "dapple/film_match.h"
 #include "film_match_render.h"
+#include "engine/nodes/film/film_node_internal.h"
+#include "engine/nodes/film/film_nodes.h"
+#include "film_kernels.h"
 #include "hdr_field.h"
 
 using namespace dapple;
@@ -244,6 +247,214 @@ int main() {
           }
           const double ns2 = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t1).count() / (double(reps) * N);
           std::printf("applyRow (one v per row): %.1f ns/pixel (one thread)\n", ns2);
+        }
+      }
+    }
+  }
+  {  // 4. the film-fused fit (dapple/film_fit.h): the table form against its scalar twins, and the kernels against the formula
+    namespace ef = engine::filmnode;
+    namespace fd = film::detail;
+    {  // 4a. fitTermsRow against fitTermsRef (same table, scalar) and fitTermsExact (gainEv, no table); untouched pixels are exactly (0, 0)
+      const int W = 128, H = 96;
+      std::vector<float> lum(std::size_t(W) * H);
+      unsigned s = 777u;
+      auto rnd = [&s]() {
+        s = s * 1664525u + 1013904223u;
+        return float(s >> 8) / float(1u << 24);
+      };
+      for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x)
+          lum[std::size_t(y) * W + x] = std::exp2(-3.f + 4.f * std::sin(0.07f * float(x)) * std::cos(0.09f * float(y)) + 2.f * (rnd() - 0.5f) - 2.f * float(x > W / 2));
+      const auto field = hdr::buildField(lum, W, H);
+      CHECK(field != nullptr, "no field (fused fit)");
+      if (field) {
+        struct Case {
+          float ev, ls, hp, yn = 0.002f, yclip = 1.f;
+        };
+        const Case cases[] = {{0.f, 0.f, 0.6f}, {1.2f, 0.7f, 0.f}, {-0.8f, 0.5f, 0.9f}, {0.3f, 1.1f, 1.4f}, {0.f, 0.f, 0.f}, {0.6f, 0.9f, 0.7f, 0.01f, 2.5f}, {-1.f, 0.4f, 0.3f, 0.0004f, 0.6f}};
+        const int N = 4096;
+        const float gain[3] = {1.9f, 1.f, 1.4f};
+        for (const Case& cs : cases) {
+          HdrParams p;
+          p.ev = cs.ev, p.key = field->key0 + cs.ev, p.lo = field->lo0 + cs.ev, p.hi = field->hi0 + cs.ev, p.ls = cs.ls, p.hp = cs.hp;
+          p.yn = cs.yn, p.yclip = cs.yclip;
+          const hdr::HdrRowConsts kf = hdr::HdrRowConsts::make(*field, p, true);
+          std::vector<float> u(N), v(N), in(std::size_t(N) * 3), dl(N), ds(N), dl2(N), ds2(N);
+          for (int i = 0; i < N; ++i) {
+            u[i] = rnd(), v[i] = rnd();
+            const float Y = std::exp2(std::log2(1e-5f) + rnd() * (std::log2(30.f) - std::log2(1e-5f)));
+            for (int c = 0; c < 3; ++c) in[std::size_t(i) * 3 + c] = Y * std::exp2(2.f * (rnd() - 0.5f) * (i % 3 == 0 ? 3.f : 1.f));
+          }
+          hdr::fitTermsRow(*field, kf, u.data(), v.data(), in.data(), gain, dl.data(), ds.data(), N);
+          // one v per row, blocks of 256 sharing a scratch
+          std::vector<float> vc(N, 0.37f), dlr(N), dsr(N);
+          hdr::RowScratch scr;
+          for (int i0 = 0; i0 < N; i0 += 256)
+            hdr::fitTermsRow(*field, kf, u.data() + i0, vc.data() + i0, in.data() + 3 * std::size_t(i0), gain, dlr.data() + i0, dsr.data() + i0, 256, &scr);
+          double wRef = 0, wEx = 0, wExS = 0, wRef1 = 0;
+          int exactN = 0, exactBad = 0;
+          for (int i = 0; i < N; ++i) {
+            const float* r = &in[std::size_t(i) * 3];
+            const float Yq = hdr::kLumR * std::max(0.f, r[0] * gain[0]) + hdr::kLumG * std::max(0.f, r[1] * gain[1]) + hdr::kLumB * std::max(0.f, r[2] * gain[2]);
+            const float bq = hdr::sliceBase(*field, u[i], v[i], std::log2(std::max(Yq * std::exp2(-p.ev), hdr::kFloor))) + p.ev;
+            const bool skip = std::fabs(bq - p.hi) < 5e-3f || std::fabs(bq - p.lo) < 5e-3f;  // the detail slope jumps at lo and hi
+            float rl, rs, el, es;
+            hdr::fitTermsRef(*field, kf, u[i], v[i], r, gain, &rl, &rs);
+            hdr::fitTermsExact(*field, p, u[i], v[i], r, gain, &el, &es);
+            if (!skip) {
+              wRef = std::max(wRef, double(std::max(std::fabs(dl[i] - rl), std::fabs(ds[i] - rs))));
+              wEx = std::max(wEx, double(std::fabs(dl[i] - el))), wExS = std::max(wExS, double(std::fabs(ds[i] - es)));
+            }
+            float rl1, rs1;
+            hdr::fitTermsRef(*field, kf, u[i], 0.37f, r, gain, &rl1, &rs1);
+            if (!skip) wRef1 = std::max(wRef1, double(std::max(std::fabs(dlr[i] - rl1), std::fabs(dsr[i] - rs1))));
+            if (el == 0.f && es == 0.f && !skip && bq < std::min(p.lo, std::log2(p.yn)) - 0.2f) {  // well inside the region the fit leaves alone (a pixel next to a touched cell interpolates a little)
+              ++exactN;
+              exactBad += (dl[i] != 0.f || ds[i] != 0.f);
+            }
+          }
+          CHECK(wRef <= 2e-4, "fitTermsRow vs its scalar reference (ev %.1f ls %.1f hp %.1f): worst %.2e", cs.ev, cs.ls, cs.hp, wRef);
+          CHECK(wRef1 <= 2e-4, "fitTermsRow (one v per row) vs its scalar reference (ev %.1f ls %.1f hp %.1f): worst %.2e", cs.ev, cs.ls, cs.hp, wRef1);
+          CHECK(wEx <= 6e-3 && wExS <= 6e-3, "fitTermsRow vs the exact gain (ev %.1f ls %.1f hp %.1f): worst dl %.2e ds %.2e", cs.ev, cs.ls, cs.hp, wEx, wExS);
+          CHECK(exactBad == 0, "fitTermsRow: %d of %d untouched pixels do not give exactly (0, 0)", exactBad, exactN);
+          std::printf("fitTermsRow ev %.1f ls %.1f hp %.1f: vs scalar %.2e (one v %.2e), vs exact %.2e, untouched %d\n", cs.ev, cs.ls, cs.hp, wRef, wRef1, wEx, exactN);
+          if (cs.hp > 0.5f && cs.ls > 0.f) {  // speed (informational)
+            const int reps = 400;
+            const auto t1 = std::chrono::steady_clock::now();
+            for (int r = 0; r < reps; ++r) {
+              hdr::RowScratch sc2;
+              for (int i0 = 0; i0 < N; i0 += 256) hdr::fitTermsRow(*field, kf, u.data() + i0, vc.data() + i0, in.data() + 3 * std::size_t(i0), gain, dl2.data() + i0, ds2.data() + i0, 256, &sc2);
+            }
+            std::printf("fitTermsRow (one v per row): %.1f ns/pixel (one thread)\n", std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t1).count() / (double(reps) * N));
+          }
+        }
+      }
+    }
+    {  // 4b. the kernels: exposure() / block() with a fit hook against the formula x' = x + ds (x - w.x - kc) + dl; (0, 0) bit-exact; neutral stays neutral
+      const auto lib = film::defaultLibrary();
+      CHECK(lib != nullptr, "no film library");
+      const int N = 1536;
+      ef::FilmFrameArgs a;
+      a.lib = lib.get();
+      a.stock = "kodak_portra_400";
+      a.paper = "none";
+      a.gain[0] = 1.3f, a.gain[1] = 1.f, a.gain[2] = 0.8f;
+      a.w = N, a.h = 1, a.quality = 0;
+      ef::FilmResolved r;
+      ef::FilmTablesHandle tb;
+      if (lib && ef::filmFrameResolved(a, r) && ef::tablesFor(r, tb)) {
+        unsigned s = 99u;
+        auto rnd = [&s]() {
+          s = s * 1664525u + 1013904223u;
+          return float(s >> 8) / float(1u << 24);
+        };
+        struct Terms {
+          std::vector<float> dl, ds;
+        } terms;
+        terms.dl.resize(N), terms.ds.resize(N);
+        std::vector<float> in(std::size_t(N) * 3);
+        for (int i = 0; i < N; ++i) {
+          const float Y = std::exp2(-9.f + 11.f * rnd());
+          for (int c = 0; c < 3; ++c) in[std::size_t(i) * 3 + c] = Y * std::exp2(2.f * (rnd() - 0.5f) * (i % 4 == 0 ? 2.5f : 0.8f));
+          const bool none = i % 5 == 0;  // pixels the fit does not touch
+          terms.dl[i] = none ? 0.f : 0.5f * (rnd() - 0.5f);
+          terms.ds[i] = none ? 0.f : -0.6f * rnd();
+        }
+        const dapple::film::FitHook hook{&terms, [](const void* ctx, std::size_t p0, const float*, int n, float* dl, float* ds) {
+                                           const Terms& t = *static_cast<const Terms*>(ctx);
+                                           for (int i = 0; i < n; ++i) dl[i] = t.dl[p0 + std::size_t(i)], ds[i] = t.ds[p0 + std::size_t(i)];
+                                         }};
+        float mi0[12], mi1[12];
+        fd::FitView fv;
+        const fd::KView vNo = ef::viewOf(tb.raw.get(), tb.curves.get(), tb.print.get(), r.gain, mi0);
+        const fd::KView vFit = ef::viewOf(tb.raw.get(), tb.curves.get(), tb.print.get(), r.gain, mi1, false, &hook, &fv);
+        CHECK(vFit.fit != nullptr, "no fit view");
+        CHECK(std::fabs(fv.w[0] + fv.w[1] + fv.w[2] - 1.f) < 1e-5f, "neutral weights sum %.6f", fv.w[0] + fv.w[1] + fv.w[2]);
+        std::printf("fit neutral: w %.3f %.3f %.3f  kc %.3f %.3f %.3f\n", fv.w[0], fv.w[1], fv.w[2], fv.kc[0], fv.kc[1], fv.kc[2]);
+        std::vector<const fd::KernelSet*> sets{&fd::selectKernels()};
+        if (sets[0] != &fd::kBase) sets.push_back(&fd::kBase);
+        for (const fd::KernelSet* ks : sets) {
+          std::vector<float> e0(std::size_t(N) * 3), e1(std::size_t(N) * 3), o0(std::size_t(N) * 3), o1(std::size_t(N) * 3);
+          ks->exposure(vNo, in.data(), e0.data(), N, 1.f, 0);
+          ks->exposure(vFit, in.data(), e1.data(), N, 1.f, 0);
+          double worst = 0;
+          int bad = 0, touched = 0;
+          for (int i = 0; i < N; ++i) {
+            if (terms.dl[i] == 0.f && terms.ds[i] == 0.f) {
+              for (int c = 0; c < 3; ++c) bad += e1[std::size_t(i) * 3 + c] != e0[std::size_t(i) * 3 + c];
+              continue;
+            }
+            ++touched;
+            double x[3], mx = 0;
+            for (int c = 0; c < 3; ++c) x[c] = std::log10(std::max(double(e0[std::size_t(i) * 3 + c]), 0.0) + 1e-10), mx += double(fv.w[c]) * x[c];
+            for (int c = 0; c < 3; ++c) {
+              const double xp = x[c] + double(terms.ds[i]) * (x[c] - mx - double(fv.kc[c])) + double(terms.dl[i]);
+              const double want = std::pow(10.0, xp) - 1e-10, got = e1[std::size_t(i) * 3 + c];
+              if (want > 1e-7) worst = std::max(worst, std::fabs(got - want) / want);
+            }
+          }
+          CHECK(bad == 0, "%s: exposure with a fit changed %d channels of untouched pixels", ks->name, bad);
+          CHECK(worst <= 1e-3, "%s: exposure with a fit vs the formula: worst relative difference %.2e", ks->name, worst);
+          std::printf("kernels %s: exposure+fit vs formula worst %.2e (%d touched pixels), untouched bit-exact\n", ks->name, worst, touched);
+          // block: the fit on the log exposure; untouched pixels equal the fit-off output bit for bit; a pure gain (ds = 0) equals the scaled input
+          ks->block(vNo, in.data(), o0.data(), N, 1.f, 0);
+          ks->block(vFit, in.data(), o1.data(), N, 1.f, 0);
+          int bad2 = 0;
+          for (int i = 0; i < N; ++i)
+            if (terms.dl[i] == 0.f && terms.ds[i] == 0.f)
+              for (int c = 0; c < 3; ++c) bad2 += o1[std::size_t(i) * 3 + c] != o0[std::size_t(i) * 3 + c];
+          CHECK(bad2 == 0, "%s: block with a fit changed %d channels of untouched pixels", ks->name, bad2);
+          Terms gt;
+          gt.dl.resize(N), gt.ds.assign(N, 0.f);
+          std::vector<float> scaled = in;
+          for (int i = 0; i < N; ++i) {
+            gt.dl[i] = 0.4f * (rnd() - 0.5f);
+            const float g = std::pow(10.f, gt.dl[i]);
+            for (int c = 0; c < 3; ++c) scaled[std::size_t(i) * 3 + c] *= g;
+          }
+          const dapple::film::FitHook hg{&gt, hook.terms};
+          fd::FitView fvg;
+          float mi2[12];
+          const fd::KView vG = ef::viewOf(tb.raw.get(), tb.curves.get(), tb.print.get(), r.gain, mi2, false, &hg, &fvg);
+          std::vector<float> o2(std::size_t(N) * 3), o3(std::size_t(N) * 3);
+          ks->block(vG, in.data(), o2.data(), N, 1.f, 0);
+          ks->block(vNo, scaled.data(), o3.data(), N, 1.f, 0);
+          double wd = 0;
+          for (std::size_t i = 0; i < o2.size(); ++i) wd = std::max(wd, double(std::fabs(o2[i] - o3[i])));
+          CHECK(wd <= 2e-3, "%s: block with a pure gain term vs the scaled input: worst %.2e", ks->name, wd);
+          std::printf("kernels %s: block untouched bit-exact; pure gain vs scaled input worst %.2e\n", ks->name, wd);
+          {  // speed (informational): block with and without the fit, one thread (the terms are zeros: this is the cost of the fused application itself)
+            Terms zt;
+            zt.dl.assign(N, 0.f), zt.ds.assign(N, 0.f);
+            const dapple::film::FitHook hz{&zt, hook.terms};
+            fd::FitView fvz;
+            float mi4[12];
+            const fd::KView vZ = ef::viewOf(tb.raw.get(), tb.curves.get(), tb.print.get(), r.gain, mi4, false, &hz, &fvz);
+            const int reps = 300;
+            double ms[2];
+            for (int k2 = 0; k2 < 2; ++k2) {
+              const auto t0 = std::chrono::steady_clock::now();
+              for (int rr = 0; rr < reps; ++rr) ks->block(k2 ? vZ : vNo, in.data(), o0.data(), N, 1.f, 0);
+              ms[k2] = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count() / (double(reps) * N);
+            }
+            std::printf("kernels %s: block %.1f ns/pixel without the fit, %.1f with a zero-term fit (one thread)\n", ks->name, ms[0], ms[1]);
+          }
+        }
+        {  // a neutral stays neutral: gained rgb (1, 1, 1) is the film's neutral
+          const float neu[3] = {1.f / r.gain[0], 1.f / r.gain[1], 1.f / r.gain[2]};
+          Terms nt;
+          nt.dl.assign(1, 0.f), nt.ds.assign(1, -0.5f);
+          const dapple::film::FitHook hn{&nt, hook.terms};
+          fd::FitView fvn;
+          float mi3[12];
+          const fd::KView vN = ef::viewOf(tb.raw.get(), tb.curves.get(), tb.print.get(), r.gain, mi3, false, &hn, &fvn);
+          float en0[3], en1[3];
+          fd::selectKernels().exposure(vNo, neu, en0, 1, 1.f, 0);
+          fd::selectKernels().exposure(vN, neu, en1, 1, 1.f, 0);
+          double wn = 0;
+          for (int c = 0; c < 3; ++c) wn = std::max(wn, std::fabs(double(en1[c]) - en0[c]) / en0[c]);
+          CHECK(wn <= 2e-4, "a neutral moved under a chroma scale: relative %.2e", wn);
+          std::printf("neutral under ds = -0.5: relative change %.2e\n", wn);
         }
       }
     }

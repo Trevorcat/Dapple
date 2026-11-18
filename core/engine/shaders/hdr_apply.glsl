@@ -1,4 +1,4 @@
-// The single-image HDR gain of one pixel: twin of hdr::apply / hdr::gainEv (core/src/hdr_field.cpp), line by line the same as the copy in point.comp.
+// The single-image HDR gain terms of one pixel: twin of hdr::gainEv (core/src/hdr_field.cpp), line by line the same as the copy in point.comp.
 // Included by film_src.comp (the scene range fit in front of the film, point::filmFitBind). The includer declares the uniform block `u` with
 //   vec4 h0;  strength, exposure EV, key EV, noise floor
 //   vec4 h1;  clip luminance, grid w, h, bins
@@ -14,7 +14,9 @@ vec2 hdrCell(int x, int y, int z) {
   const int i = ((z * gh + y) * gw + x) * 2;
   return vec2(HDR_AT(i), HDR_AT(i + 1));
 }
-vec3 hdrApply(vec3 v, vec2 uv) {
+// Film-fused form (hdr::fitTermsRow, dapple/film_fit.h): (log10 g, chroma scale - 1) of the gained pixel `v` (>= 0) at source position uv. The chroma step runs on the film's
+// log exposure in film_point.comp (fitApply); the gain is exact here (the CPU reads it from a table: bilinear in (L, b)).
+vec2 hdrFitTerms(vec3 v, vec2 uv) {
   const float Y = dot(v, vec3(0.2880402, 0.7118741, 0.0000857));
   const float ev = u.h0.y, key = u.h0.z, yn = u.h0.w, lo = u.h2.z, hi = u.h2.w, ls = u.h3.x, hp = u.h3.y;
   const float lc0 = log2(max(Y * exp2(-ev), 1.2e-4));
@@ -53,15 +55,11 @@ vec3 hdrApply(vec3 v, vec2 uv) {
   }
   const float kc = min(0.5 * (1.0 / max(sl, 0.4) - 1.0), 0.35);
   const float det = clamp(L - b, -1.5, 1.5) * kc * hdrSmooth(lyn + 3.0, lyn + 7.0, b);
-  const float g = exp2(gl + det);
-  if (Y <= 1e-9) return v * g;
-  float sc = 1.0;
-  if (g < 1.0) sc = pow(g, 0.4 / 3.0);
-  else if (g > 1.0) sc = 1.0 + (hdrSmooth(0.5 * yn, 12.0 * yn, Y) - 1.0) * min((g - 1.0) * 2.0, 1.0);
-  const float Yg = g * Y;
-  const float m = pow(Yg, 1.0 / 3.0), m0 = pow(Y, 1.0 / 3.0), cg = pow(g, 1.0 / 3.0);
-  vec3 o = max(vec3(m) + (pow(max(v, vec3(0.0)), vec3(1.0 / 3.0)) - vec3(m0)) * sc * cg, vec3(0.0));
-  o = o * o * o;
-  const float lum = dot(o, vec3(0.2880402, 0.7118741, 0.0000857));
-  return o * (lum > 1e-12 ? Yg / lum : 0.0);
+  const float gE = gl + det;
+  const float g = exp2(gE);
+  float sc = 0.0;
+  if (Y <= 1e-9) sc = 0.0;
+  else if (g < 1.0) sc = exp2(gE * (0.4 / 3.0)) - 1.0;
+  else if (g > 1.0) sc = (hdrSmooth(0.5 * yn, 12.0 * yn, Y) - 1.0) * min((g - 1.0) * 2.0, 1.0);
+  return vec2(gE * 0.30102999566, sc);
 }

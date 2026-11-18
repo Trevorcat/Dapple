@@ -388,6 +388,7 @@ bool Executor::filmResolve(const GpuRun& in, filmnode::FilmResolved& r) {
       r = fb;
     }
   }
+  r.fitGpu = in.frame.filmFit.active() ? 1 : 0;  // the film input (film_src) carries the packed scene range fit terms in its alpha
   std::string why;
   if (!filmnode::filmGpuSupported(r, why)) return fail(GpuReason::FilmEffect, why);
   return true;

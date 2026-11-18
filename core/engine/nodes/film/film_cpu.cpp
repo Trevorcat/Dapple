@@ -153,7 +153,8 @@ Status runExposure(const CpuCtx& c, const void* res, std::span<const ImageView> 
   if (!pd->error.empty()) return Status::Unsupported;  // (highlight boost needs the global maximum: it runs in FilmBlurExposure)
   const RawTable* raw = payloadAs<RawTable>(c.tables[0]);
   float mi[12];
-  const fd::KView view = viewOf(raw, nullptr, nullptr, r.gain, mi, r.displayRef);
+  fd::FitView fv;
+  const fd::KView view = viewOf(raw, nullptr, nullptr, r.gain, mi, r.displayRef, &r.fit, &fv);
   const fd::KernelSet& ks = fd::selectKernels();
   const ImageView &src = in[0], &E = out[0];
   const Rect o = rectOf(E);
@@ -163,7 +164,7 @@ Status runExposure(const CpuCtx& c, const void* res, std::span<const ImageView> 
   if (int(row.size()) < 3 * n) row.resize(std::size_t(3) * n);
   const float scale = 1.f;  // 2^(camera exposure compensation (0) + auto exposure (off)): the user's gain is in r.gain
   for (int y = o.y0; y < o.y1; ++y) {
-    ks.exposure(view, packedRow(src, y, o.x0), row.data(), n, scale);
+    ks.exposure(view, packedRow(src, y, o.x0), row.data(), n, scale, std::size_t(y) * std::size_t(r.w) + std::size_t(o.x0));
     deinterleave(row.data(), planeRow(E, 0, y, o.x0), planeRow(E, 1, y, o.x0), planeRow(E, 2, y, o.x0), n);
   }
   return Status::Ok;

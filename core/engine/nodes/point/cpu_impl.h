@@ -74,7 +74,7 @@ struct CpuFrame::Impl {
         const engine::point::Hdr& h = b.filmFit;
         filmFitP.s = h.s, filmFitP.ev = h.ev, filmFitP.key = h.key, filmFitP.yn = h.yn, filmFitP.yclip = h.yclip;
         filmFitP.lo = h.lo, filmFitP.hi = h.hi, filmFitP.ls = h.ls, filmFitP.hp = h.hp;
-        filmFitK = hdr::HdrRowConsts::make(*h.field, filmFitP);
+        filmFitK = hdr::HdrRowConsts::make(*h.field, filmFitP, true);  // the film-fused fit: the table of {log2 g, chroma term}
       }
     }
     local = engine::localadj::bind(r.p, source, opt.spatial == SpatialQuality::Interactive);
@@ -113,7 +113,47 @@ struct CpuFrame::Impl {
 
   // Row forms of the two above: n pixels from output column x0 of row y, in place (hdr::applyRow, the vectorised twin of hdr::apply).
   void hdrRow(int x0, int n, int y, float* px) const { fitRow(*b.hdr.field, hdrK, nullptr, x0, n, y, px); }
-  void filmFitRow(int x0, int n, int y, float* px, const float g[3]) const { fitRow(*b.filmFit.field, filmFitK, g, x0, n, y, px); }
+  // The film-fused fit (dapple/film_fit.h): per pixel (log10 g, chroma scale - 1) of n film input pixels (pre-gain rgb, gained by `g` for the fit) from output column
+  // x0 of row y. The film applies them on its log exposure; nothing is written to the input.
+  void filmFitTerms(int x0, int n, int y, const float* rgb, const float g[3], float* dl, float* ds) const {
+    constexpr int kBlk = 256;
+    thread_local hdr::RowScratch scr;  // one row: the grid profile of its v is built once for all the blocks of the row
+    float u[kBlk], v[kBlk];
+    for (int i0 = 0; i0 < n; i0 += kBlk) {
+      const int m = std::min(kBlk, n - i0);
+      if (!b.geo.useGeo) {
+        const float vv = (float(y) + 0.5f) / float(in.height), iw = 1.f / float(in.width);
+        for (int i = 0; i < m; ++i) u[i] = (float(x0 + i0 + i) + 0.5f) * iw, v[i] = vv;
+      } else {
+        for (int i = 0; i < m; ++i) srcUV(x0 + i0 + i, y, u[i], v[i]);
+      }
+      hdr::fitTermsRow(*b.filmFit.field, filmFitK, u, v, rgb + 3 * std::size_t(i0), g, dl + i0, ds + i0, m, &scr);
+    }
+  }
+  struct FitCtx {
+    const void* impl = nullptr;
+    float g[3] = {1, 1, 1};
+    int w = 1;
+  };
+  mutable FitCtx filmFitCtx;
+  static void filmFitThunk(const void* c, std::size_t p0, const float* rgb, int n, float* dl, float* ds) {
+    const FitCtx& f = *static_cast<const FitCtx*>(c);
+    const Impl& m = *static_cast<const Impl*>(f.impl);
+    const std::size_t W = std::size_t(f.w);
+    for (int done = 0; done < n;) {  // a run of pixels may span rows (row bands): one call per row piece
+      const std::size_t p = p0 + std::size_t(done);
+      const int y = int(p / W), x = int(p % W);
+      const int cnt = int(std::min<std::size_t>(std::size_t(n - done), W - std::size_t(x)));
+      m.filmFitTerms(x, cnt, y, rgb + 3 * std::size_t(done), f.g, dl + done, ds + done);
+      done += cnt;
+    }
+  }
+  // The hook of the film kernels for a frame `w` pixels wide whose input is gained by g (null hook: no fit).
+  dapple::film::FitHook filmFitHook(const float g[3], int w) const {
+    if (!filmFitOn()) return {};
+    filmFitCtx.impl = this, filmFitCtx.g[0] = g[0], filmFitCtx.g[1] = g[1], filmFitCtx.g[2] = g[2], filmFitCtx.w = w;
+    return {&filmFitCtx, &filmFitThunk};
+  }
   void fitRow(const HdrField& fld, const hdr::HdrRowConsts& k, const float* gain, int x0, int n, int y, float* px) const {
     constexpr int kBlk = 256;
     thread_local hdr::RowScratch scr;  // one row: the grid profile of its v is built once for all blocks (per thread: no allocation per row)

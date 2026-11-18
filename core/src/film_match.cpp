@@ -374,6 +374,10 @@ float chooseFilmEv(const film::FilmStock* stock, const SceneStats& st, const Fil
   return ev;
 }
 
+// Travel of the print / scan exposure (stops each way). A negative scanned directly keeps ratios and no longer clips per channel, so a bright frame at film_shoot +1 needs
+// a longer scan travel than a print does (the paper clips; the scan keeps adding detail to the highlights).
+constexpr float kScanMaxEv = 6.f;  // solved scan EVs on the 8 acceptance scenes at film_shoot +-1: -5.2 .. +3.0 (portra_400 scan)
+
 FilmPrintRange filmPrintRange(const std::shared_ptr<const film::FilmLibrary>& lib, const std::string& filmId,
                               const std::string& paperId) try {
   static std::mutex mtx;
@@ -420,7 +424,8 @@ FilmPrintRange filmPrintRange(const std::shared_ptr<const film::FilmLibrary>& li
   r.hiL = lightnessOfY(double(r.yWhite) * std::pow(10.0, -double(kPaperWhiteMarginD)));
   r.loL = lightnessOfY(double(r.yBlack) * std::pow(10.0, double(kPaperBlackMarginD)));
   // (a negative scanned by the lab scanner model has no clear-film white to protect: the lamp gain is the scan exposure, the tone shoulder
-  // clips softly; it keeps the full kFilmMaxPrintEv travel)
+  // clips softly; it gets the longer scan travel kScanMaxEv)
+  if (scan && !st->positive()) r.evTravel = r.maxPrintEv = kScanMaxEv;
   if (scan && st->positive() && r.yWhite > 1e-4f)
     r.maxPrintEv = std::clamp(float(std::log2(std::pow(10.0, -double(kPaperWhiteMarginD)) / double(r.yWhite))), -kFilmMaxPrintEv, kFilmMaxPrintEv);
   std::lock_guard<std::mutex> lock(mtx);
@@ -429,6 +434,8 @@ FilmPrintRange filmPrintRange(const std::shared_ptr<const film::FilmLibrary>& li
 } catch (...) {
   return {};
 }
+
+static float printEvLimit(const FilmPrintRange& r) { return r.ok ? r.evTravel : kFilmMaxPrintEv; }
 
 float& filmPrintStartHint() {
   thread_local float v = std::nanf("");
@@ -453,7 +460,8 @@ float solvePrintEv(const std::function<float(float)>& printL, float target, cons
     ++evals;
     return printL(e) - t;
   };
-  const float limLo = -kFilmMaxPrintEv, limHi = range.ok ? std::min(range.maxPrintEv, kFilmMaxPrintEv) : kFilmMaxPrintEv;
+  const float evLim = printEvLimit(range);
+  const float limLo = -evLim, limHi = range.ok ? std::min(range.maxPrintEv, evLim) : evLim;
   float xa = std::clamp(startEv, limLo, limHi), fa = f(xa), xb = xa, fb = fa;
   float ev = xa, fbest = fa;
   if (std::fabs(fa) > tol) {
@@ -498,7 +506,7 @@ float solvePrintEv(const std::function<float(float)>& printL, float target, cons
   if (bound == PrintBound::None && std::fabs(fbest) > 1.0f) bound = PrintBound::SolverLimit;
   float evc = std::clamp(ev, limLo, limHi);
   float Lp = tmp.filmL;
-  if (range.ok && range.maxPrintEv < kFilmMaxPrintEv && fbest < -tol && evc >= limHi - 1e-4f)
+  if (range.ok && range.maxPrintEv < evLim && fbest < -tol && evc >= limHi - 1e-4f)
     bound = PrintBound::PaperWhite;  // no print: the lamp may not lift the clear film above display white
   m.printEv = evc;
   m.keyL = t;
@@ -1060,8 +1068,8 @@ FilmExposure solveMeter(const MeterInputs& in, FilmMatchInfo* info) try {
       // holdable: the lamp can bring the median of this film EV back to the target within +up / -down (the direction follows the stock:
       // an under-exposed slide is dark, an under-exposed negative scanned as it is is light)
       auto holdable = [&](float e) {
-        if (in.medianL(e, holdPrint) < holdTarget) return in.medianL(e, std::min(holdPrint + up, kFilmMaxPrintEv)) >= holdTarget;
-        return in.medianL(e, std::max(holdPrint - down, -kFilmMaxPrintEv)) <= holdTarget;
+        if (in.medianL(e, holdPrint) < holdTarget) return in.medianL(e, std::min(holdPrint + up, printEvLimit(holdRange))) >= holdTarget;
+        return in.medianL(e, std::max(holdPrint - down, -printEvLimit(holdRange))) <= holdTarget;
       };
       // the travel of the axis ends at the film EV whose hold needs +kFilmScanCompUpEv (-1) / -kFilmScanCompDownEv (+1) of scan exposure; the full
       // -1..+1 maps linearly in film EV onto that range (never wider than the latitude rule allows)
@@ -1175,7 +1183,7 @@ FilmExposure solveMeter(const MeterInputs& in, FilmMatchInfo* info) try {
       // beyond it, then the end that moves away from it is free and the other never moves against its sign).
       const float autoPrint = printEv;
       const float evLim = range.scan ? range.maxPrintEv : kFilmMaxPrintEv;
-      float ev = std::clamp(autoPrint + s * kFilmPrintStops, -kFilmMaxPrintEv, std::max(evLim, autoPrint));
+      float ev = std::clamp(autoPrint + s * kFilmPrintStops, -printEvLimit(range), std::max(evLim, autoPrint));
       float lNew = in.medianL(filmEv, ev);
       const float lAuto = in.medianL(filmEv, autoPrint), tHi = std::max(hiL0, lAuto), tLo = std::min(range.loL, lAuto);
       if (lNew > tHi || lNew < tLo) {

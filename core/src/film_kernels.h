@@ -4,6 +4,9 @@
 // calls, no libm in the per-pixel path.
 
 #include <cmath>
+#include <cstddef>
+
+#include "dapple/film_fit.h"
 
 namespace dapple::film::detail {
 
@@ -45,7 +48,15 @@ inline void displayInverseApply(const DisplayInverse& d, const float in[3], floa
   out[2] = a + b * in[2];
 }
 
+// The scene range fit fused into the log-exposure stage (dapple/film_fit.h): the hook that produces (dl, ds) per pixel and the neutral axis of the film's space.
+struct FitView {
+  dapple::film::FitHook hook;
+  float w[4] = {0, 0, 0, 0};   // weights of the mean (sum 1)
+  float kc[4] = {0, 0, 0, 0};  // o_c - sum_j w_j o_j: d_c - m = x_c - sum_j w_j x_j - kc_c
+};
+
 struct KView {
+  const FitView* fit = nullptr;  // the scene range fit (null: none): exposure() / block() apply it after the log
   const DisplayInverse* dr = nullptr;  // display-referred source: the inverse rendering in front of the input matrix (null: scene-referred, nothing)
   const float* mIn;  // 3 float4 columns
   int rawN, rawStride;
@@ -73,7 +84,8 @@ struct KernelSet {
   // Whole non-spatial chain: interleaved linear ProPhoto RGB -> interleaved display sRGB.
   void (*fused)(const KView&, const float* in, float* out, int n, float scale);
   // Staged variants (hook path / per-stage timing). All buffers interleaved float3.
-  void (*exposure)(const KView&, const float* rgb, float* e, int n, float scale);   // linear raw exposure
+  // p0: frame index (y * width + x) of the first pixel, only read by the scene range fit (KView::fit): with a fit, e is the fitted exposure 10^x'.
+  void (*exposure)(const KView&, const float* rgb, float* e, int n, float scale, std::size_t p0);   // linear raw exposure
   void (*logE)(const KView&, const float* e, float* x, int n);                       // log10 exposure
   void (*develop1)(const KView&, const float* x, float* q, int n);                   // inhibitor field q
   void (*develop2)(const KView&, const float* x, const float* q, float* d, int n);   // density after DIR
@@ -84,8 +96,13 @@ struct KernelSet {
   // ... and (blurred) log10 paper exposure -> display sRGB.
   void (*paperScan)(const KView&, const float* logE, float* out, int n);
   // Whole chain, stage loops over L1-resident blocks (default run path).
-  void (*block)(const KView&, const float* in, float* out, int n, float scale);
+  void (*block)(const KView&, const float* in, float* out, int n, float scale, std::size_t p0);
 };
+
+// Neutral axis of the film's log-exposure space for the fit: kc_c = o_c - sum_j w_j o_j with o_c = log10 exposure of the (gained) neutral rgb (1, 1, 1), and
+// the luminance weights w_c of the neutral axis (the Jacobian of the exposure at the neutral, ProPhoto luminance pulled back through it). `v` needs mIn
+// (ungained), the raw table only.
+void fitNeutral(const KView& v, float w[4], float kc[4]);
 
 extern const KernelSet kBase;
 #if defined(DAPPLE_FILM_HAVE_AVX2)

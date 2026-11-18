@@ -450,8 +450,7 @@ void testBakedVsDirect() {
     std::printf("  baked vs direct %-20s + %-32s N=%3d: mean dE2000 %.4f  p99 %.3f  max %.3f\n", c.film, c.paper, c.lut, mean,
                 des[size_t(des.size() * 0.99)], worst);
     CHECK(mean < 0.5);
-    // the lab scanner (negative, no print) keeps colour ratios under its luminance curve (round 3): the table is a little less smooth near black than the per channel curve was (0.051 -> 0.106)
-    if (c.lut >= 33) CHECK(mean < (std::string(c.paper) == "none" && std::string(c.film) == "kodak_portra_400" ? 0.13 : 0.1));
+    if (c.lut >= 33) CHECK(mean < 0.1);
   }
 }
 
@@ -1708,7 +1707,7 @@ void testFilmMatch() {
           const FilmExposure fe = matchFilmExposure(f, cam, nullptr, *sc);
           const float l = lstats(withExposure(f, fe), *sc).median;
           std::printf("  negative scan shoot %+.0f: film EV %+.2f scan EV %+.2f median L* %.1f (auto %.1f)\n", sh, fe.filmEv, fe.printEv, l, l0);
-          CHECK(std::fabs(l - l0) < 2.5f);  // round 3: ratios kept, so the +1 shoot reaches the scan EV cap (-4) on the bright frame: 58.4 vs 56.5 (was 56.5 vs 56.6)
+          CHECK(std::fabs(l - l0) < 1.5f);
         }
       }
       CHECK_NEAR(rangeFractionFor(-1.f), kFilmRangeFractionMin, 1e-6);
@@ -3025,7 +3024,7 @@ bool chartOf(const char* film, Chart& c) {
   FilmSimulator sim(library());
   std::string err;
   if (!sim.setParams(noSpatial(film, "none"), &err)) return false;
-  double inv[60][3], m[9];
+  double inv[114][3], m[9];
   if (!sim.scanChart(inv, m)) return false;
   c.name = film;
   for (int i = 0; i < kScanChartN; ++i) c.inv[i] = {inv[i][0], inv[i][1], inv[i][2]};
@@ -3039,18 +3038,22 @@ double dHue(const Vec3& o, const Vec3& t) {
   while (d < -180) d += 360;
   return d;
 }
-Vec3 outLab(const Mat3& m, const Vec3& inv) { return scanLabOfRgb(scanProfiled(m, inv)); }
-double meanDe(const Mat3& m, const Chart& c, bool de2000) {
+ScanCorr noCorr() {
+  ScanCorr z{{0, 0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0, 0}, scanSetup().corr.c0};
+  return z;
+}
+Vec3 outLab(const Mat3& m, const Vec3& inv, const ScanCorr* cr = nullptr) { return scanLabOfRgb(scanProfiled(m, cr ? *cr : noCorr(), inv)); }
+double meanDe(const Mat3& m, const Chart& c, bool de2000, const ScanCorr* cr = nullptr) {
   double s = 0;
   for (int i = 0; i < 24; ++i) {
-    const Vec3 t = scanLabOfRgb(scanChartGoal(i)), o = outLab(m, c.inv[i]);
+    const Vec3 t = scanLabOfRgb(scanChartGoal(i)), o = outLab(m, c.inv[i], cr);
     s += de2000 ? scanDeltaE2000(o, t) : scanDeltaE76(o, t);
   }
   return s / 24;
 }
-double interDe(const Mat3& ma, const Chart& a, const Mat3& mb, const Chart& b) {
+double interDe(const Mat3& ma, const Chart& a, const Mat3& mb, const Chart& b, const ScanCorr* cr = nullptr) {
   double s = 0;
-  for (int i = 0; i < 24; ++i) s += scanDeltaE76(outLab(ma, a.inv[i]), outLab(mb, b.inv[i]));
+  for (int i = 0; i < 24; ++i) s += scanDeltaE76(outLab(ma, a.inv[i], cr), outLab(mb, b.inv[i], cr));
   return s / 24;
 }
 Chart meanChart(const std::vector<Chart>& st) {
@@ -3071,6 +3074,32 @@ void testScanFit() {
   const char* only = std::getenv("DAPPLE_SCAN_FIT");
   if (!only) return;
   using namespace scanfit;
+  if (std::string(only).find("corr") != std::string::npos) {  // DAPPLE_SCAN_FIT=corr: the shared matrix + hue-sectored correction refit (prints the constants for scanSetup)
+    std::vector<Chart> st;
+    for (const char* f : kStill) {
+      Chart c;
+      if (chartOf(f, c)) st.push_back(c);
+    }
+    const Chart mean = meanChart(st);
+    const ScanSetup& s0 = scanSetup();
+    ScanCorr cr = noCorr();
+    cr.c0 = s0.corr.c0;
+    double fe = 0;
+    const Mat3 m = s0.shared;  // the matrix stays the shipped one (fitted on the first 60 patches, below); only the correction is fitted
+    fitScanProfile(mean.inv, s0.de2000, &fe, &cr, &m);
+    std::printf("shared M {%.6f, %.6f, %.6f, %.6f, %.6f, %.6f, %.6f, %.6f, %.6f}\n", m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8]);
+    std::printf("corr dh {");
+    for (int k = 0; k < kScanCorrN; ++k) std::printf(k ? ", %.4f" : "%.4f", cr.dh[k]);
+    std::printf("}\n     lk {");
+    for (int k = 0; k < kScanCorrN; ++k) std::printf(k ? ", %.5f" : "%.5f", cr.lk[k]);
+    std::printf("} c0 %.3f  objective %.4f\n", cr.c0, fe);
+    for (int i = 0; i < kScanChartN; ++i) {
+      if (i >= 24 && i < 60 && i % 6) continue;
+      const Vec3 t = scanLabOfRgb(scanChartGoal(i)), o = outLab(m, mean.inv[i], &cr);
+      std::printf("  patch %2d tgt L%5.1f C%5.1f h%6.1f | dE00 %5.2f dh %+6.1f dC %+6.1f\n", i, t[0], std::hypot(t[1], t[2]), hueOf(t), scanDeltaE2000(o, t), dHue(o, t), std::hypot(o[1], o[2]) - std::hypot(t[1], t[2]));
+    }
+    return;
+  }
   struct Cand {
     const char* name;
     double c[3], sigma;
@@ -3148,15 +3177,24 @@ void testScanSharedProfile() {
   if (st.empty()) return;
   const Chart mean = meanChart(st);
   const ScanSetup& su = scanSetup();
-  const Mat3 fit = fitScanProfile(mean.inv, su.de2000);
-  double worst = 0;
+  ScanCorr fc = noCorr();
+  fc.c0 = su.corr.c0;
+  const Mat3 fit = fitScanProfile(mean.inv, su.de2000, nullptr, nullptr, nullptr, 60);  // matrix: the 60 chart / half saturated / tint patches
+  fitScanProfile(mean.inv, su.de2000, nullptr, &fc, &su.shared);  // correction on all 81 with that matrix held (DAPPLE_SCAN_FIT=corr prints the constants)
+  double worst = 0, worstDh = 0, worstLk = 0;
   for (int k = 0; k < 9; ++k) worst = std::max(worst, std::fabs(fit[k] - su.shared[k]));
-  std::printf("  shared scan profile: refit vs shipped max |dM| %.4f\n", worst);
+  for (int k = 0; k < kScanCorrN; ++k) {
+    worstDh = std::max(worstDh, std::fabs(fc.dh[k] - su.corr.dh[k]));
+    worstLk = std::max(worstLk, std::fabs(fc.lk[k] - su.corr.lk[k]));
+  }
+  std::printf("  shared scan profile: refit vs shipped max |dM| %.4f  |d dh| %.2f deg  |d lk| %.3f\n", worst, worstDh, worstLk);
   CHECK(worst < 0.02);
+  CHECK(worstDh < 1.0);
+  CHECK(worstLk < 0.02);
   for (int r = 0; r < 3; ++r) CHECK_NEAR(su.shared[r * 3] + su.shared[r * 3 + 1] + su.shared[r * 3 + 2], 1.0, 1e-5);
   double sumDe = 0;
   for (const Chart& c : st) {
-    const double de = meanDe(su.shared, c, false);
+    const double de = meanDe(su.shared, c, false, &su.corr);
     std::printf("  shared scan profile %-26s chart dE76 %.2f\n", c.name.c_str(), de);
     CHECK(de < 9.0);
     sumDe += de;
@@ -3166,7 +3204,7 @@ void testScanSharedProfile() {
     if (c.name == "kodak_portra_400")
       for (const Chart& o : st)
         if (o.name == "kodak_gold_200" || o.name == "kodak_ektar_100" || o.name == "fujifilm_pro_400h") {
-          const double d = interDe(su.shared, c, su.shared, o);
+          const double d = interDe(su.shared, c, su.shared, o, &su.corr);
           std::printf("  shared scan profile chart dE76 portra_400 vs %-20s %.2f\n", o.name.c_str(), d);
           CHECK(d > 1.0);
         }

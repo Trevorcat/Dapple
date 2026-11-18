@@ -200,11 +200,63 @@ static K_INLINE f4 pxFused(const KView& k, const float* rgb, float scale) {
 static void fused(const KView& k, const float* in, float* out, int n, float scale) {
   for (int i = 0; i < n; ++i) st3(out + 3 * std::size_t(i), pxFused(k, in + 3 * std::size_t(i), scale));
 }
-static void exposure(const KView& k, const float* rgb, float* e, int n, float scale) {
+static void exposureNoFit(const KView& k, const float* rgb, float* e, int n, float scale) {
   for (int i = 0; i < n; ++i) st3(e + 3 * std::size_t(i), pxExposure(k, rgb + 3 * std::size_t(i), scale));
 }
 static void logE(const KView&, const float* e, float* x, int n) {
   for (int i = 0; i < n; ++i) st3(x + 3 * std::size_t(i), pxLogE(ld3(e + 3 * std::size_t(i))));
+}
+// The scene range fit on the log10 exposure (dapple/film_fit.h): x' = x + ds (x - sum_j w_j x_j - kc) + dl; (dl, ds) = (0, 0) leaves x bit-exact.
+static void fitLog(const KView& k, float* x, const float* dl, const float* ds, int n) {
+  const f4 kc = ld4(k.fit->kc);
+  const float w0 = k.fit->w[0], w1 = k.fit->w[1], w2 = k.fit->w[2];
+  for (int i = 0; i < n; ++i) {
+    f4 xv = ld3(x + 3 * std::size_t(i));
+    const float mx = w0 * xv[0] + w1 * xv[1] + w2 * xv[2];
+    const f4 d = xv - splat(mx) - kc;
+    xv = xv + d * ds[i] + dl[i];
+    st3(x + 3 * std::size_t(i), xv);
+  }
+}
+// 10^x (|x| < 30): exp2 by exponent bits + a degree-6 polynomial of the fraction, relative error ~2e-7
+static K_INLINE float pxExp10(float x) {
+  float y = x * 3.32192809f;
+  y = y < -125.f ? -125.f : (y > 125.f ? 125.f : y);
+  const float t = y + 12582912.f;
+  const float nn = t - 12582912.f;
+  const float f = y - nn;
+  float p = 1.3333558e-3f;
+  p = p * f + 9.6181291e-3f;
+  p = p * f + 5.5504109e-2f;
+  p = p * f + 2.4022651e-1f;
+  p = p * f + 6.9314718e-1f;
+  p = p * f + 1.f;
+  const std::uint32_t b = std::uint32_t(int(nn) + 127) << 23;
+  float sc;
+  std::memcpy(&sc, &b, 4);
+  return p * sc;
+}
+// With a fit the linear exposure is the fitted one (10^x'): the staged paths (spatial effects mix the exposure) take the fit through it. Pixels with
+// (dl, ds) == (0, 0) keep e as it is.
+static void exposure(const KView& k, const float* rgb, float* e, int n, float scale, std::size_t p0) {
+  exposureNoFit(k, rgb, e, n, scale);
+  if (!k.fit) return;
+  constexpr int B = 256;
+  float dl[B], ds[B], x[3 * B];
+  for (int i0 = 0; i0 < n; i0 += B) {
+    const int m = n - i0 < B ? n - i0 : B;
+    k.fit->hook.terms(k.fit->hook.ctx, p0 + std::size_t(i0), rgb + 3 * std::size_t(i0), m, dl, ds);
+    float* ee = e + 3 * std::size_t(i0);
+    logE(k, ee, x, m);
+    fitLog(k, x, dl, ds, m);
+    for (int i = 0; i < m; ++i) {
+      if (dl[i] == 0.f && ds[i] == 0.f) continue;
+      for (int c = 0; c < 3; ++c) {
+        const float v = pxExp10(x[3 * i + c]) - 1e-10f;
+        ee[3 * i + c] = v > 0.f ? v : 0.f;
+      }
+    }
+  }
 }
 static void develop1(const KView& k, const float* x, float* q, int n) {
   for (int i = 0; i < n; ++i) {
@@ -232,14 +284,19 @@ static void single(const KView& k, const float* rgb, float* out, float scale) { 
 #ifndef DAPPLE_FILM_BLOCK
 #define DAPPLE_FILM_BLOCK 256
 #endif
-static void block(const KView& k, const float* in, float* out, int n, float scale) {
+static void block(const KView& k, const float* in, float* out, int n, float scale, std::size_t p0) {
   constexpr int B = DAPPLE_FILM_BLOCK;
   alignas(64) float e[B * 3];
   alignas(64) float q[B * 3];
+  alignas(64) float dl[B], ds[B];
   for (int i0 = 0; i0 < n; i0 += B) {
     const int m = n - i0 < B ? n - i0 : B;
-    exposure(k, in + 3 * std::size_t(i0), e, m, scale);
+    exposureNoFit(k, in + 3 * std::size_t(i0), e, m, scale);
     logE(k, e, e, m);
+    if (k.fit) {  // the scene range fit on the log exposure: no extra pass, no extra row
+      k.fit->hook.terms(k.fit->hook.ctx, p0 + std::size_t(i0), in + 3 * std::size_t(i0), m, dl, ds);
+      fitLog(k, e, dl, ds, m);
+    }
     develop1(k, e, q, m);
     develop2(k, e, q, q, m);
     printScan(k, q, out + 3 * std::size_t(i0), m);

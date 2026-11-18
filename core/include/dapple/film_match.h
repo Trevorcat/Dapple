@@ -297,6 +297,7 @@ struct FilmPrintRange {
   float loL = 0.f, hiL = 0.f;        // usable range: black raised by kPaperBlackMarginD, white lowered by kPaperWhiteMarginD
   bool scan = false;                 // no print: the scan of the film itself
   float maxPrintEv = kFilmMaxPrintEv;  // scan / projection (no print): the lamp may not lift the clear film above that white
+  float evTravel = kFilmMaxPrintEv;    // stops each way the print / scan exposure may travel (a negative scanned directly: more, it keeps ratios and no longer clips)
 };
 FilmPrintRange filmPrintRange(const std::shared_ptr<const film::FilmLibrary>& lib, const std::string& film, const std::string& paper);
 

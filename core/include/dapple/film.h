@@ -18,6 +18,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "dapple/film_fit.h"
 #include "dapple/image.h"
 
 namespace dapple::film {
@@ -309,7 +310,7 @@ class FilmSimulator {
   // `channelGain` (optional, 3 floats >= 0): per-channel multiplier of the input (white balance x exposure of the
   // develop pipeline), folded into the input matrix so no pre-multiplied copy of the frame is needed.
   bool render(const ImageF& linearProPhoto, ImageF& out, FilmTimings* t = nullptr,
-              const float* channelGain = nullptr) const;
+              const float* channelGain = nullptr, const FitHook* fit = nullptr) const;
   // Streaming variant of render() for a consumer that does not need the float frame: the chain runs in row bands
   // through a thread-local tile and `sink(user, y, rgb, width)` is called (concurrently, once per row) with the
   // display-encoded, unclamped row. Returns false (nothing called) when spatial effects or hooks are active:
@@ -320,7 +321,7 @@ class FilmSimulator {
   // serves the auto-exposure meter. Without `src`, the frame is `linearProPhoto` itself (w = h = 0).
   using RowSource = void (*)(void* user, int y, float* rgb);
   bool renderRows(const ImageF& linearProPhoto, int w, int h, const float* channelGain, RowSource src, void* srcUser,
-                  RowSink sink, void* user) const;
+                  RowSink sink, void* user, const FitHook* fit = nullptr) const;
   // Same, but runs the three stages (exposure, development, print+scan) as separate passes over
   // cache-resident blocks to time them individually.
   bool renderStaged(const ImageF& linearProPhoto, ImageF& out, FilmTimings* t = nullptr) const;
@@ -336,9 +337,9 @@ class FilmSimulator {
   void renderPixelBaked(const float rgb[3], float out[3]) const;
   // Intermediates of the direct path, for tests: log10 exposure and developed density.
   void directIntermediates(const double rgb[3], double logE[3], double density[3]) const;
-  // Lab scanner of a colour negative with no print (tests, docs 18.x): the 60 training patches (24 chart, 18 half saturated, 18 light tints) through exposure / develop / scan / inversion
+  // Lab scanner of a colour negative with no print (tests, docs 18.x): the 114 training patches (24 chart, 18 half saturated, 18 light tints, 54 cyan-blue) through exposure / develop / scan / inversion
   // (inv, before the profile) and the profile matrix in use; false if the film is not a scanned colour negative.
-  bool scanChart(double inv[60][3], double profile[9]) const;
+  bool scanChart(double inv[114][3], double profile[9]) const;
 
   static float meterEv(const ImageF& img, const std::string& method);
   const char* kernelName() const;  // "avx2", "sse2", "neon", "scalar"

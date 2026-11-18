@@ -1084,7 +1084,8 @@ bool tablesFor(const FilmResolved& r, FilmTablesHandle& out, bool advance) {
 }
 
 // ---- KView --------------------------------------------------------------------------------------------------------------------------
-fd::KView viewOf(const RawTable* raw, const CurvesTable* cur, const PrintTable* print, const float* gain, float mInStorage[12], bool displayRef) {
+fd::KView viewOf(const RawTable* raw, const CurvesTable* cur, const PrintTable* print, const float* gain, float mInStorage[12], bool displayRef,
+                const dapple::film::FitHook* fit, fd::FitView* fitStorage) {
   fd::KView v{};
   if (raw) {
     const fd::FilmTables& t = raw->t;
@@ -1093,12 +1094,17 @@ fd::KView viewOf(const RawTable* raw, const CurvesTable* cur, const PrintTable* 
     v.rawStride = t.rawN + 2;
     v.raw = t.raw.data();
     if (displayRef) v.dr = &fd::displayInverse();
+    if (fit && *fit && fitStorage) {  // the scene range fit on the log exposure (dapple/film_fit.h): the neutral axis of this film
+      fitStorage->hook = *fit;
+      fd::fitNeutral(v, fitStorage->w, fitStorage->kc);
+    }
     if (gain) {
       for (int c = 0; c < 3; ++c)
         for (int i = 0; i < 4; ++i) mInStorage[c * 4 + i] = t.mIn[c * 4 + i] * std::max(0.f, gain[c]);
       v.mIn = mInStorage;
     }
   }
+  if (fit && *fit && fitStorage && raw) v.fit = fitStorage;
   if (cur) {
     const fd::FilmTables& t = cur->t;
     v.curveN = t.curveN;

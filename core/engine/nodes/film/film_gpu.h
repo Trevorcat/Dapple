@@ -35,6 +35,7 @@ struct GpuFilmTables {
   // the table constants the passes need (copied at upload so a frame needs no CPU table)
   float mIn[12] = {}, gamma[4] = {}, curveX0 = 0, curveInvDx = 0, dirQ[12] = {}, dirQ0[4] = {}, dmin[4] = {}, dscale[4] = {};
   float glareRgb[4] = {};
+  float fitW[4] = {}, fitK[4] = {};  // the neutral axis of the log exposure (fd::fitNeutral) for the scene range fit
 };
 
 // Uploads the three table payloads (device local). Bit-identical: texels are copied, never recomputed.
