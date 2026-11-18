@@ -26,19 +26,21 @@ inline float clamp01(float v) { return v < 0.f ? 0.f : (v > 1.f ? 1.f : v); }
 
 // --------------------------------------------------------------------------- box blur ---
 
-// Horizontal running-sum blur with replicated edges.
+// Horizontal running-sum blur with replicated edges. The running sum is a double: floats add and subtract exactly in it, so an output depends only on
+// its own window (a float sum carried its rounding error along the whole row / column: one changed pixel flipped codes 60 px away).
 void boxH(const float* src, float* dst, int w, int h, int r) {
-  const float inv = 1.f / float(2 * r + 1);
+  const double inv = 1.0 / double(2 * r + 1);
   parallelFor(
       h,
       [&](int y) {
         const float* s = src + std::size_t(y) * w;
         float* d = dst + std::size_t(y) * w;
-        float sum = float(r + 1) * s[0];
+        double sum = double(r + 1) * double(s[0]);
         for (int i = 1; i <= r; ++i) sum += s[std::min(i, w - 1)];
         for (int x = 0; x < w; ++x) {
-          d[x] = sum * inv;
-          sum += s[std::min(x + r + 1, w - 1)] - s[std::max(x - r, 0)];
+          d[x] = float(sum * inv);
+          sum += double(s[std::min(x + r + 1, w - 1)]);
+          sum -= double(s[std::max(x - r, 0)]);
         }
       },
       4);
@@ -47,13 +49,13 @@ void boxH(const float* src, float* dst, int w, int h, int r) {
 // Vertical running-sum blur, processing strips of columns so memory access stays contiguous.
 void boxV(const float* src, float* dst, int w, int h, int r) {
   constexpr int kStrip = 64;
-  const float inv = 1.f / float(2 * r + 1);
+  const double inv = 1.0 / double(2 * r + 1);
   const int strips = (w + kStrip - 1) / kStrip;
   parallelFor(strips, [&](int sIdx) {
     const int x0 = sIdx * kStrip, n = std::min(kStrip, w - x0);
-    float sum[kStrip];
+    double sum[kStrip];
     const float* top = src + x0;
-    for (int j = 0; j < n; ++j) sum[j] = float(r + 1) * top[j];
+    for (int j = 0; j < n; ++j) sum[j] = double(r + 1) * double(top[j]);
     for (int i = 1; i <= r; ++i) {
       const float* row = src + std::size_t(std::min(i, h - 1)) * w + x0;
       for (int j = 0; j < n; ++j) sum[j] += row[j];
@@ -63,8 +65,9 @@ void boxV(const float* src, float* dst, int w, int h, int r) {
       const float* add = src + std::size_t(std::min(y + r + 1, h - 1)) * w + x0;
       const float* sub = src + std::size_t(std::max(y - r, 0)) * w + x0;
       for (int j = 0; j < n; ++j) {
-        d[j] = sum[j] * inv;
-        sum[j] += add[j] - sub[j];
+        d[j] = float(sum[j] * inv);
+        sum[j] += double(add[j]);
+        sum[j] -= double(sub[j]);
       }
     }
   });
