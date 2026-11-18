@@ -34,6 +34,25 @@ inline double scanTone(double x) {
   const double p = kScanMidGrey * std::pow(x / kScanMidGrey, kScanContrast);
   return p / std::pow(1.0 + std::pow(p / kScanWhite, kScanShoulderK), 1.0 / kScanShoulderK);
 }
+// The scanner's tone on luminance, RGB ratios kept (Y of the scanner RGB with the weights of scanChartGoal), then a hue preserving gamut step: where
+// the largest channel would pass the shoulder's white the colour is blended toward the grey of the same luminance just enough (smooth knee from
+// kScanGamutKnee), so nothing is clipped with a hue twist and the per channel shoulder no longer desaturates the bright colours.
+constexpr double kScanGamutKnee = 0.8;
+inline void scanToneRgb(double r[3]) {
+  const double y = 0.2126 * r[0] + 0.7152 * r[1] + 0.0722 * r[2];
+  if (!(y > 1e-9)) {  // black / negative luminance: the odd per channel curve (all channels are tiny there)
+    for (int c = 0; c < 3; ++c) r[c] = scanTone(r[c]);
+    return;
+  }
+  const double yt = scanTone(y), s = yt / y;
+  for (int c = 0; c < 3; ++c) r[c] *= s;
+  const double m = std::max(r[0], std::max(r[1], r[2]));
+  if (m <= kScanGamutKnee || m - yt < 1e-9) return;
+  const double t = kScanGamutKnee, l = kScanWhite, n = (m - t) / (l - t);
+  const double mt = std::max(t + (l - t) * n / std::sqrt(1.0 + n * n), yt + 1e-6);  // knee(m, t, l, 2), never below the grey
+  const double k = std::min((mt - yt) / (m - yt), 1.0);
+  for (int c = 0; c < 3; ++c) r[c] = yt + (r[c] - yt) * k;
+}
 inline double pow10neg(double d) { return std::exp2(-d * kLog2_10); }
 inline double nan0(float v) { return std::isnan(v) ? 0.0 : double(v); }
 
@@ -254,7 +273,7 @@ ScanSetup& scanSetup() {
   // bands 660 / 545 / 470 nm (sigma 30) on the D50 lamp; shared matrix = CIEDE2000 fit (memory-colour weight 4, ridge 10) on the mean inverted training patches of the 11
   // still colour negatives, tone curve included (docs 18.x)
   static ScanSetup s{{660.0, 545.0, 470.0}, 30.0, "D50", true, false, 4.0, 10.0,
-                     {1.047596, -0.054334, 0.006739, 0.009763, 1.016128, -0.025891, 0.051272, -0.008540, 0.957269}};
+                     {0.997986, -0.019568, 0.021582, 0.024607, 1.000893, -0.025500, 0.064163, 0.000053, 0.935784}};
   return s;
 }
 
@@ -277,7 +296,7 @@ Vec3 scanChartGoal(int i) {
 
 Vec3 scanProfiled(const Mat3& m, const Vec3& inv) {
   Vec3 r = mul(m, inv);
-  for (double& v : r) v = scanTone(v);
+  scanToneRgb(r.data());
   return r;
 }
 
@@ -846,7 +865,7 @@ Vec3 FilmModel::negScanRgb(const Vec3& dp, double gain) const {
   Vec3 x = scanInvert(dp);
   for (double& v : x) v *= gain;
   Vec3 r = mul(scanM_, x);
-  for (double& v : r) v = scanTone(v);
+  scanToneRgb(r.data());
   return r;
 }
 

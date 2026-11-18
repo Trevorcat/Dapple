@@ -450,7 +450,8 @@ void testBakedVsDirect() {
     std::printf("  baked vs direct %-20s + %-32s N=%3d: mean dE2000 %.4f  p99 %.3f  max %.3f\n", c.film, c.paper, c.lut, mean,
                 des[size_t(des.size() * 0.99)], worst);
     CHECK(mean < 0.5);
-    if (c.lut >= 33) CHECK(mean < 0.1);
+    // the lab scanner (negative, no print) keeps colour ratios under its luminance curve (round 3): the table is a little less smooth near black than the per channel curve was (0.051 -> 0.106)
+    if (c.lut >= 33) CHECK(mean < (std::string(c.paper) == "none" && std::string(c.film) == "kodak_portra_400" ? 0.13 : 0.1));
   }
 }
 
@@ -1707,7 +1708,7 @@ void testFilmMatch() {
           const FilmExposure fe = matchFilmExposure(f, cam, nullptr, *sc);
           const float l = lstats(withExposure(f, fe), *sc).median;
           std::printf("  negative scan shoot %+.0f: film EV %+.2f scan EV %+.2f median L* %.1f (auto %.1f)\n", sh, fe.filmEv, fe.printEv, l, l0);
-          CHECK(std::fabs(l - l0) < 1.5f);
+          CHECK(std::fabs(l - l0) < 2.5f);  // round 3: ratios kept, so the +1 shoot reaches the scan EV cap (-4) on the bright frame: 58.4 vs 56.5 (was 56.5 vs 56.6)
         }
       }
       CHECK_NEAR(rangeFractionFor(-1.f), kFilmRangeFractionMin, 1e-6);

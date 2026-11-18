@@ -1,6 +1,7 @@
 #pragma once
 // The CPU binding of one frame (CpuFrame::Impl), shared by the point family's CPU nodes (cpu.cpp) and the film stage's glue
 // (nodes/film/film_glue.cpp). Internal header.
+#include <limits>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -115,6 +116,8 @@ struct CpuFrame::Impl {
   void filmFitRow(int x0, int n, int y, float* px, const float g[3]) const { fitRow(*b.filmFit.field, filmFitK, g, x0, n, y, px); }
   void fitRow(const HdrField& fld, const hdr::HdrRowConsts& k, const float* gain, int x0, int n, int y, float* px) const {
     constexpr int kBlk = 256;
+    thread_local hdr::RowScratch scr;  // one row: the grid profile of its v is built once for all blocks (per thread: no allocation per row)
+    scr.v = std::numeric_limits<float>::quiet_NaN();
     float u[kBlk], v[kBlk];
     for (int i0 = 0; i0 < n; i0 += kBlk) {
       const int m = std::min(kBlk, n - i0);
@@ -124,7 +127,7 @@ struct CpuFrame::Impl {
       } else {
         for (int i = 0; i < m; ++i) srcUV(x0 + i0 + i, y, u[i], v[i]);
       }
-      hdr::applyRow(fld, k, u, v, gain, px + 3 * std::size_t(i0), m);
+      hdr::applyRow(fld, k, u, v, gain, px + 3 * std::size_t(i0), m, &scr);
     }
   }
 

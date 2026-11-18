@@ -799,6 +799,7 @@ Status Executor::runTiled(const GpuRun& in, GpuOut& out) {
     wp.interior = wp.work = WRect{0, 0, P.geo.outW, P.geo.outH};
     bindL2(g, wp);
     if (HD && P.warp.active()) wp.job.src.warp = g.externalBuf(HD->buf), wp.job.src.warpOff = warpOff;
+    if (HD && P.filmFit.active()) wp.job.lut.hdr = g.externalBuf(HD->buf);  // v8: the low planes see the fit as the window inputs do
     if (LDsc && LPl) {
       wp.job.ldesc = g.externalBuf(LDsc->buf);
       wp.job.lplanes = g.externalBuf(LPl->buf);

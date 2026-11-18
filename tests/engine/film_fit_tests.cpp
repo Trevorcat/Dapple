@@ -161,15 +161,15 @@ int main() {
     CHECK(field != nullptr, "no field");
     if (field) {
       struct Case {
-        float ev, ls, hp;
+        float ev, ls, hp, yn = 0.002f, yclip = 1.f;
       };
-      const Case cases[] = {{0.f, 0.f, 0.6f}, {1.2f, 0.7f, 0.f}, {-0.8f, 0.5f, 0.9f}, {0.3f, 1.1f, 1.4f}, {0.f, 0.f, 0.f}};
+      const Case cases[] = {{0.f, 0.f, 0.6f}, {1.2f, 0.7f, 0.f}, {-0.8f, 0.5f, 0.9f}, {0.3f, 1.1f, 1.4f}, {0.f, 0.f, 0.f}, {0.6f, 0.9f, 0.7f, 0.01f, 2.5f}, {-1.f, 0.4f, 0.3f, 0.0004f, 0.6f}};
       const int N = 4096;
       const float gain[3] = {1.9f, 1.f, 1.4f};
       for (const Case& cs : cases) {
         HdrParams p;
         p.ev = cs.ev, p.key = field->key0 + cs.ev, p.lo = field->lo0 + cs.ev, p.hi = field->hi0 + cs.ev, p.ls = cs.ls, p.hp = cs.hp;
-        p.yn = 0.002f, p.yclip = 1.f;
+        p.yn = cs.yn, p.yclip = cs.yclip;
         const hdr::HdrRowConsts k = hdr::HdrRowConsts::make(*field, p);
         std::vector<float> u(N), v(N), in(std::size_t(N) * 3);
         for (int i = 0; i < N; ++i) {
@@ -183,14 +183,48 @@ int main() {
         for (int i = 0; i < N; ++i) {
           float r[3];
           for (int c = 0; c < 3; ++c) r[c] = std::max(0.f, in[std::size_t(i) * 3 + c] * gain[c]);
+          bool skip;
+          {
+            const float Yq = hdr::kLumR * r[0] + hdr::kLumG * r[1] + hdr::kLumB * r[2];
+            const float bq = hdr::sliceBase(*field, u[i], v[i], std::log2(std::max(Yq * std::exp2(-p.ev), hdr::kFloor))) + p.ev;
+            skip = std::fabs(bq - p.hi) < 5e-3f || std::fabs(bq - p.lo) < 5e-3f;  // the detail slope jumps at lo and hi: a pixel on the edge goes either way
+          }
           hdr::apply(*field, p, u[i], v[i], r);
-          for (int c = 0; c < 3; ++c) {
+          if (!skip) for (int c = 0; c < 3; ++c) {
             const double want = double(r[c]) / double(gain[c]), got = a[std::size_t(i) * 3 + c];
             worst = std::max(worst, std::fabs(got - want) / (std::fabs(want) + 1e-9));
           }
         }
         CHECK(worst <= 2e-3, "applyRow vs apply (ev %.1f ls %.1f hp %.1f): worst relative difference %.2e", cs.ev, cs.ls, cs.hp, worst);
         std::printf("applyRow ev %.1f ls %.1f hp %.1f: worst %.2e\n", cs.ev, cs.ls, cs.hp, worst);
+        {  // one v per row (the profile path, blocks of 256 sharing a RowScratch) and no gain (bit-exact where the fit does nothing)
+          double worst2 = 0;
+          int exactBad = 0, exactN = 0;
+          std::vector<float> b = in;
+          hdr::RowScratch scr;
+          const float vrow = 0.37f;
+          std::vector<float> vc(N, vrow);
+          for (int i0 = 0; i0 < N; i0 += 256) hdr::applyRow(*field, k, u.data() + i0, vc.data() + i0, nullptr, b.data() + 3 * std::size_t(i0), 256, &scr);
+          for (int i = 0; i < N; ++i) {
+            float r[3] = {in[std::size_t(i) * 3], in[std::size_t(i) * 3 + 1], in[std::size_t(i) * 3 + 2]};
+            const float Y = hdr::kLumR * r[0] + hdr::kLumG * r[1] + hdr::kLumB * r[2];
+            const float lc0 = std::log2(std::max(Y * std::exp2(-p.ev), hdr::kFloor));
+            const float bb = hdr::sliceBase(*field, u[i], vrow, lc0) + p.ev;
+            hdr::apply(*field, p, u[i], vrow, r);
+            if (std::fabs(bb - p.lo) > 5e-3f && std::fabs(bb - p.hi) > 5e-3f)  // the detail slope jumps at lo and hi: a pixel on the edge goes either way
+              for (int c = 0; c < 3; ++c) {
+                const double e = std::fabs(double(b[std::size_t(i) * 3 + c]) - r[c]) / (std::fabs(double(r[c])) + 1e-9);
+                worst2 = std::max(worst2, e);
+              }
+            if (bb < std::min(p.lo, std::log2(p.yn)) - 0.2f && hdr::gainEv(p, lc0 + p.ev, bb) == 0.f) {
+              ++exactN;
+              for (int c = 0; c < 3; ++c) exactBad += b[std::size_t(i) * 3 + c] != in[std::size_t(i) * 3 + c];
+            }
+          }
+          CHECK(worst2 <= 2e-3, "applyRow (one v per row) vs apply (ev %.1f ls %.1f hp %.1f): worst relative difference %.2e", cs.ev, cs.ls, cs.hp, worst2);
+          CHECK(exactBad == 0, "applyRow: %d channels of untouched pixels (g == 1) differ from the input (of %d pixels)", exactBad, exactN);
+          std::printf("applyRow one-v: worst %.2e, untouched pixels bit-exact: %d\n", worst2, exactN);
+        }
         if (cs.hp > 0.5f && cs.ls > 0.f) {  // speed (informational): one thread, rows of a 4096-wide image
           std::vector<float> a2(std::size_t(N) * 3);
           const auto t0 = std::chrono::steady_clock::now();
@@ -201,6 +235,15 @@ int main() {
           }
           const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count() / (double(reps) * N);
           std::printf("applyRow: %.1f ns/pixel (one thread)\n", ns);
+          std::vector<float> vc(N, 0.37f);  // a row of the no-geometry case: one v, blocks of 256 sharing a scratch
+          const auto t1 = std::chrono::steady_clock::now();
+          for (int r = 0; r < reps; ++r) {
+            a2 = in;
+            hdr::RowScratch scr;
+            for (int i0 = 0; i0 < N; i0 += 256) hdr::applyRow(*field, k, u.data() + i0, vc.data() + i0, gain, a2.data() + 3 * std::size_t(i0), 256, &scr);
+          }
+          const double ns2 = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t1).count() / (double(reps) * N);
+          std::printf("applyRow (one v per row): %.1f ns/pixel (one thread)\n", ns2);
         }
       }
     }

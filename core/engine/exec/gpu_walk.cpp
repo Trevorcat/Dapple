@@ -4,6 +4,7 @@
 #include <algorithm>
 
 #include "engine/exec/gpu_executor_internal.h"
+#include "hdr_field.h"
 #include "local_eval.h"
 
 namespace dapple::engine::gpu {

@@ -406,6 +406,8 @@ if(TARGET dapple_gpu)
   set_tests_properties(film_gpu.parity_small PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
   add_test(NAME film_gpu.frames COMMAND dapple_film_gpu_tests frames WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   set_tests_properties(film_gpu.frames PROPERTIES TIMEOUT 900 SKIP_RETURN_CODE 77)
+  add_test(NAME film_gpu.fit COMMAND dapple_film_gpu_tests fit WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  set_tests_properties(film_gpu.fit PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
 endif()
 
 # Slider-drag timing through the C API (docs/engine/pipeline-architecture.md section 26)

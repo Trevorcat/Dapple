@@ -270,7 +270,7 @@ void prewarmFilmCalibration(const EditParams& p, void (*lowPriority)()) {
   // buckets outward from 0; `lowPriority` is kept only for a single-core device.
   const unsigned hc = std::max(1u, std::thread::hardware_concurrency());
 #if defined(__APPLE__)
-  const int workers = 1;  // two performance cores on the oldest supported phones: one utility-QoS worker
+  const int workers = std::min<int>(1, int(hc));  // two performance cores on the oldest supported phones: one utility-QoS worker (hc >= 1)
 #else
   const int workers = hc >= 4 ? 2 : 1;
 #endif

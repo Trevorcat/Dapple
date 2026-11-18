@@ -250,7 +250,8 @@ void runCase(GpuCtx& G, const hal::ImageH& src, const ImageF& in, const CaseSpec
   ef::FilmFrameArgs a;
   a.lib = library().get();
   a.stock = c.stock;
-  const std::string paper = film::defaultPaperFor(*library(), c.stock);
+  std::string paper = film::defaultPaperFor(*library(), c.stock);
+  if (paper == "none" && std::strstr(c.name, "enlarger") && !std::strstr(c.name, "no print")) paper = "kodak_portra_endura";  // the default scan has no print: the enlarger filter acts on a paper exposure
   a.paper = paper.c_str();
   a.gain[0] = 1.3f, a.gain[1] = 1.0f, a.gain[2] = 1.6f;
   a.w = c.w;
@@ -830,6 +831,170 @@ void testFrames() {
   }
 }
 
+// Scene range fit (hdr_apply.glsl vs hdr::apply): a frame whose sky sits 6+ EV above the key, film portra400, paper "none" and the default print paper.
+// The GPU frame must match the CPU frame on 8-bit RGB (mean |diff| <= 1/255, p99 <= 3/255) and must differ from the GPU frame with
+// DAPPLE_FILM_RANGE_FIT=0 in the sky (the fit really runs on the GPU).
+void testFit() {
+  std::string err;
+  eg::ContextOptions co;
+  co.device.allowSoftware = std::getenv("DAPPLE_GPU_SOFTWARE") != nullptr;
+  co.device.profile = std::getenv("DAPPLE_GPU_PROFILE") != nullptr;
+  auto ctx = eg::Context::create(co, err);
+  if (!ctx) {
+    std::printf("no usable GPU context: %s\n", err.c_str());
+    std::exit(77);
+  }
+  if (!library()) std::exit(77);
+  film::setLibrary(library());
+  CameraRegistry cams = CameraRegistry::withBuiltins();
+  const CameraProfile& cam = cams.resolve("", "");
+  auto makeScene = [](int W, int H) {
+  SourceImage src = dapple::gpu::makeTestImage(W, H);
+  for (int y = 0; y < 3 * H / 5; ++y)  // sky: the top right fifth, 11.5 .. 23 (6 .. 7 EV above the 0.18 grey), a bit bluish, on the rich test picture
+    for (int x = 4 * W / 5; x < W; ++x) {
+      const float l = 11.5f + 11.5f * float(x - 4 * W / 5) / float(W / 5);
+      float* o = src.linear.row(y) + 3 * x;
+      o[0] = 0.8f * l;
+      o[1] = 0.95f * l;
+      o[2] = 1.1f * l;
+    }
+  for (int y = 5 * H / 6; y < H; ++y)  // deep shadows (about 9 EV below the grey): the lift end of the fit
+    for (int x = 0; x < 3 * W / 5; ++x) {
+      const float l = 0.0004f * (1.f + 2.f * float(x) / float(W));
+      float* o = src.linear.row(y) + 3 * x;
+      o[0] = 1.05f * l;
+      o[1] = l;
+      o[2] = 0.92f * l;
+    }
+return src;  };  const int W = 960, H = 640;  const SourceImage src = makeScene(W, H);
+  dapple::gpu::Rig rig(ctx, src, cam);
+  auto setFit = [](const char* v) {
+#ifdef _WIN32
+    _putenv_s("DAPPLE_FILM_RANGE_FIT", v);
+#else
+    setenv("DAPPLE_FILM_RANGE_FIT", v, 1);
+#endif
+  };
+  for (const char* paper : {"none", "kodak_portra_endura"}) {
+    EditParams p;
+    p.filmStock = "kodak_portra_400";
+    p.filmPaper = paper;
+    p.filmGrain = 0;
+    FastOptions fo;
+    fo.spatial = SpatialQuality::Full;
+    std::uint8_t* out[3] = {nullptr, nullptr, nullptr};  // cpu fit, gpu fit, gpu no fit
+    int w = 0, h = 0, gw = 0, gh = 0;
+    for (int k = 0; k < 3; ++k) {
+      setFit(k == 2 ? "0" : "1");
+      engine::point::Params r = engine::point::resolve(p, cam, nullptr);
+      if (k == 0) {
+        engine::point::Hdr fit;
+        engine::point::filmFitBind(r, p, src, fit);
+        std::printf("  fit bind %s: active %d range %.2f EV, film shows %.2f EV, key %.2f\n", paper, int(fit.active()), fit.range, fit.shown, fit.key);
+      }
+      engine::GpuStats st;
+      if (k == 0) out[k] = renderFrame8(p, cam, nullptr, src, 41, fo, w, h);
+      else out[k] = rig.render(p, r, src, fo, 41, gw, gh, &st, err, 0, 0.f, nullptr);
+    }
+    setFit("1");
+    if (!out[0] || !out[1] || !out[2] || w != gw || h != gh) {
+      std::printf("  fit parity %s: render failed: %s\n", paper, err.c_str());
+      ++g_failures;
+      continue;
+    }
+    auto absDiff = [&](const std::uint8_t* a, const std::uint8_t* b, int y0, int y1, int x0, double& mean, double& p99, int& mx) {
+      std::vector<int> hist(256, 0);
+      double sum = 0;
+      std::size_t n = 0;
+      mx = 0;
+      for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < w; ++x)
+          for (int c = 0; c < 3; ++c) {
+            const int d = std::abs(int(a[(std::size_t(y) * w + x) * 4 + c]) - int(b[(std::size_t(y) * w + x) * 4 + c]));
+            ++hist[d];
+            sum += d;
+            ++n;
+            mx = std::max(mx, d);
+          }
+      mean = sum / double(n);
+      std::size_t acc = 0;
+      p99 = 255;
+      for (int d = 0; d < 256; ++d) {
+        acc += hist[d];
+        if (double(acc) >= 0.99 * double(n)) {
+          p99 = d;
+          break;
+        }
+      }
+    };
+    double m, q;
+    int mx;
+    absDiff(out[1], out[0], 0, h, 0, m, q, mx);
+    std::printf("  fit parity %-20s GPU vs CPU: mean %.4f /255, p99 %.0f, max %d\n", paper, m, q, mx);
+    CHECK(m <= 1.0 && q <= 3.0);
+    {  // a tiled export (tiles of 256 px) of the same frame: the same pixels as the whole-frame render, and as close to the CPU
+      engine::point::Params r = engine::point::resolve(p, cam, nullptr);
+      std::vector<std::uint8_t> img;
+      int tw0 = 0, th0 = 0;
+      engine::GpuStats st;
+      const bool okT = rig.exportTiled(p, r, src, 0, 41, 256, false, 0.f, [&](int ow, int oh) { tw0 = ow; th0 = oh; img.assign(std::size_t(ow) * oh * 4, 255); },
+                                       [&](int x, int y, int tw, int th, const std::uint8_t* rgba, std::size_t stride) {
+                                         for (int j = 0; j < th; ++j) std::memcpy(img.data() + (std::size_t(y + j) * tw0 + x) * 4, rgba + std::size_t(j) * stride, std::size_t(tw) * 4);
+                                         return true;
+                                       },
+                                       &st, err, nullptr);
+      if (!okT || tw0 != w || th0 != h) {
+        std::printf("  fit tiled %s: export failed: %s\n", paper, err.c_str());
+        ++g_failures;
+      } else {
+        double mt, qt, mt2, qt2;
+        int mxt, mxt2;
+        absDiff(img.data(), out[1], 0, h, 0, mt, qt, mxt);
+        absDiff(img.data(), out[0], 0, h, 0, mt2, qt2, mxt2);
+        std::printf("  fit tiled %-20s vs whole GPU frame: mean %.4f max %d | vs CPU: mean %.4f p99 %.0f max %d\n", paper, mt, mxt, mt2, qt2, mxt2);
+        CHECK(mt2 <= 1.0 && qt2 <= 3.0 && mxt == 0);  // tiles reproduce the whole frame exactly, the low planes included
+      }
+    }
+    double ms, qs, mc, qc;
+    int mxs, mxc;
+    absDiff(out[1], out[2], 0, h, 0, ms, qs, mxs);
+    absDiff(out[0], out[2], 0, h, 0, mc, qc, mxc);
+    std::printf("  fit %-20s whole frame: GPU fit vs GPU no-fit mean %.3f p99 %.0f max %d (CPU fit vs GPU no-fit mean %.3f max %d)\n", paper, ms, qs, mxs, mc, mxc);
+    CHECK(ms > 0.3 && mxs >= 8);  // the fit changes the frame on the GPU as much as on the CPU
+    CHECK(std::fabs(ms - mc) < 0.1 * mc);
+    for (int k = 0; k < 3; ++k) std::free(out[k]);
+  }
+  // timing (median of 5 frames, GPU ms and wall incl. readback): the 1600 px preview and the 12 MP frame, film on, fit on vs DAPPLE_FILM_RANGE_FIT=0
+  for (const std::pair<int, int>& sz : {std::pair<int, int>{1600, 1067}, {4000, 3000}}) {
+    const SourceImage big = makeScene(sz.first, sz.second);
+    dapple::gpu::Rig rigBig(ctx, big, cam);
+    for (const char* paper : {"none", "kodak_portra_endura"})
+      for (const char* fitOn : {"1", "0"}) {
+        setFit(fitOn);
+        EditParams p;
+        p.filmStock = "kodak_portra_400";
+        p.filmPaper = paper;
+        FastOptions fo;
+        fo.spatial = SpatialQuality::Full;
+        engine::point::Params r = engine::point::resolve(p, cam, nullptr);
+        std::vector<double> gms, wall;
+        for (int i = 0; i < 7; ++i) {
+          engine::GpuStats st;
+          int bw = 0, bh = 0;
+          const auto t0 = Clock::now();
+          std::uint8_t* o = rigBig.render(p, r, big, fo, 41, bw, bh, &st, err, 0, 0.f, nullptr);
+          const double ms = msSince(t0);
+          std::free(o);
+          if (i >= 2) gms.push_back(st.gpuMs), wall.push_back(ms);
+        }
+        std::sort(gms.begin(), gms.end());
+        std::sort(wall.begin(), wall.end());
+        std::printf("  timing %dx%d %-20s fit %s: GPU %.2f ms, wall %.2f ms (median of 5)\n", sz.first, sz.second, paper, fitOn[0] == '1' ? "on " : "off", gms[2], wall[2]);
+      }
+    setFit("1");
+  }
+}
+
 // Film windows (stage 2 of the film without frame-sized planes): the same film frame rendered as one window (the whole-frame path) and as tiled
 // exports of 256, 512 and 1024 px must give identical pixels; every tile recomputes E2 and q inside its window from the low planes of the picture.
 // Also prints the halo of the stocks. DAPPLE_FILM_TILES_LIST=1 prints the class of every stock of the library and stops.
@@ -942,6 +1107,11 @@ int main(int argc, char** argv) {
   }
   if (argc >= 2 && std::string(argv[1]) == "tiles") {
     testTiles();
+    std::printf(g_failures ? "FAILED: %d check(s)\n" : "ok\n", g_failures);
+    return g_failures ? 1 : 0;
+  }
+  if (argc >= 2 && std::string(argv[1]) == "fit") {
+    testFit();
     std::printf(g_failures ? "FAILED: %d check(s)\n" : "ok\n", g_failures);
     return g_failures ? 1 : 0;
   }

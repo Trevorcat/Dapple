@@ -335,6 +335,118 @@ inline float fsmooth(float a, float ib, float x) {  // smooth(a, b, x) with ib =
   return t * t * (3.f - 2.f * t);
 }
 
+// cube root for x > 0 normal: integer bit trick (~4 % error) + one Halley step (cubic convergence, error 3e-5)
+inline float fcbrt(float x) {
+  const float y = fbits(ubits(x) / 3u + 709921077u);
+  const float y3 = y * y * y;
+  return y * (y3 + 2.f * x) / (2.f * y3 + x);
+}
+
+}  // namespace
+
+// 2D gain table: rows = L (anchored log luminance, uniform steps kHL, finer around the clip fade), columns = b (base EV, steps kHB).
+// Outside the domain gE does not change (b below min(lo, lyn, key) or above max(hi, lyn + 7, key); L below the noise floor cannot occur, above
+// bmax + 1.5 / the clip fade the detail clamp and the fade have saturated), so clamping the lookup is exact. Cells hold {g - 1, chroma factor
+// of a darkening - 1}: zero stays exactly zero through the bilinear lookup (a pixel the fit does not touch comes out bit-exact).
+struct GainTable {
+  float Llo = 0.f, ic = 16.f, Lz0 = 0.f, zw = 0.f, kz = 0.f;
+  float segSt[5] = {0, 0, 0, 0, 0}, segLen[5] = {0, 0, 0, 0, 0}, segSc[5] = {0, 0, 0, 0, 0};  // column coordinate: sum of clamp(b - st, 0, len) * sc
+  int nr = 2, nc = 2;
+  std::vector<float> d;  // (r * nc + c) * 2
+};
+
+namespace {
+
+constexpr float kHL = 1.f / 16.f, kHB = 1.f / 32.f, kJump = 1.f / 256.f;
+constexpr int kFine = 8;  // subdivisions of the L rows inside the clip fade zone
+
+std::shared_ptr<const GainTable> buildGainTable(const HdrField& f, const HdrParams& p, const HdrRowConsts& k) {
+  auto t = std::make_shared<GainTable>();
+  const float ev = p.ev, lyn = k.lyn, lcl = k.lcl;
+  const float gmin = f.lmin + ev, gmax = f.lmin + float(f.nb - 1) * f.lstep + ev;
+  const float bA = std::min(std::max(std::min(std::min(p.lo, lyn), p.key), gmin), p.lo - 2.f * kJump);
+  float bB = std::min(std::max(std::max(p.hi, lyn + 7.f), p.key), gmax);
+  bB = std::max(bB, std::max(bA + 0.25f, p.hi + 2.f * kJump));
+  // the detail slope of baseGain jumps at lo (above it) and at hi (below it): a one-cell segment of width kJump holds each jump, so the lookup keeps it
+  std::vector<float> bnodes{bA};
+  int nseg = 0;
+  float cur = bA;
+  auto addSeg = [&](float to, int cells) {
+    if (nseg >= 5 || !(to > cur)) return;
+    t->segSt[nseg] = cur, t->segLen[nseg] = to - cur, t->segSc[nseg] = float(cells) / (to - cur);
+    for (int j = 1; j <= cells; ++j) bnodes.push_back(j == cells ? to : cur + (to - cur) * float(j) / float(cells));
+    cur = to;
+    ++nseg;
+  };
+  auto addCoarse = [&](float to) { if (to > cur) addSeg(to, int(std::ceil((to - cur) / kHB))); };
+  if (p.lo > bA && p.lo + kJump < bB) addCoarse(p.lo), addSeg(p.lo + kJump, 1);
+  if (p.hi - kJump > cur && p.hi < bB) addCoarse(p.hi - kJump), addSeg(p.hi, 1);
+  addCoarse(bB);
+  t->nc = int(bnodes.size());
+  const float Llo = std::log2(kFloor) + ev;
+  float Lhi = std::max(bB + 1.5f, lcl);
+  int nf = 0, i0 = 1 << 28;  // i0: index of the last coarse row before the fine zone
+  float Lz0 = Llo;
+  if (p.hp > 0.f) {  // the clip fade lives in [lcl - 0.4, lcl - 0.03]: finer rows there
+    i0 = std::max(0, int(std::floor((lcl - 0.4f - Llo) / kHL)));
+    Lz0 = Llo + float(i0) * kHL;
+    nf = std::max(1, int(std::ceil((lcl - 0.03f - Lz0) / kHL)));
+    Lhi = std::max(Lhi, Lz0 + float(nf) * kHL);
+  }
+  const int ncoarse = int(std::ceil((Lhi - Llo) / kHL)) + 1;
+  t->Llo = Llo, t->ic = 1.f / kHL, t->Lz0 = Lz0;
+  t->zw = float(nf) * kHL, t->kz = nf ? float(kFine - 1) / kHL : 0.f;
+  t->nr = ncoarse + 1 + nf * (kFine - 1);
+  t->d.assign(std::size_t(t->nr) * t->nc * 2, 0.f);
+  // per column (b): the parts of gE that depend on b only
+  std::vector<float> glRaw(t->nc), fadeUp(t->nc), kcf(t->nc), bv(bnodes);
+  for (int c = 0; c < t->nc; ++c) {
+    const float b = bv[c];
+    float sl;
+    glRaw[c] = baseGain(p, b, &sl);
+    fadeUp[c] = smooth(lyn, lyn + 3.f, b);
+    kcf[c] = std::min(0.5f * (1.f / std::max(sl, 0.4f) - 1.f), 0.35f) * smooth(lyn + 3.f, lyn + 7.f, b);
+  }
+  const float kExpSc = (1.f - kKappa) / 3.f;
+  for (int r = 0; r < t->nr; ++r) {
+    float L;
+    if (r <= i0) L = Llo + float(r) * kHL;  // coarse rows below the fine zone
+    else if (r <= i0 + nf * kFine) L = Lz0 + float(r - i0) * (kHL / float(kFine));
+    else L = Lz0 + float(nf) * kHL + float(r - i0 - nf * kFine) * kHL;
+    const float fadeDn = 1.f - smooth(lcl - 0.4f, lcl - 0.03f, L);
+    float* row = t->d.data() + std::size_t(r) * t->nc * 2;
+    for (int c = 0; c < t->nc; ++c) {
+      const float gl = glRaw[c];
+      const float gE = (gl > 0.f ? gl * fadeUp[c] : (gl < 0.f ? gl * fadeDn : 0.f)) + std::min(std::max(L - bv[c], -1.5f), 1.5f) * kcf[c];
+      row[2 * c] = fexp2(gE) - 1.f;
+      row[2 * c + 1] = gE < 0.f ? fexp2(gE * kExpSc) - 1.f : 0.f;
+    }
+  }
+  return t;
+}
+
+std::shared_ptr<const GainTable> gainTableFor(const HdrField& f, const HdrParams& p, const HdrRowConsts& k) {
+  struct Entry {
+    float key[12];
+    std::shared_ptr<const GainTable> t;
+  };
+  static std::mutex mu;
+  static std::vector<Entry> cache;
+  Entry e;
+  const float kv[12] = {p.ev, p.key, p.yn, p.yclip, p.lo, p.hi, p.ls, p.hp, f.lmin, f.lstep, float(f.nb), 0.f};
+  std::memcpy(e.key, kv, sizeof kv);
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    for (const Entry& c : cache)
+      if (std::memcmp(c.key, e.key, sizeof kv) == 0) return c.t;
+  }
+  e.t = buildGainTable(f, p, k);
+  std::lock_guard<std::mutex> lk(mu);
+  if (cache.size() >= 6) cache.erase(cache.begin());
+  cache.push_back(e);
+  return e.t;
+}
+
 }  // namespace
 
 HdrRowConsts HdrRowConsts::make(const HdrField& f, const HdrParams& p) {
@@ -346,22 +458,51 @@ HdrRowConsts HdrRowConsts::make(const HdrField& f, const HdrParams& p) {
   k.invLstep = 1.f / f.lstep;
   k.invUp = 1.f / std::max(p.hi - p.key, 1e-6f);
   k.invDn = 1.f / std::max(p.key - p.lo, 1e-6f);
+  k.tab = gainTableFor(f, p, k);
   return k;
 }
 
-void applyRow(const HdrField& f, const HdrRowConsts& k, const float* u, const float* v, const float* gain, float* rgb, int n) {
+void applyRow(const HdrField& f, const HdrRowConsts& k, const float* u, const float* v, const float* gain, float* rgb, int n, RowScratch* scr) {
   const HdrParams& p = k.p;
+  const GainTable& T = *k.tab;
   const float g3[3] = {gain ? gain[0] : 1.f, gain ? gain[1] : 1.f, gain ? gain[2] : 1.f};
   const float ig3[3] = {g3[0] > 0.f ? 1.f / g3[0] : 0.f, g3[1] > 0.f ? 1.f / g3[1] : 0.f, g3[2] > 0.f ? 1.f / g3[2] : 0.f};
   const float zmax = float(f.nb - 1), gwm = float(f.gw - 1), ghm = float(f.gh - 1);
   const float lfloor = std::log2(kFloor), lhi = f.lmin + zmax * f.lstep;
-  const float lyn = k.lyn, lcl = k.lcl, key = p.key, lo = p.lo, hi = p.hi, ls675 = p.ls * 6.75f, hp = p.hp, ev = p.ev;
-  const float kExpSc = (1.f - kKappa) / 3.f;
+  const float ev = p.ev;
   const float yn5 = 0.5f * p.yn, iyn = 1.f / (11.5f * p.yn);
+  const int gwi = f.gw, ghi = f.gh, nbi = f.nb;
   const std::size_t sy = std::size_t(f.gw) * 2, sz = std::size_t(f.gh) * f.gw * 2;
+  const float* gd = f.g.data();
+  // a row with one v: the grid's y interpolation is done once per column and z (profile[z][x] = {num, den})
+  bool vconst = n > 0;
+  for (int i = 1; i < n; ++i) vconst &= v[i] == v[0];
+  RowScratch local;
+  const float* prof = nullptr;
+  if (vconst) {
+    RowScratch& s = scr ? *scr : local;
+    if (s.v != v[0] || s.field != gd || s.prof.size() != std::size_t(nbi) * sy) {
+      const float gy = std::min(std::max(v[0], 0.f), 1.f) * ghm;
+      const int y0 = std::min(int(gy), ghi - 2);
+      const float fy = gy - float(y0);
+      s.prof.resize(std::size_t(nbi) * sy);
+      for (int z = 0; z < nbi; ++z) {
+        const float* a = gd + (std::size_t(z) * ghi + y0) * sy;
+        const float* b = a + sy;
+        float* o = s.prof.data() + std::size_t(z) * sy;
+        for (std::size_t j = 0; j < sy; ++j) o[j] = a[j] + fy * (b[j] - a[j]);
+      }
+      s.v = v[0], s.field = gd;
+    }
+    prof = s.prof.data();
+  }
+  const float tLlo = T.Llo, tic = T.ic, tLz0 = T.Lz0, tzw = T.zw, tkz = T.kz;
+  const float rmax = float(T.nr - 1), cmax = float(T.nc - 1);
+  const int nrI = T.nr, ncI = T.nc;
+  const std::size_t tsy = std::size_t(T.nc) * 2;
   for (int i0 = 0; i0 < n; i0 += kChunk) {
     const int m = std::min(kChunk, n - i0);
-    float R[kChunk], G[kChunk], B[kChunk], Y[kChunk], LY[kChunk], LC[kChunk], BB[kChunk];
+    float R[kChunk], G[kChunk], B[kChunk], Y[kChunk], LC[kChunk], BB[kChunk];
     float* px = rgb + 3 * std::size_t(i0);
     for (int i = 0; i < kChunk; ++i) {
       const int j = i < m ? i : m - 1;
@@ -369,76 +510,114 @@ void applyRow(const HdrField& f, const HdrRowConsts& k, const float* u, const fl
       G[i] = std::max(px[3 * j + 1] * g3[1], 0.f);
       B[i] = std::max(px[3 * j + 2] * g3[2], 0.f);
       Y[i] = kLumR * R[i] + kLumG * G[i] + kLumB * B[i];
-      LY[i] = flog2(std::max(Y[i], 1e-9f));
-      LC[i] = std::max(LY[i] - ev, lfloor);  // = log2(max(Y 2^-ev, kFloor))
+      LC[i] = std::max(flog2(std::max(Y[i], 1e-9f)) - ev, lfloor);  // = log2(max(Y 2^-ev, kFloor))
     }
-    // base layer: trilinear slice of the grid. The cell indices and fractions come from a vectorised pass, the gathers follow (scalar)
+    // base layer: slice of the grid at (u, v, lc0): cell indices and fractions from a vectorised pass, then the reads
     int OFF[kChunk];
-    float FX[kChunk], FY[kChunk], FZ[kChunk], LCC[kChunk];
-    const int gwi = f.gw, ghi = f.gh;
+    float FX[kChunk], FY[kChunk], FZ[kChunk], LCC[kChunk], DEN[kChunk];
     for (int i = 0; i < kChunk; ++i) {
       const int j = i < m ? i : m - 1;
       const float lc0 = LC[i];
-      const float gx = std::min(std::max(u[i0 + j], 0.f), 1.f) * gwm, gy = std::min(std::max(v[i0 + j], 0.f), 1.f) * ghm;
+      const float gx = std::min(std::max(u[i0 + j], 0.f), 1.f) * gwm;
+      const float gy = std::min(std::max(v[i0 + j], 0.f), 1.f) * ghm;
       const float gz = std::min(std::max((lc0 - f.lmin) * k.invLstep, 0.f), zmax);
-      const int x0 = std::min(int(gx), gwi - 2), y0 = std::min(int(gy), ghi - 2), z0 = std::min(int(gz), f.nb - 2);
+      const int x0 = std::min(int(gx), gwi - 2), y0 = std::min(int(gy), ghi - 2), z0 = std::min(int(gz), nbi - 2);
       FX[i] = gx - float(x0), FY[i] = gy - float(y0), FZ[i] = gz - float(z0);
-      OFF[i] = ((z0 * ghi + y0) * gwi + x0) * 2;
+      OFF[i] = prof ? (z0 * gwi + x0) * 2 : ((z0 * ghi + y0) * gwi + x0) * 2;
       LCC[i] = std::min(std::max(lc0, f.lmin), lhi);
     }
-    const float* gd = f.g.data();
-    for (int i = 0; i < kChunk; ++i) {
-      const float fx = FX[i], fy = FY[i], fz = FZ[i];
-      const float* c = gd + OFF[i];
-      float acc[4] = {0.f, 0.f, 0.f, 0.f};  // {num, den} of the cell x0 and of x0 + 1
-      for (int dz = 0; dz < 2; ++dz) {
-        const float wz = dz ? fz : 1.f - fz;
-        for (int dy = 0; dy < 2; ++dy) {
-          const float wzy = wz * (dy ? fy : 1.f - fy);
-          const float* q = c + std::size_t(dz) * sz + std::size_t(dy) * sy;
-          const float w0 = wzy * (1.f - fx), w1 = wzy * fx;
-          acc[0] += w0 * q[0], acc[1] += w0 * q[1], acc[2] += w1 * q[2], acc[3] += w1 * q[3];
-        }
+    if (prof) {
+      for (int i = 0; i < kChunk; ++i) {
+        const float fx = FX[i], fz = FZ[i];
+        const float* c = prof + OFF[i];
+        const float* c2 = c + sy;
+        float a[2], b2[2];  // {num, den} lerped in x at the two z rows, then in z (two lanes: the SLP vectoriser takes it as one 2-wide op)
+        for (int q = 0; q < 2; ++q) a[q] = c[q] + fx * (c[2 + q] - c[q]), b2[q] = c2[q] + fx * (c2[2 + q] - c2[q]);
+        BB[i] = a[0] + fz * (b2[0] - a[0]);  // num
+        DEN[i] = a[1] + fz * (b2[1] - a[1]);
       }
-      BB[i] = acc[0] + acc[2];  // num; den follows
-      LCC[i] = (BB[i] + kPrior * LCC[i]) / (acc[1] + acc[3] + kPrior) + ev;
+#pragma clang loop vectorize(enable) interleave(enable)
+      for (int i = 0; i < kChunk; ++i) BB[i] = (BB[i] + kPrior * LCC[i]) / (DEN[i] + kPrior) + ev;
+    } else {
+      for (int i = 0; i < kChunk; ++i) {
+        const float fx = FX[i], fy = FY[i], fz = FZ[i];
+        const float* c = gd + OFF[i];
+        float acc[4] = {0.f, 0.f, 0.f, 0.f};  // {num, den} of the cell x0 and of x0 + 1
+        for (int dz = 0; dz < 2; ++dz) {
+          const float wz = dz ? fz : 1.f - fz;
+          for (int dy = 0; dy < 2; ++dy) {
+            const float wzy = wz * (dy ? fy : 1.f - fy);
+            const float* q = c + std::size_t(dz) * sz + std::size_t(dy) * sy;
+            const float w0 = wzy * (1.f - fx), w1 = wzy * fx;
+            acc[0] += w0 * q[0], acc[1] += w0 * q[1], acc[2] += w1 * q[2], acc[3] += w1 * q[3];
+          }
+        }
+        BB[i] = (acc[0] + acc[2] + kPrior * LCC[i]) / (acc[1] + acc[3] + kPrior) + ev;
+      }
     }
-    for (int i = 0; i < kChunk; ++i) BB[i] = LCC[i];
-    float O[3][kChunk];
+    // gain table lookup (bilinear in (L, b))
+    int TO[kChunk];
+    float TFR[kChunk], TFC[kChunk];
+    for (int i = 0; i < kChunk; ++i) {
+      const float L = LC[i] + ev;
+      float s = (L - tLlo) * tic + tkz * std::min(std::max(L - tLz0, 0.f), tzw);
+      s = std::min(std::max(s, 0.f), rmax);
+      const int r0 = std::min(int(s), nrI - 2);
+      float cc = 0.f;
+      for (int q = 0; q < 5; ++q) cc += std::min(std::max(BB[i] - T.segSt[q], 0.f), T.segLen[q]) * T.segSc[q];
+      cc = std::min(cc, cmax);
+      const int c0 = std::min(int(cc), ncI - 2);
+      TFR[i] = s - float(r0), TFC[i] = cc - float(c0);
+      TO[i] = (r0 * ncI + c0) * 2;
+    }
+    float DG[kChunk], DS[kChunk];
+    const float* td = T.d.data();
+    for (int i = 0; i < kChunk; ++i) {
+      const float* q = td + TO[i];
+      const float* q2 = q + tsy;
+      const float fc = TFC[i], fr = TFR[i];
+      const float a0 = q[0] + fc * (q[2] - q[0]), a1 = q2[0] + fc * (q2[2] - q2[0]);
+      const float s0 = q[1] + fc * (q[3] - q[1]), s1 = q2[1] + fc * (q2[3] - q2[1]);
+      DG[i] = a0 + fr * (a1 - a0);
+      DS[i] = s0 + fr * (s1 - s0);
+    }
+    // chroma factor: a darkening from the table, a lift from the noise-floor smooth of Y
+    float SC[kChunk];
+    unsigned need = 0u;
 #pragma clang loop vectorize(enable) interleave(enable)
     for (int i = 0; i < kChunk; ++i) {
-      const float b = BB[i], L = LC[i] + ev;
-      // gainEv (baseGain + detail), branchless
-      const float tdn = std::min(std::max((b - lo) * k.invDn, 0.f), 1.f), qdn = 1.f - tdn;
-      const float uup = std::min(std::max((b - key) * k.invUp, 0.f), 1.f);
-      const bool below = b < key;
-      float gl = below ? ls675 * tdn * qdn * qdn : -hp * uup * uup;
-      const float slDn = (b > lo) ? 1.f + ls675 * (qdn * qdn - 2.f * tdn * qdn) * k.invDn : 1.f;
-      const float slUp = (b < hi) ? 1.f - hp * 2.f * uup * k.invUp : 1.f;
-      const float sl = below ? slDn : slUp;
-      const float fadeUp = fsmooth(lyn, 1.f / 3.f, b), fadeDn = 1.f - fsmooth(lcl - 0.4f, 1.f / 0.37f, L);
-      gl = gl > 0.f ? gl * fadeUp : (gl < 0.f ? gl * fadeDn : gl);
-      const float kc = std::min(0.5f * (1.f / std::max(sl, 0.4f) - 1.f), 0.35f);
-      const float det = std::min(std::max(L - b, -1.5f), 1.5f) * kc * fsmooth(lyn + 3.f, 0.25f, b);
-      const float gE = gl + det;  // log2 of the gain: g = 2^gE, cbrt(g) = 2^(gE/3), and the chroma exponent needs no pow
-      const float g = fexp2(gE);
-      const float scDn = fexp2(gE * kExpSc);
-      const float scUp = 1.f + (fsmooth(yn5, iyn, Y[i]) - 1.f) * std::min((g - 1.f) * 2.f, 1.f);
-      const float sc = gE < 0.f ? scDn : (gE > 0.f ? scUp : 1.f);
-      const float Yg = g * Y[i];
-      // chroma in the cube-root space, divided by cbrt(g Y): channel c becomes s_c = 1 + (cbrt(rgb_c / Y) - 1) sc, out_c = g Y s_c^3 / sum(lum_c s_c^3)
-      // (sc == 1 gives s_c^3 = rgb_c / Y, so the step is exactly rgb * g)
-      const float in[3] = {R[i], G[i], B[i]};
-      float s3[3];
-      for (int c = 0; c < 3; ++c) {
-        const float t = in[c] > 0.f ? fexp2((flog2(std::max(in[c], 1e-30f)) - LY[i]) * (1.f / 3.f)) : 0.f;
-        const float s = std::max(1.f + (t - 1.f) * sc, 0.f);
-        s3[c] = s * s * s;
+      const float dg = DG[i];
+      const float scUp = 1.f + (fsmooth(yn5, iyn, Y[i]) - 1.f) * std::min(dg * 2.f, 1.f);
+      const float sc = dg < 0.f ? 1.f + DS[i] : (dg > 0.f ? scUp : 1.f);
+      SC[i] = Y[i] <= 1e-9f ? 1.f : sc;
+      need |= SC[i] != 1.f ? 1u : 0u;
+    }
+    float O[3][kChunk];
+    if (need == 0u) {  // the fit leaves the chroma of this chunk alone: rgb * g
+      for (int i = 0; i < kChunk; ++i) {
+        const float g = 1.f + DG[i];
+        O[0][i] = R[i] * g * ig3[0], O[1][i] = G[i] * g * ig3[1], O[2][i] = B[i] * g * ig3[2];
       }
-      const float S = kLumR * s3[0] + kLumG * s3[1] + kLumB * s3[2];
-      const float nrm = Yg * S > 1e-12f ? Yg / S : 0.f;
-      const bool plain = Y[i] <= 1e-9f || sc == 1.f;
-      for (int c = 0; c < 3; ++c) O[c][i] = (plain ? in[c] * g : s3[c] * nrm) * ig3[c];
+    } else {
+#pragma clang loop vectorize(enable) interleave_count(2)
+      for (int i = 0; i < kChunk; ++i) {
+        const float g = 1.f + DG[i], sc = SC[i];
+        const float Yg = g * Y[i];
+        // chroma in the cube-root space, divided by cbrt(g Y): channel c becomes s_c = 1 + (cbrt(rgb_c / Y) - 1) sc, out_c = g Y s_c^3 / sum(lum_c s_c^3)
+        // (sc == 1 gives s_c^3 = rgb_c / Y, so the step is exactly rgb * g)
+        const float iY = 1.f / std::max(Y[i], 1e-9f);
+        const float in[3] = {R[i], G[i], B[i]};
+        float s3[3];
+        for (int c = 0; c < 3; ++c) {
+          const float t = fcbrt(std::max(in[c] * iY, 1e-30f));
+          const float s = std::max(1.f + (t - 1.f) * sc, 0.f);
+          s3[c] = s * s * s;
+        }
+        const float S = kLumR * s3[0] + kLumG * s3[1] + kLumB * s3[2];
+        const float nrm = Yg * S > 1e-12f ? Yg / S : 0.f;
+        const bool plain = sc == 1.f;
+        for (int c = 0; c < 3; ++c) O[c][i] = (plain ? in[c] * g : s3[c] * nrm) * ig3[c];
+      }
     }
     for (int i = 0; i < m; ++i) {
       px[3 * i] = O[0][i];
