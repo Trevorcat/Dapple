@@ -528,9 +528,9 @@ void testBench(GpuCtx& G) {
     ef::GpuFilmTables gt;
     ef::GpuFilmPlanRes pr;
     CHECK(ef::uploadGpuTables(*G.core, tb, gt, err) && ef::uploadGpuPlan(*G.core, r, pr, err));
-    std::vector<double> gpuMs, wall;
+    std::vector<double> gpuMs, wall, minPass;
     ImageF out;
-    for (int i = 0; i < 12; ++i) {
+    for (int i = 0; i < 16; ++i) {
       double ms = 0;
       const auto t0 = Clock::now();
       if (!gpuFilm(*G.core, r, gt, pr, src, b.w, b.h, out, &ms, err)) {
@@ -540,6 +540,8 @@ void testBench(GpuCtx& G) {
       }
       if (i >= 2) {
         gpuMs.push_back(ms);
+        if (minPass.size() != g_lastPasses.size()) minPass.assign(g_lastPasses.size(), 1e30);
+        for (std::size_t q = 0; q < g_lastPasses.size(); ++q) minPass[q] = std::min(minPass[q], g_lastPasses[q].ms);  // per-pass minimum over the timed frames (shared machine)
         wall.push_back(msSince(t0));
       }
     }
@@ -550,7 +552,7 @@ void testBench(GpuCtx& G) {
       double tms = 0, trd = 0, twr = 0;
       std::printf("      %-34s %7s %8s %8s %7s  %s\n", b.name, "ms", "rdMB", "wrMB", "GB/s", "images");
       for (std::size_t i = 0; i < g_lastPasses.size(); ++i) {
-        const double rd = i < lg.size() ? lg[i].rdMB : 0, wr = i < lg.size() ? lg[i].wrMB : 0, ms = g_lastPasses[i].ms / (i < lg.size() && lg[i].groups > 0 ? reps : 1);
+        const double rd = i < lg.size() ? lg[i].rdMB : 0, wr = i < lg.size() ? lg[i].wrMB : 0, ms = (i < minPass.size() ? minPass[i] : g_lastPasses[i].ms) / (i < lg.size() && lg[i].groups > 0 ? reps : 1);
         std::printf("      %2zu %-31s %7.3f %8.2f %8.2f %7.1f %s\n", i, g_lastPasses[i].name.c_str(), ms, rd, wr, ms > 0 ? (rd + wr) / 1024.0 / (ms / 1000.0) : 0.0,
                     i < lg.size() ? lg[i].desc.c_str() : "");
         tms += ms, trd += rd, twr += wr;
@@ -574,7 +576,7 @@ void testBench(GpuCtx& G) {
       std::sort(gpuMs.begin(), gpuMs.end());
       std::sort(wall.begin(), wall.end());
       std::printf("  %-36s GPU %.2f ms (median of %zu%s), wall incl. readback %.2f ms\n", b.name, gpuMs[gpuMs.size() / 2], gpuMs.size(),
-                  G.dev().caps().timestamps ? ", timestamps" : "", wall[wall.size() / 2]);
+                  G.dev().caps().timestamps ? ", timestamps" : "", gpuMs[0], wall[wall.size() / 2]);
     }
     ef::releaseGpuTables(*G.core, gt);
     ef::releaseGpuPlan(*G.core, pr);

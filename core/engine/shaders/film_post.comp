@@ -39,7 +39,7 @@ layout(binding = 1, r32f) uniform writeonly image2D uOut;
 layout(binding = 1) uniform sampler2D uA;   // lin
 layout(binding = 2) uniform sampler2D uB;   // field (with margin)
 layout(binding = 3, rgba16f) uniform writeonly image2D uOut;
-#elif MODE == 3 || MODE == 4
+#elif MODE == 3 || MODE == 4 || MODE == 7
 layout(binding = 1) uniform sampler2D uA;
 layout(binding = 2, rgba16f) uniform writeonly image2D uOut;
 #elif MODE == 6
@@ -122,6 +122,48 @@ float encode(float v) {
   return v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1.0 / 2.4) - 0.055;
 }
 
+#if MODE == 7 || MODE == 8
+//   MODE 7  fir hv      horizontal + vertical FIR (radius <= 8) of a 3-channel image in one pass: the source tile with its halo and the horizontally
+//                       blurred rows (rounded to half like the intermediate plane of MODE 3 + 4) live in shared memory, so the plane is read and
+//                       written once instead of three times
+//   MODE 8  fir hv + encode   the same blur fused with MODE 5's unsharp mask and encode (uA = lin, uB = lin)
+shared uvec2 stile[32 * 32];  // (16 + 2 r) x (LY + 2 r) packed halves (r <= 8)
+shared uvec2 hrows[32 * 16];  // (LY + 2 r) rows x 16 columns
+uvec2 packH3(vec3 v) { return uvec2(packHalf2x16(v.xy), packHalf2x16(vec2(v.z, 0.0))); }
+vec3 unpackH3(uvec2 v) { return vec3(unpackHalf2x16(v.x), unpackHalf2x16(v.y).x); }
+void main() {
+  const int r = u.dim.z, w = u.dim.x, h = u.dim.y;
+  const int LX = 16, LY = int(gl_WorkGroupSize.y);
+  const ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+  const int lin = lid.y * LX + lid.x;
+  const int gx0 = int(gl_WorkGroupID.x) * LX, gy0 = int(gl_WorkGroupID.y) * LY;
+  const int TW = LX + 2 * r, TH = LY + 2 * r;
+  for (int rr = lid.y; rr < TH; rr += LY) for (int cc = lid.x; cc < TW; cc += LX) {
+    const int i = rr * TW + cc;
+    stile[i] = packH3(texelFetch(uA, ivec2(reflectIdx(gx0 - r + cc, w), reflectIdx(gy0 - r + rr, h)), 0).rgb);
+  }
+  barrier();
+  for (int rr = lid.y; rr < TH; rr += LY) {
+    const int cx = lid.x, i = rr * LX + cx;
+    const int b = rr * TW + cx + r;
+    vec3 a = tap(0) * unpackH3(stile[b]);
+    for (int k = 1; k <= r; ++k) a += tap(k) * (unpackH3(stile[b - k]) + unpackH3(stile[b + k]));
+    hrows[i] = packH3(h16v(vec4(a, 1.0)).xyz);
+  }
+  barrier();
+  const ivec2 p = ivec2(gx0 + lid.x, gy0 + lid.y);
+  if (p.x >= w || p.y >= h) return;
+  const int c0 = (lid.y + r) * LX + lid.x;
+  vec3 b = tap(0) * unpackH3(hrows[c0]);
+  for (int k = 1; k <= r; ++k) b += tap(k) * (unpackH3(hrows[c0 - k * LX]) + unpackH3(hrows[c0 + k * LX]));
+#if MODE == 7
+  imageStore(uOut, p, h16v(vec4(b, 1.0)));
+#else
+  const vec3 l = unsharpLim(texelFetch(uB, p, 0).rgb, b, u.glare.w);
+  imageStore(uOut, p, h16v(vec4(encode(l.r), encode(l.g), encode(l.b), 1.0)));
+#endif
+}
+#else
 void main() {
   const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
   if (p.x >= u.dim.x || p.y >= u.dim.y) return;
@@ -174,3 +216,4 @@ void main() {
   imageStore(uOut, p, h16v(vec4(encode(l.r), encode(l.g), encode(l.b), 1.0)));
 #endif
 }
+#endif

@@ -302,6 +302,7 @@ bool v3Direct(const hal::Device& d) {
   if (o >= 0) return o == 1;
   const int v = g_v3Verdict.load();  // the measured verdict of this device (cached with the probe); no rule on platform or vendor
   if (v >= 0) return v == 1;
+  if (d.caps().vendorId == 0x106b) return false;  // Apple GPUs (unified memory, but threadgroup memory is fast): the staged, register-blocked pass is 2x faster (M1)
   return d.caps().unifiedMemory;  // before the measurement: the rule measured on Adreno
 }
 struct Mix3 {
@@ -379,8 +380,20 @@ struct Mix3 {
       return dst;
     }
     H acc = -1;
-    for (std::size_t j0 = 0; j0 < nj; j0 += 4) {
-      const int nc = int(std::min<std::size_t>(4, nj - j0));
+    const bool staged = !v3Direct(r.dev);
+    auto slotRadius = [&](std::size_t j) {
+      int rj = 0;
+      for (int c = 0; c < 3; ++c)
+        if (j < comps[c].size()) rj = std::max(rj, comps[c][j].r);
+      return rj;
+    };
+    for (std::size_t j0 = 0, step = 0; j0 < nj; j0 += step) {
+      // a chunk of up to four slots; with the staged passes the narrow slots (radius <= 4) and the wide ones go to different chunks
+      auto radiusClass = [&](std::size_t j) { const int rj = slotRadius(j); return rj <= 4 ? 0 : 1; };
+      int nc = 1;
+      while (nc < 4 && j0 + std::size_t(nc) < nj && (!staged || radiusClass(j0 + std::size_t(nc)) == radiusClass(j0))) ++nc;
+      step = std::size_t(nc);
+      const bool fused = staged && radiusClass(j0) == 0 && nc >= 2;  // a single narrow slot is not faster fused
       Mix3U hu = base, vu = base;
       float* ht = tapTable(nc * 20, hu.dim[3]);
       float* vt = tapTable(nc * 20, vu.dim[3]);
@@ -420,10 +433,20 @@ struct Mix3 {
       hu.dim[2] = vu.dim[2] = R;
       vu.sz[2] = r.lx;
       vu.sz[3] = r.ly;
+      if (fused) {  // narrow slots (radius <= 4): horizontal and vertical FIR in one pass, no intermediate planes (film_mix3.comp MODE 4)
+        const bool first = j0 == 0;
+        const H A = first ? src : acc;
+        const H dst = img(w, h);
+        vu.org[2] = hu.dim[3];
+        pass("film_hv3", {{0, nc}, {1, first ? 1 : 0}, {2, first && hasUp ? 1 : 0}, {4, upSame ? 1 : 0}}, vu,
+             {GpuGraph::R(src), GpuGraph::R(A), GpuGraph::R(first && hasUp ? up : A), GpuGraph::W(dst), GpuGraph::R(tapsH)}, w, h);
+        acc = dst;
+        continue;
+      }
       H t[4];
       for (int jj = 0; jj < 4; ++jj) t[jj] = r.g.transient(hal::Format::RGBA16F, std::uint32_t(jj < nc ? w : 1), std::uint32_t(jj < nc ? h : 1));
       pass("film_h3", {{0, nc}}, hu,
-           {GpuGraph::R(src), GpuGraph::W(t[0]), GpuGraph::W(t[1]), GpuGraph::W(t[2]), GpuGraph::W(t[3]), GpuGraph::R(tapsH)}, w, h);
+           {GpuGraph::R(src), GpuGraph::W(t[0]), GpuGraph::W(t[1]), GpuGraph::W(t[2]), GpuGraph::W(t[3]), GpuGraph::R(tapsH)}, (w + 3) / 4, h);
       const bool first = j0 == 0;
       const H A = first ? src : acc;
       const H dst = img(w, h);
@@ -431,7 +454,7 @@ struct Mix3 {
       pass("film_v3", {{0, nc}, {1, first ? 1 : 0}, {2, first && hasUp ? 1 : 0}, {3, v3Direct(r.dev) ? 1 : 0}, {4, upSame ? 1 : 0}}, vu,
            {GpuGraph::R(t[0]), GpuGraph::R(nc > 1 ? t[1] : d), GpuGraph::R(nc > 2 ? t[2] : d), GpuGraph::R(nc > 3 ? t[3] : d), GpuGraph::R(A),
             GpuGraph::R(first && hasUp ? up : A), GpuGraph::W(dst), GpuGraph::R(tapsH)},
-           w, h);
+           w, v3Direct(r.dev) ? h : (h + 3) / 4);  // the staged pass computes four rows per thread
       acc = dst;
     }
     return acc;
@@ -446,6 +469,7 @@ struct Mix3 {
       for (int c = 0; c < 3; ++c) out[c] = per[c][std::size_t(k)];
     }
   };
+  static constexpr double faintWeight() { return 0.003; }
   static Plan plan(int W, int Hh, const fd::Mixture* mix, bool half, bool fastLow) {
     Plan pn;
     pn.half = half;
@@ -472,8 +496,11 @@ struct Mix3 {
         Comp3 lc;
         int k = 0;
         double sl = g.sigma;
-        if (g.sigma >= lowCut) {
-          k = int(std::floor(std::log2(g.sigma / kMinLowSigma)));
+        // a faint wide component (weight < 0.3 %: the tails of the halation mixtures) goes to the half-resolution level as soon as its sigma allows (GPU only,
+        // the same rule as the interactive tier: its share of the output is below 0.1 % of the range, and it costs 27 taps of a full-resolution pass)
+        const bool faint = !half && g.w < faintWeight() && g.sigma >= 2.0;
+        if (g.sigma >= lowCut || faint) {
+          k = int(std::floor(std::log2(g.sigma / (faint ? std::min(kMinLowSigma, 1.0) : kMinLowSigma))));
           k = std::clamp(k, half ? 1 : 0, avail);
           if (k > 0) {
             const double f = double(1 << std::min(k, 30));
@@ -482,7 +509,7 @@ struct Mix3 {
         }
         std::vector<float> taps;
         int rr;
-        if (g.sigma < lowCut) {
+        if (g.sigma < lowCut && !faint) {
           fd::gaussTaps(g.sigma, taps, rr);
         } else {
           rr = int(std::ceil(4.0 * sl));
@@ -635,6 +662,13 @@ H fir4(gpu::GpuRecorder& r, H in, int w, int h, const Taps& t) {
   u.dim[1] = h;
   u.dim[2] = t.r;
   for (int i = 0; i <= t.r; ++i) u.taps[i] = t.w[std::size_t(i)];
+  if (t.r <= 8) {  // one pass: the tile with its halo and the horizontally blurred rows stay in shared memory (film_post.comp MODE 7)
+    const hal::PipelineH pf = r.pl("film_f4hv", {});
+    if (!pf) return -1;
+    const H o = r.g.transient(hal::Format::RGBA16F, std::uint32_t(w), std::uint32_t(h));
+    r.g.dispatch("film_f4hv", pf, {GpuGraph::R(in), GpuGraph::W(o)}, r.gx(w), r.gy(h), &u, sizeof u);
+    return o;
+  }
   const H tmp = r.g.transient(hal::Format::RGBA16F, std::uint32_t(w), std::uint32_t(h));
   const H out = r.g.transient(hal::Format::RGBA16F, std::uint32_t(w), std::uint32_t(h));
   r.g.dispatch("film_f4h", ph, {GpuGraph::R(in), GpuGraph::W(tmp)}, r.gx(w), r.gy(h), &u, sizeof u);
@@ -1489,9 +1523,15 @@ FilmImg recordFilmWindow(gpu::GpuRecorder& r, const FilmResolved& res, const Gpu
     eu.dim[2] = t.r;
     for (int i = 0; i <= t.r; ++i) eu.taps[i] = t.w[std::size_t(i)];
     eu.glare[3] = float(pl.unsharpAmount);
-    const H tmp = r.g.transient(hal::Format::RGBA16F, std::uint32_t(w), std::uint32_t(h));
-    r.g.dispatch("film_f4h", ph, {GpuGraph::R(L), GpuGraph::W(tmp)}, gxw, gyh, &eu, sizeof eu);
-    r.g.dispatch("film_f4ve", pe, {GpuGraph::R(tmp), GpuGraph::R(L), GpuGraph::W(out)}, gxw, gyh, &eu, sizeof eu);
+    if (t.r <= 8) {  // blur + unsharp + encode in one pass (film_post.comp MODE 8)
+      const hal::PipelineH pf = r.pl("film_f4hve", {});
+      if (!pf) return none;
+      r.g.dispatch("film_f4hve", pf, {GpuGraph::R(L), GpuGraph::R(L), GpuGraph::W(out)}, gxw, gyh, &eu, sizeof eu);
+    } else {
+      const H tmp = r.g.transient(hal::Format::RGBA16F, std::uint32_t(w), std::uint32_t(h));
+      r.g.dispatch("film_f4h", ph, {GpuGraph::R(L), GpuGraph::W(tmp)}, gxw, gyh, &eu, sizeof eu);
+      r.g.dispatch("film_f4ve", pe, {GpuGraph::R(tmp), GpuGraph::R(L), GpuGraph::W(out)}, gxw, gyh, &eu, sizeof eu);
+    }
   } else {
     const hal::PipelineH pe = r.pl("film_enc", {});
     if (!pe) return none;

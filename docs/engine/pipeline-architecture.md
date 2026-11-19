@@ -1285,6 +1285,29 @@ Passes of a 1536 x 1024 film frame through `EngineSession` + `GpuExecutor` (film
 * The half-precision planes cost 0.01-0.04 mean dE2000 against the 32-bit version of the same passes (before: 0.0000-0.012 in `film_gpu.parity`, after: 0.007-0.036).
 * `gpu_parity`, `gpu_parity_swiftshader`, `engine.gpu_*`, `film_gpu.parity`, `film_gpu.frames`, `engine.exec_*`, `engine.keys`, `engine.conformance`: pass. The graph snapshot `film_strength_100` gained `NRChroma` and `Detail` (the film frame plan now carries the neighbourhood stages of the edit, like the CPU `FrameKernels` plan): snapshot file updated.
 
+### 20.3a M1 Metal (Apple M1, native Metal HAL, `dapple_film_gpu_tests bench`, `DAPPLE_GPU_PROFILE=1 DAPPLE_GPU_PASSLOG=1`)
+
+Per-dispatch GPU timestamps (stage-boundary counters, one encoder per pass) and the nominal traffic of every pass are printed by the bench; the table is the per-pass minimum over 14 frames (shared machine, load 8-10), summed. Portra 400, all effects, GPU only (readback not included):
+
+| Case | Before (ms, sum of per-pass minima / median frame) | After | Passes |
+|---|---|---|---|
+| 1600 px final tier | 31.2 / 33.8 | 16.2-16.6 / 18-19 | 35 -> 31 |
+| 3600 x 2400 (8.6 MP) final tier | 157.7 / 184.8 | 104.5-107.4 / 117-124 | 43 -> 46 (higher: single-plane passes the fused ones replace were split differently at this size) |
+| 1600 px interactive | 7.3 / 8.7 | 6.3-6.5 / 8.0 | 8 -> 7 |
+
+Where the time went (before, 1600 px final): the Gaussian-mixture passes (`film_h3` 6.7 ms, `film_v3` 16.5 ms of 31.2). `film_v3` ran the direct (texture-fetch) variant because `v3Direct` picks it on every unified-memory GPU (the Adreno rule); on the M1 the achieved bandwidth of these passes was 8-15 GB/s of about 60, i.e. they were fetch / issue bound, not bandwidth bound. What changed (all in `film_mix3.comp`, `film_post.comp`, `film_gpu.cpp`):
+
+* `v3Direct`: Apple GPUs (vendor 0x106b) take the staged vertical pass. Alone this was 33.6 -> 26.5 ms.
+* `film_v3` staged path: four output rows per thread, the column window slides through registers (2 fetches per tap step for 4 outputs, no shared tile, one barrier for the taps), the taps of the group sit in shared memory (broadcast reads, the SSBO loads per thread were the slow part), the Catmull-Rom upsample is separable through a shared tile (16 -> about 1.5 texture fetches per pixel; `loadUpTile` / `upTile`). Integer divisions by the runtime tile width were replaced by nested loops (Apple GPUs have no integer divide).
+* `film_h3`: four adjacent output columns per thread with the same register window (fetches per output / 4), taps from shared memory: full-resolution R = 13 pass 3.2 -> 1.4 ms.
+* `film_hv3` (new, narrow slots with radius <= 4 and at least two slots): horizontal + vertical FIR in one pass, source tile and horizontally filtered rows in shared memory (halves, rounded exactly like the intermediate plane), no intermediate planes. Measured slower than separate passes for radius > 4 (R = 8 .. 13: 17 vs 15 ms at 8.6 MP), so not used there.
+* `film_f4hv` / `film_f4hve` (new, scanner blur and unsharp with radius <= 8): horizontal + vertical blur (and the unsharp + encode) in one pass: 1.16 + 1.78 -> 1.0 + 1.65 ms at 1600 px (small gain, kept; larger radius falls back to the two passes).
+* Mixture plan (GPU only, same rule as the interactive tier): a component with weight < 0.3 % and sigma >= 2 moves to the half-resolution level (`kFaintWeight`, `Mix3::plan`). At 1600 px final this removes the second r = 13 slot of the pre-mixture (weight 0.1 %). A 2 % threshold removed the 0.7 % component too (-4 ms) but cost +0.0044 dE2000 mean and broke the 0.1 budget on two rows, so it was not kept.
+* Not worth it (measured, dropped): fused H + V for R = 8 .. 13, hv3 without the upsample fusion in the interactive chunk (+1 ms).
+
+Parity (`film_gpu.frames`, 1536 x 1024 dE2000 mean / p99 vs the CPU engine, before -> after): all effects 0.0911 / 0.878 -> 0.0915 / 0.879, NR + clarity + sharpen 0.0941 -> 0.0946, interactive 0.0437 -> 0.0437, interactive grain drag 0.0804 -> 0.0804 (budget 0.1 / 1.0). `film_gpu.*` (4 tests), `engine.exec*`, `engine.keys`, `engine.conformance`, `engine.gpu_*`: pass; the tiled export rows of `film_gpu.frames` are unchanged. The CPU code is untouched.
+
+Remaining on the M1 (8.6 MP, ms): film_v3 R = 8 two-slot level 0 chunk 9.9 + film_h3 5.1 (traffic: 4 planes of RGBA16F at 69 MB), `film_f4hve` 8.3 + `film_f4hv` 5.1, grain 3 x 4.3 + dye FIR 6 x 2.2-3.3 (bandwidth bound, one plane in / one out each), `film_point` 6.6 (first develop). Next steps: fuse the dye-cloud FIR pairs and the grain layers, a half-resolution first level for the pre-mixture, and an H + V pass that does not recompute the halo rows.
 ### 20.5 Not done / not verified
 
 * No tiled export of a film frame on the GPU (film planes are Whole). Strength < 100 (`Blend`), display curves and the look LUT after a film are CPU.
