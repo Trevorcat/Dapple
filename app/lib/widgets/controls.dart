@@ -311,7 +311,8 @@ class DSegmented extends StatelessWidget {
                     alignment: Alignment.center,
                     child: Row(mainAxisSize: MainAxisSize.min, children: [
                       if (i == index) ...[DIcon(DI.check, size: 14, color: c.onSecContainer, stroke: 2.6), const SizedBox(width: 4)],
-                      Text(labels[i], style: T.small(i == index ? c.onSecContainer : c.text, w: FontWeight.w500)),
+                      // a long label (S-Log3 with its check, or the large system text) shrinks to the segment instead of overflowing
+                      Flexible(child: FittedBox(fit: BoxFit.scaleDown, child: Text(labels[i], maxLines: 1, style: T.small(i == index ? c.onSecContainer : c.text, w: FontWeight.w500)))),
                     ]),
                   ),
                 ),

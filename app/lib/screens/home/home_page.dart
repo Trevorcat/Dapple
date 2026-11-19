@@ -227,13 +227,19 @@ class _GroupHeader extends StatelessWidget {
       padding: EdgeInsets.fromLTRB(Sp.l, app.selectMode ? Sp.m : Sp.xl, Sp.l, app.selectMode ? 0 : Sp.s),
       child: SizedBox(
         height: app.selectMode ? 48 : 28,
-        child: Row(children: [
-          Expanded(child: Text(group.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: T.body17(c.text, w: FontWeight.w500))),
-          if (app.selectMode)
-            TextAction(all ? '取消全选' : '全选', onPressed: () => all ? app.deselectAll(sel) : app.selectAll(sel))
-          else
-            Text(group.countText, style: T.small(c.text2, tabular: true)),
-        ]),
+        // the count takes at most 60% of the row: the large system text size ellipsizes it instead of overflowing
+        child: LayoutBuilder(
+          builder: (context, box) => Row(children: [
+            Expanded(child: Text(group.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: T.body17(c.text, w: FontWeight.w500))),
+            if (app.selectMode)
+              TextAction(all ? '取消全选' : '全选', onPressed: () => all ? app.deselectAll(sel) : app.selectAll(sel))
+            else
+              ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: box.maxWidth * 0.6),
+                child: Text(group.countText, maxLines: 1, overflow: TextOverflow.ellipsis, style: T.small(c.text2, tabular: true)),
+              ),
+          ]),
+        ),
       ),
     );
   }
