@@ -157,6 +157,30 @@ vec4 fetchT(int j, ivec2 q) {
   if (j == 2) return texelFetch(uT2, q, 0);
   return texelFetch(uT3, q, 0);
 }
+// one component slot of the vertical pass for four rows (py .. py + 3) of column xc; the slot's plane is a parameter so the texture is not
+// selected dynamically inside the tap loop (that was 2.3 times slower per tap than film_h3 on the M1)
+void slotFir(sampler2D T, int j, int xc, int py, int h, inout vec3 acc0, inout vec3 acc1, inout vec3 acc2, inout vec3 acc3) {
+  const vec3 t0 = stap[j * 20].rgb;
+  const int rj = int(stap[j * 20].w);
+  const vec3 c0 = texelFetch(T, ivec2(xc, reflectIdx(py, h)), 0).rgb, c1 = texelFetch(T, ivec2(xc, reflectIdx(py + 1, h)), 0).rgb;
+  const vec3 c2 = texelFetch(T, ivec2(xc, reflectIdx(py + 2, h)), 0).rgb, c3 = texelFetch(T, ivec2(xc, reflectIdx(py + 3, h)), 0).rgb;
+  vec3 a0 = t0 * c0, a1 = t0 * c1, a2 = t0 * c2, a3 = t0 * c3;
+  vec3 l0 = texelFetch(T, ivec2(xc, reflectIdx(py - 1, h)), 0).rgb, l1 = c0, l2 = c1, l3 = c2;  // lo[o] = row o - k
+  vec3 h0 = c1, h1 = c2, h2 = c3, h3 = texelFetch(T, ivec2(xc, reflectIdx(py + 4, h)), 0).rgb;  // hi[o] = row o + k
+  for (int k = 1; k <= rj; ++k) {
+    const vec3 t = stap[j * 20 + k].rgb;
+    a0 += t * (l0 + h0);
+    a1 += t * (l1 + h1);
+    a2 += t * (l2 + h2);
+    a3 += t * (l3 + h3);
+    l3 = l2, l2 = l1, l1 = l0;
+    l0 = texelFetch(T, ivec2(xc, reflectIdx(py - k - 1, h)), 0).rgb;
+    h0 = h1, h1 = h2, h2 = h3;
+    h3 = texelFetch(T, ivec2(xc, reflectIdx(py + k + 4, h)), 0).rgb;
+  }
+  acc0 += a0, acc1 += a1, acc2 += a2, acc3 += a3;
+}
+
 
 void main() {
   const ivec2 lid = ivec2(gl_LocalInvocationID.xy);
@@ -199,27 +223,10 @@ void main() {
   if (lin < NJ * 20) stap[lin] = tv[u.dim.w + lin];
   barrier();
   const int xc = min(px, w - 1);
-  for (int j = 0; j < NJ; ++j) {
-    const vec3 t0 = stap[j * 20].rgb;
-    const int rj = int(stap[j * 20].w);
-    const vec3 c0 = fetchT(j, ivec2(xc, reflectIdx(py, h))).rgb, c1 = fetchT(j, ivec2(xc, reflectIdx(py + 1, h))).rgb;
-    const vec3 c2 = fetchT(j, ivec2(xc, reflectIdx(py + 2, h))).rgb, c3 = fetchT(j, ivec2(xc, reflectIdx(py + 3, h))).rgb;
-    vec3 a0 = t0 * c0, a1 = t0 * c1, a2 = t0 * c2, a3 = t0 * c3;
-    vec3 l0 = fetchT(j, ivec2(xc, reflectIdx(py - 1, h))).rgb, l1 = c0, l2 = c1, l3 = c2;  // lo[o] = row o - k
-    vec3 h0 = c1, h1 = c2, h2 = c3, h3 = fetchT(j, ivec2(xc, reflectIdx(py + 4, h))).rgb;  // hi[o] = row o + k
-    for (int k = 1; k <= rj; ++k) {
-      const vec3 t = stap[j * 20 + k].rgb;
-      a0 += t * (l0 + h0);
-      a1 += t * (l1 + h1);
-      a2 += t * (l2 + h2);
-      a3 += t * (l3 + h3);
-      l3 = l2, l2 = l1, l1 = l0;
-      l0 = fetchT(j, ivec2(xc, reflectIdx(py - k - 1, h))).rgb;
-      h0 = h1, h1 = h2, h2 = h3;
-      h3 = fetchT(j, ivec2(xc, reflectIdx(py + k + 4, h))).rgb;
-    }
-    acc0 += a0, acc1 += a1, acc2 += a2, acc3 += a3;
-  }
+  slotFir(uT0, 0, xc, py, h, acc0, acc1, acc2, acc3);
+  if (NJ > 1) slotFir(uT1, 1, xc, py, h, acc0, acc1, acc2, acc3);
+  if (NJ > 2) slotFir(uT2, 2, xc, py, h, acc0, acc1, acc2, acc3);
+  if (NJ > 3) slotFir(uT3, 3, xc, py, h, acc0, acc1, acc2, acc3);
   if (BASE && HAS_UP && !UP_SAME) loadUpTile(gy0, LY * BY, lin);
   if (px >= w) return;
   for (int o = 0; o < BY; ++o) {
@@ -262,17 +269,17 @@ void main() {
     if (lin < 20) stapH[lin] = tv[u.org.z + j * 20 + lin];
     else if (lin < 40) stapV[lin - 20] = tv[u.dim.w + j * 20 + lin - 20];
     barrier();
-    for (int rr = lid.y; rr < TH; rr += LY) {
+    const int rj = int(stapV[0].w);  // this slot's own radius: only the rows and taps it needs
+    for (int rr = R - rj + lid.y; rr < LY + R + rj; rr += LY) {
       const int cx = lid.x, i = rr * LX + cx;
       const int b = rr * TW + cx + R;
       vec3 a = stapH[0].rgb * unpackH3(hs[b]);
-      for (int k = 1; k <= R; ++k) a += stapH[k].rgb * (unpackH3(hs[b - k]) + unpackH3(hs[b + k]));
+      for (int k = 1; k <= rj; ++k) a += stapH[k].rgb * (unpackH3(hs[b - k]) + unpackH3(hs[b + k]));
       hb[i] = packH3(h16v(vec4(a, 1.0)).xyz);
     }
     barrier();
     const int c0 = (lid.y + R) * LX + lid.x;
     vec3 a = stapV[0].rgb * unpackH3(hb[c0]);
-    const int rj = int(stapV[0].w);
     for (int k = 1; k <= rj; ++k) a += stapV[k].rgb * (unpackH3(hb[c0 - k * LX]) + unpackH3(hb[c0 + k * LX]));
     acc += a;
   }

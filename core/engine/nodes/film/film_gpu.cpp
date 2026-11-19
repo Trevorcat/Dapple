@@ -74,6 +74,7 @@ struct DyeU {                  // film_dye.comp
   std::int32_t dim[4], rad[4], tr[4], tp[4];
   float ln[4];
   std::uint32_t stream[4];
+  std::int32_t rad1[4], rad2[4];
 };
 struct PostU {
   std::int32_t dim[4], org[4];
@@ -662,17 +663,10 @@ H fir4(gpu::GpuRecorder& r, H in, int w, int h, const Taps& t) {
   u.dim[1] = h;
   u.dim[2] = t.r;
   for (int i = 0; i <= t.r; ++i) u.taps[i] = t.w[std::size_t(i)];
-  if (t.r <= 8) {  // one pass: the tile with its halo and the horizontally blurred rows stay in shared memory (film_post.comp MODE 7)
-    const hal::PipelineH pf = r.pl("film_f4hv", {});
-    if (!pf) return -1;
-    const H o = r.g.transient(hal::Format::RGBA16F, std::uint32_t(w), std::uint32_t(h));
-    r.g.dispatch("film_f4hv", pf, {GpuGraph::R(in), GpuGraph::W(o)}, r.gx(w), r.gy(h), &u, sizeof u);
-    return o;
-  }
   const H tmp = r.g.transient(hal::Format::RGBA16F, std::uint32_t(w), std::uint32_t(h));
   const H out = r.g.transient(hal::Format::RGBA16F, std::uint32_t(w), std::uint32_t(h));
-  r.g.dispatch("film_f4h", ph, {GpuGraph::R(in), GpuGraph::W(tmp)}, r.gx(w), r.gy(h), &u, sizeof u);
-  r.g.dispatch("film_f4v", pv, {GpuGraph::R(tmp), GpuGraph::W(out)}, r.gx(w), r.gy(h), &u, sizeof u);
+  r.g.dispatch("film_f4h", ph, {GpuGraph::R(in), GpuGraph::W(tmp)}, r.gx((w + 3) / 4), r.gy(h), &u, sizeof u);
+  r.g.dispatch("film_f4v", pv, {GpuGraph::R(tmp), GpuGraph::W(out)}, r.gx(w), r.gy((h + 3) / 4), &u, sizeof u);
   return out;
 }
 
@@ -1040,6 +1034,39 @@ bool dyePass(gpu::GpuRecorder& r, H in, int ow, int oh, bool horizontal, int tri
   return true;
 }
 
+// The vertical dye-cloud blur of all sub-layers and their sum in one pass (film_dye.comp MODE 2): Ts[l] = layer l after its horizontal blur.
+bool dyePass3(gpu::GpuRecorder& r, const H* Ts, int nl, int ow, int oh, int trim, const Taps* const (*taps)[3], H& out) {
+  const hal::PipelineH p = r.pl("film_dfir3", {});
+  if (!p) return false;
+  int rmax = 0;
+  for (int l = 0; l < nl; ++l)
+    for (int c = 0; c < 3; ++c) rmax = std::max(rmax, taps[l][c]->r);
+  const int stride = rmax / 4 + 1;
+  if (!r.taps.mapped || std::uint64_t(r.tapNext + 9 * stride) * 16 > r.taps.bytes) return r.unsupported = true, r.err = "film GPU: tap table buffer full", false;
+  DyeU u{};
+  u.dim[0] = ow;
+  u.dim[1] = oh;
+  u.dim[2] = nl;
+  u.tr[1] = trim;
+  u.tr[3] = 1;
+  u.tp[0] = std::int32_t(r.tapNext);
+  u.tp[1] = stride;
+  float* tab = static_cast<float*>(r.taps.mapped) + std::size_t(r.tapNext) * 4;
+  std::memset(tab, 0, std::size_t(9 * stride) * 16);
+  r.tapNext += std::uint32_t(9 * stride);
+  for (int l = 0; l < nl; ++l)
+    for (int c = 0; c < 3; ++c) {
+      const Taps& t = *taps[l][c];
+      (l == 0 ? u.rad : l == 1 ? u.rad1 : u.rad2)[c] = t.r;
+      for (int i = 0; i <= t.r; ++i) tab[std::size_t(l * 3 + c) * stride * 4 + i] = t.w[std::size_t(i)];
+    }
+  out = r.g.transient(hal::Format::RGBA16F, std::uint32_t(ow), std::uint32_t(oh));
+  const H d = r.dummy(hal::Format::RGBA16F);
+  r.g.dispatch("film_dfir3", p, {GpuGraph::R(Ts[0]), GpuGraph::R(nl > 1 ? Ts[1] : d), GpuGraph::R(nl > 2 ? Ts[2] : d), GpuGraph::W(out), GpuGraph::R(r.g.externalBuf(r.taps))},
+               r.gx(ow), r.gy(oh), &u, sizeof u);
+  return true;
+}
+
 }  // namespace
 
 namespace {
@@ -1382,13 +1409,30 @@ FilmImg recordFilmWindow(gpu::GpuRecorder& r, const FilmResolved& res, const Gpu
       unit.set(0);
       const int ringL = Hg + dyeR;
       S = -1;
-      for (int l = 0; l < layers; ++l) {
-        const H Gl = sample(ringL, l);
-        const Taps* tp[3];
-        for (int ch = 0; ch < 3; ++ch) tp[ch] = ((mask >> ch) & 1u) && l < gp.ch[ch].layers ? &pd->dye[ch][l] : &unit;
-        H T;
-        if (!dyePass(r, Gl, gw0, h + 2 * ringL, true, dyeR, tp, 0, -1, T) || !dyePass(r, T, gw0, gh0, false, dyeR, tp, l == 0 ? 0 : 1, S, S)) return none;
+      H Gm[3] = {-1, -1, -1};
+      if (layers == 3) {  // the three sub-layers of the grain in one pass (film_grain.comp MULTI)
+        const hal::PipelineH pg3 = r.pl("film_grain3", {});
+        if (!pg3) return none;
+        GrainU gu = gb;
+        const int gw = w + 2 * ringL, gh = h + 2 * ringL;
+        gu.dim[0] = gw;
+        gu.dim[1] = gh;
+        gu.org[0] = x0 - ringL;
+        gu.org[1] = y0 - ringL;
+        packGrainWindow(gu, 0, mask, fw, fh, x0, y0);
+        for (int i = 0; i < 3; ++i) Gm[i] = r.g.transient(hal::Format::RGBA16F, std::uint32_t(gw), std::uint32_t(gh));
+        r.g.dispatch("film_grain3", pg3, {GpuGraph::R(D), GpuGraph::R(tabH), GpuGraph::W(Gm[0]), GpuGraph::W(Gm[1]), GpuGraph::W(Gm[2])}, r.gx(gw), r.gy(gh), &gu,
+                     sizeof gu);
       }
+      H Ts[3] = {-1, -1, -1};
+      const Taps* tps[3][3];
+      for (int l = 0; l < layers; ++l) {
+        const H Gl = layers == 3 ? Gm[l] : sample(ringL, l);
+        for (int ch = 0; ch < 3; ++ch) tps[l][ch] = ((mask >> ch) & 1u) && l < gp.ch[ch].layers ? &pd->dye[ch][l] : &unit;
+        const Taps* tp[3] = {tps[l][0], tps[l][1], tps[l][2]};
+        if (!dyePass(r, Gl, gw0, h + 2 * ringL, true, dyeR, tp, 0, -1, Ts[l])) return none;
+      }
+      if (!dyePass3(r, Ts, layers, gw0, gh0, dyeR, tps, S)) return none;  // the vertical blurs and the sum of the sub-layers in one pass
     }
     if (gp.microActive) {
       // multiplicative clumping: a log-normal hash field (blurred) multiplies the density of the grain
@@ -1523,15 +1567,9 @@ FilmImg recordFilmWindow(gpu::GpuRecorder& r, const FilmResolved& res, const Gpu
     eu.dim[2] = t.r;
     for (int i = 0; i <= t.r; ++i) eu.taps[i] = t.w[std::size_t(i)];
     eu.glare[3] = float(pl.unsharpAmount);
-    if (t.r <= 8) {  // blur + unsharp + encode in one pass (film_post.comp MODE 8)
-      const hal::PipelineH pf = r.pl("film_f4hve", {});
-      if (!pf) return none;
-      r.g.dispatch("film_f4hve", pf, {GpuGraph::R(L), GpuGraph::R(L), GpuGraph::W(out)}, gxw, gyh, &eu, sizeof eu);
-    } else {
       const H tmp = r.g.transient(hal::Format::RGBA16F, std::uint32_t(w), std::uint32_t(h));
-      r.g.dispatch("film_f4h", ph, {GpuGraph::R(L), GpuGraph::W(tmp)}, gxw, gyh, &eu, sizeof eu);
-      r.g.dispatch("film_f4ve", pe, {GpuGraph::R(tmp), GpuGraph::R(L), GpuGraph::W(out)}, gxw, gyh, &eu, sizeof eu);
-    }
+      r.g.dispatch("film_f4h", ph, {GpuGraph::R(L), GpuGraph::W(tmp)}, r.gx((w + 3) / 4), gyh, &eu, sizeof eu);
+      r.g.dispatch("film_f4ve", pe, {GpuGraph::R(tmp), GpuGraph::R(L), GpuGraph::W(out)}, gxw, r.gy((h + 3) / 4), &eu, sizeof eu);
   } else {
     const hal::PipelineH pe = r.pl("film_enc", {});
     if (!pe) return none;

@@ -24,6 +24,8 @@ layout(std140, binding = 0) uniform P {
   ivec4 tp;      // MODE 0: offset (vec4 units) of the tap table in the tap buffer, vec4s per channel
   vec4 ln;       // MODE 1: mu, sigma
   uvec4 stream;  // MODE 1: per-channel stream
+  ivec4 rad1;    // MODE 2: per-channel half width of layer 1
+  ivec4 rad2;    // MODE 2: layer 2
 } u;
 
 #if MODE == 0
@@ -32,6 +34,13 @@ layout(binding = 2) uniform sampler2D uB;
 layout(binding = 3, rgba16f) uniform writeonly image2D uOut;
 layout(binding = 4, std430) readonly buffer Taps { vec4 tapv[]; };  // per channel: half taps 0..r, 4 per vec4
 float tap(int c, int k) { return tapv[u.tp.x + c * u.tp.y + (k >> 2)][k & 3]; }
+#elif MODE == 2
+layout(binding = 1) uniform sampler2D uA;  // horizontally blurred layer 0, 1, 2
+layout(binding = 2) uniform sampler2D uB;
+layout(binding = 3) uniform sampler2D uC;
+layout(binding = 4, rgba16f) uniform writeonly image2D uOut;
+layout(binding = 5, std430) readonly buffer Taps { vec4 tapv[]; };  // layer l, channel c: table at tp.x + (l * 3 + c) * tp.y
+float tap(int l, int c, int k) { return tapv[u.tp.x + (l * 3 + c) * u.tp.y + (k >> 2)][k & 3]; }
 #else
 layout(binding = 1, rgba16f) uniform writeonly image2D uOut;
 void pcg3d(inout uint x, inout uint y, inout uint z) {
@@ -96,6 +105,28 @@ void main() {
   }
   if (u.dim.z == 1) acc += texelFetch(uB, p, 0).rgb;
   else if (u.dim.z == 2) acc *= texelFetch(uB, p, 0).rgb;
+  imageStore(uOut, p, h16v(vec4(acc, 1.0)));
+#elif MODE == 2
+  // vertical blur of up to three sub-layers (each with its own per-channel kernel) and their sum, in one pass
+  const ivec2 base = p + u.tr.xy, st = u.tr.zw;
+  vec3 acc = vec3(0.0);
+  for (int l = 0; l < u.dim.z; ++l) {
+    for (int c = 0; c < 3; ++c) {
+      const int r = l == 0 ? u.rad[c] : l == 1 ? u.rad1[c] : u.rad2[c];
+      float a;
+      if (l == 0) {
+        a = tap(0, c, 0) * texelFetch(uA, base, 0)[c];
+        for (int k = 1; k <= r; ++k) a += tap(0, c, k) * (texelFetch(uA, base - k * st, 0)[c] + texelFetch(uA, base + k * st, 0)[c]);
+      } else if (l == 1) {
+        a = tap(1, c, 0) * texelFetch(uB, base, 0)[c];
+        for (int k = 1; k <= r; ++k) a += tap(1, c, k) * (texelFetch(uB, base - k * st, 0)[c] + texelFetch(uB, base + k * st, 0)[c]);
+      } else {
+        a = tap(2, c, 0) * texelFetch(uC, base, 0)[c];
+        for (int k = 1; k <= r; ++k) a += tap(2, c, k) * (texelFetch(uC, base - k * st, 0)[c] + texelFetch(uC, base + k * st, 0)[c]);
+      }
+      acc[c] += a;
+    }
+  }
   imageStore(uOut, p, h16v(vec4(acc, 1.0)));
 #else
   vec3 v;

@@ -10,6 +10,7 @@ set(DAPPLE_FILM_GPU_SHADERS
   "film_firh|film_mix.comp|MODE=4|SI"
   "film_firv|film_mix.comp|MODE=5|SI"
   "film_grain|film_grain.comp||SBI"
+  "film_grain3|film_grain.comp|MULTI=1|SBIII"
   "film_dec|film_post.comp|MODE=0|SBI"
   "film_gnoise|film_post.comp|MODE=1|I"
   "film_gadd|film_post.comp|MODE=2|SSI"
@@ -17,8 +18,6 @@ set(DAPPLE_FILM_GPU_SHADERS
   "film_f4v|film_post.comp|MODE=4|SI"
   "film_enc|film_post.comp|MODE=5|SSI"
   "film_f4ve|film_post.comp|MODE=6|SSI"
-  "film_f4hv|film_post.comp|MODE=7|SI"
-  "film_f4hve|film_post.comp|MODE=8|SSI"
   "film_d3|film_mix3.comp|MODE=0|SI"
   "film_h3|film_mix3.comp|MODE=1|SIIIIB"
   "film_v3|film_mix3.comp|MODE=2|SSSSSSIB"
@@ -31,5 +30,6 @@ set(DAPPLE_FILM_GPU_SHADERS
   "film_fin|film_fin.comp||SIISBS"
   "film_skin|film_skin.comp||SSBI"
   "film_dfir|film_dye.comp|MODE=0|SSIB"
+  "film_dfir3|film_dye.comp|MODE=2|SSSIB"
   "film_mnoise|film_dye.comp|MODE=1|I")
 set(DAPPLE_FILM_GPU_SOURCES ${CMAKE_CURRENT_LIST_DIR}/film_gpu.cpp)

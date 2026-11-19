@@ -1307,6 +1307,15 @@ Where the time went (before, 1600 px final): the Gaussian-mixture passes (`film_
 
 Parity (`film_gpu.frames`, 1536 x 1024 dE2000 mean / p99 vs the CPU engine, before -> after): all effects 0.0911 / 0.878 -> 0.0915 / 0.879, NR + clarity + sharpen 0.0941 -> 0.0946, interactive 0.0437 -> 0.0437, interactive grain drag 0.0804 -> 0.0804 (budget 0.1 / 1.0). `film_gpu.*` (4 tests), `engine.exec*`, `engine.keys`, `engine.conformance`, `engine.gpu_*`: pass; the tiled export rows of `film_gpu.frames` are unchanged. The CPU code is untouched.
 
+Round 2 (same machine, per-pass minima, GPU only; commit ecbeea8 -> now): 1600 px final 16.2-16.6 -> 15.7 ms, 8.6 MP final 104.5-107 -> 98.2-98.5 ms, 12 MP (4000 x 3000, new bench case) 163.2 -> 140.1 ms, 1600 px interactive 6.3-6.5 -> 4.7 ms (wall incl. readback 4.9 ms). Targets not met at 1600 final (12) and 12 MP (120). What changed:
+
+* `film_grain3` (film_grain.comp MULTI): the three sub-layers of the grain in one pass (one density read, one hash and table lookup per channel, three outputs): 3 x 4.3 -> 7.1 ms at 8.6 MP, 17.9 -> 9.8 ms at 12 MP.
+* `film_dfir3` (film_dye.comp MODE 2): the vertical dye-cloud blurs of all sub-layers and their sum in one pass (the three vertical passes with their running-sum read-modify-write become one: 6.7 -> 5.3 ms at 8.6 MP (the horizontal passes stay), 22.2 -> 16.7 ms for the group at 12 MP; the sum is accumulated in f32 and rounded once).
+* `film_v3` staged: the component slot is a function with the plane as a parameter, so the plane is no longer selected dynamically inside the tap loop (Metal could not keep the texture binding static): R = 13 two-slot pass at 12 MP 22.4 -> 16.6 ms. This is also what brought the interactive chunk down.
+* `film_hv3`: per-slot radius for the horizontal rows and taps (small).
+* `film_f4hv` / `film_f4hve` (round 1, fused through shared memory) removed again: the fused kernels were ALU / shared-memory bound (5.1 and 8.3 ms at 8.6 MP). `film_f4h` / `film_f4v` / `film_f4ve` are register-blocked (4 columns or 4 rows per thread, no shared memory) and run at the bandwidth of the plane (2.3 ms per pass at 8.6 MP): 13.4 -> 12.5 ms.
+* Not done / measured: a 2 % weight threshold for the faint components (round 1: +0.0044 dE2000, over budget); vec4 shared tiles in `film_hv3` (LDS bound, 3.5 vs 2.8 ms); the first develop pass (`film_point` 6.6 ms at 8.6 MP, 13.4 ms at 12 MP, 20 GB/s, compute bound on the LUT lookups) and the down-sample passes that re-read a full plane (`film_d3`) are the next candidates; the RGBA32F source read of the first pass is bench-specific.
+
 Remaining on the M1 (8.6 MP, ms): film_v3 R = 8 two-slot level 0 chunk 9.9 + film_h3 5.1 (traffic: 4 planes of RGBA16F at 69 MB), `film_f4hve` 8.3 + `film_f4hv` 5.1, grain 3 x 4.3 + dye FIR 6 x 2.2-3.3 (bandwidth bound, one plane in / one out each), `film_point` 6.6 (first develop). Next steps: fuse the dye-cloud FIR pairs and the grain layers, a half-resolution first level for the pre-mixture, and an H + V pass that does not recompute the halo rows.
 ### 20.5 Not done / not verified
 

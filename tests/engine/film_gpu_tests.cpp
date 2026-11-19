@@ -501,7 +501,8 @@ void testBench(GpuCtx& G) {
                   {"sweep env, interactive", "kodak_portra_400", benchEnvW(), benchEnvH(), 1, false},
                   {"810x1080 (app), interactive tier", "kodak_portra_400", 810, 1080, 1, false},
                   {"810x1080 (app), final tier", "kodak_portra_400", 810, 1080, 2, false},
-                  {"3600 px (8.6 MP), final tier", "kodak_portra_400", 3600, 2400, 2, false}};
+                  {"3600 px (8.6 MP), final tier", "kodak_portra_400", 3600, 2400, 2, false},
+                  {"4000 px (12 MP), final tier", "kodak_portra_400", 4000, 3000, 2, false}};
   const char* only = std::getenv("DAPPLE_BENCH_ONLY");  // substring of the case name
   for (const B& b : bs) {
     if (only && !std::strstr(b.name, only)) continue;
