@@ -425,9 +425,8 @@ FilmPrintRange filmPrintRange(const std::shared_ptr<const film::FilmLibrary>& li
   r.loL = lightnessOfY(double(r.yBlack) * std::pow(10.0, double(kPaperBlackMarginD)));
   // (a negative scanned by the lab scanner model has no clear-film white to protect: the lamp gain is the scan exposure, the tone shoulder
   // clips softly; it gets the longer scan travel kScanMaxEv)
-  if (scan && !st->positive()) r.evTravel = r.maxPrintEv = kScanMaxEv;
-  if (scan && st->positive() && r.yWhite > 1e-4f)
-    r.maxPrintEv = std::clamp(float(std::log2(std::pow(10.0, -double(kPaperWhiteMarginD)) / double(r.yWhite))), -kFilmMaxPrintEv, kFilmMaxPrintEv);
+  // (a slide's scan EV is a midtone curve anchored at the clear film: no white clip; the curve needs the longer travel too, a power on t moves the median less per stop than a gain)
+  if (scan) r.evTravel = r.maxPrintEv = kScanMaxEv;
   std::lock_guard<std::mutex> lock(mtx);
   cache[key] = r;
   return r;

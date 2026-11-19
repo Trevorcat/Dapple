@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "dapple/illuminant.h"
 #include "film_internal.h"
 #include "parallel.h"
 
@@ -686,8 +687,23 @@ FilmModel::FilmModel(const FilmStock& film, const FilmStock* paper, const FilmPa
 // film's reference white with CAT16 degree D (cone gain D * Wd / Ws + 1 - D). D = 1 (or no scene illuminant) is exactly mIn_.
 void FilmModel::buildInputMatrix() {
   mInImg_ = mIn_;
-  const double sx = p_.camera.sceneWhiteX, sy = p_.camera.sceneWhiteY, D = std::clamp(p_.camera.adaptationDegree, 0.0, 1.0);
+  double sx = p_.camera.sceneWhiteX, sy = p_.camera.sceneWhiteY;
+  const double D = std::clamp(p_.camera.adaptationDegree, 0.0, 1.0);
   if (!(sx > 0 && sy > 0 && D < 1.0)) return;
+  // Tungsten-balanced stock (reference CCT < 4000 K) in daylight: the Wratten 85 conversion filter (+131 mired) on the camera. The scene light the
+  // film sees is the scene light through the filter, shifted along the locus by 131 mired with weight w (0 below 3800 K, 1 above 4800 K,
+  // smoothstep in mired); film_wb then keeps its meaning relative to the filtered light.
+  if (xyToCct(wx_, wy_) < 4000.0) {
+    const double m = 1e6 / std::max(xyToCct(sx, sy), 1000.0);
+    const double u = std::clamp((1e6 / 3800.0 - m) / (1e6 / 3800.0 - 1e6 / 4800.0), 0.0, 1.0);
+    const double w = u * u * (3.0 - 2.0 * u);
+    if (w > 0) {
+      double x0, y0, x1, y1;
+      cctToXy(1e6 / m, x0, y0);
+      cctToXy(1e6 / (m + 131.0 * w), x1, y1);
+      sx += x1 - x0, sy += y1 - y0;
+    }
+  }
   const Mat3 toScene = adaptationMatrix(cat16(), kD50x, kD50y, sx, sy);
   const Vec3 rs = mul(cat16(), xyzOfWhite(sx, sy)), rd = mul(cat16(), xyzOfWhite(wx_, wy_));
   const Mat3 toFilm = mul(inverse(cat16()), mul(diag({D * rd[0] / rs[0] + 1 - D, D * rd[1] / rs[1] + 1 - D, D * rd[2] / rs[2] + 1 - D}), cat16()));
@@ -816,6 +832,16 @@ void FilmModel::init() {
                   p_.enlarger.yFilterNeutral + p_.enlarger.yFilterShift);
     buildBlackWhite();
   } else {
+    if (film_.positive()) {  // the slide scan's white reference: the clear film (lowest densities of the curves)
+      const int fn = int(film_.logExposure.size());
+      Vec3 dl;
+      for (int c = 0; c < 3; ++c) {
+        double lo = 1e30;
+        for (int k = 0; k < fn; ++k) lo = std::min(lo, double(nan0(film_.densityCurves[k * 3 + c])));
+        dl[c] = lo;
+      }
+      slideWhiteY_ = scanXyz(dl)[1];
+    }
     buildBlackWhite();  // a film with no print: only the paper-to-screen mapping (scanner.paperReference) applies
   }
 }
@@ -1035,8 +1061,26 @@ Vec3 FilmModel::scanLinear(const Vec3& dp, bool glare) const {
     return r;
   }
   Vec3 xyz = scanXyz(dp);
-  if (scanFilm_ && pe_ != 1.0)  // no print: the exposure multiplier is the scan / projection lamp (1 / pe)
-    for (double& v : xyz) v /= pe_;
+  if (scanFilm_ && pe_ != 1.0) {
+    if (film_.positive() && slideWhiteY_ > 0) {
+      // A developed slide cannot gain exposure: the scan's white is the clear film (Dmin), black stays black, and the print / scan EV is a
+      // brightness curve on the normalised transmittance t = Y / Y(Dmin): t' = expm1(-g t) / expm1(-g) with g = 1.5 (2^|EV| - 1) sign(EV)
+      // (EV = -log2 pe). It is anchored at 0 and 1, monotone, C1 (linear continuation above 1), the identity at g = 0, and a gain of
+      // 2^EV-ish in the shadows and midtones, so the slide's contrast stays; only the highlights roll into the clear-film white. The colour ratio
+      // of every pixel is kept.
+      const double g = pe_ < 1.0 ? 1.5 * (1.0 / pe_ - 1.0) : 1.5 * (1.0 - pe_);
+      const double t = xyz[1] / slideWhiteY_;
+      double tc;
+      if (std::fabs(g) < 1e-6) tc = t;
+      else if (t > 1.0) tc = 1.0 + g / std::expm1(g) * (t - 1.0);
+      else if (g > 0) tc = -std::expm1(-g * t) / -std::expm1(-g);
+      else tc = std::exp(g * (1.0 - t)) * (-std::expm1(g * t)) / (-std::expm1(g));  // a = -g > 0: expm1(a t) / expm1(a), stable for large a
+      const double s = t > 1e-9 ? tc / t : (std::fabs(g) < 1e-6 ? 1.0 : (g > 0 ? g / -std::expm1(-g) : -g * std::exp(g) / -std::expm1(g)));
+      for (double& v : xyz) v *= s;
+    } else {  // negative with no print: the exposure multiplier is the scan / projection lamp (1 / pe)
+      for (double& v : xyz) v /= pe_;
+    }
+  }
   if (bwOn_) {
     const double Y = xyz[1];
     const double Yp = std::clamp(bwM_ * Y + bwQ_, 0.0, 1.0);

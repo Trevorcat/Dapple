@@ -81,3 +81,8 @@ The profile data (and therefore `dapple.dfp`, a format conversion of it) is **CC
 The code of the simulator is Dapple's own (clean-room, from the functional spec); only the profile numbers come from
 spektrafilm. Open licence questions (does a separate asset keep the app outside the ShareAlike scope; provenance of
 the KG3 / Kinoton spectra) are listed in `NOTICE.md`.
+
+## Slides: the scan white, and the 85 filter for tungsten stock (2026-11-19)
+
+* A slide (positive stock, paper "none") is viewed / scanned directly. Its white reference is the clear film (Dmin), always the display white; the print / scan EV (the automatic solve toward the standard render's median plus the user's `film_print`) is a brightness curve on the normalised transmittance t = Y / Y(Dmin): t' = expm1(-g t) / expm1(-g), g = 1.5 (2^|EV| - 1) sign(EV). Anchored at 0 and 1, monotone, C1, identity at EV 0, a gain in the shadows and midtones, so the clear film no longer clips past white. The solve travel for a slide is `kScanMaxEv` (6 stops), as for a scanned negative.
+* A tungsten-balanced stock (reference CCT < 4000 K) in daylight gets a Wratten 85 conversion filter on the camera: the scene light the film sees is shifted by +131 mired with weight 0 below 3800 K scene CCT, 1 above 4800 K (smoothstep in mired). `film_wb` keeps its meaning (-1 / 0 / +1) relative to the filtered light. Tungsten scenes on these stocks are unchanged.

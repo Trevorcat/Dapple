@@ -1562,7 +1562,7 @@ void testFilmMatch() {
     CHECK(logH <= lat.shoulder + 1e-3f);
     CHECK_NEAR(logH, lat.shoulder - kFilmShoulderMarginReversalLogH, 1e-3);
     CHECK(fe.filmEv == mi.evHi);
-    CHECK(fe.printEv <= 0.3f);  // the lamp does not lift the clear film above display white
+    CHECK(fe.printEv <= kFilmMaxPrintEv);  // the scan EV is a midtone curve anchored at the clear film (no lamp gain): its travel is the full range
   }
   // C: paper to screen. White and black of every print paper and of a slide, as displayed.
   {
@@ -1579,7 +1579,7 @@ void testFilmMatch() {
     for (const char* id : {"kodak_kodachrome_64", "fujifilm_velvia_100"}) {
       const FilmPrintRange r = filmPrintRange(lib, id, "none");
       CHECK(r.ok && r.lWhite > 96.f && r.lBlack < 8.f);
-      CHECK(r.maxPrintEv > -0.5f && r.maxPrintEv < 0.5f);
+      CHECK(r.maxPrintEv >= kFilmMaxPrintEv);  // no white clip for a slide: the scan EV is a curve anchored at the clear film
     }
     // the mapping is the old stage when switched off
     const FilmPrintRange on = filmPrintRange(lib, "kodak_portra_400", "kodak_portra_endura");
@@ -1892,9 +1892,45 @@ void testFilmMatch() {
         std::printf("  ... under 7500 K: C* %.1f hue %.0f\n", cDay7500, hue);
         CHECK(cDay7500 > 5.0 && hue > 235.0 && hue < 290.0);  // blue
         CHECK(greyCast(edit("kodak_portra_400", 5500, 1.f), nullptr) < 3.0);  // the stock's own light: nothing to see
+        // tungsten stock in daylight: the Wratten 85 conversion filter on the camera (+131 mired, weight 0 below 3800 K, 1 above 4800 K)
+        {
+          const double c0 = greyCast(edit("kodak_vision3_500t", 5500, 0.f), nullptr), c1 = greyCast(edit("kodak_vision3_500t", 6500, 0.f), nullptr);
+          std::printf("  Vision3 500T, film_wb 0, daylight grey: C* %.1f (5500 K) %.1f (6500 K)\n", c0, c1);
+          CHECK(c0 < 6.0 && c1 < 8.0);  // near neutral (no 85: deep blue)
+          const double cw = greyCast(edit("kodak_vision3_500t", 5500, 1.f), nullptr);
+          CHECK(cw < 6.0);  // film_wb +1 is the film's own response to the filtered light
+          CHECK(greyCast(edit("kodak_vision3_500t", 3200, 0.f), nullptr) < 6.0);  // tungsten: no filter, unchanged
+          double hPrev = -1;
+          for (double cct : {3600.0, 4000.0, 4400.0, 4800.0, 5200.0}) {  // smooth over the scene CCT: no jump at the weight's ends
+            const double cc = greyCast(edit("kodak_vision3_500t", cct, 0.f), nullptr);
+            if (hPrev >= 0) CHECK(std::fabs(cc - hPrev) < 6.0);
+            hPrev = cc;
+          }
+        }
+        // a slide's scan white is the clear film: the print / scan EV (film_print) is a midtone curve, not a lamp gain
+        for (const char* id : {"fujifilm_velvia_100", "kodak_kodachrome_64"}) {
+          SourceImage hi = src, mid = src;
+          for (float& v : hi.linear.data) v = 50.f;
+          for (float& v : mid.linear.data) v = 0.184f;
+          double lm[2] = {0, 0}, lw[2] = {0, 0};
+          int k = 0;
+          for (float pev : {0.f, 2.f}) {
+            EditParams e = edit(id, 0, 0.f);
+            e.filmPrintEv = pev;
+            auto centre = [&](const SourceImage& s) {
+              const ImageF o = renderF(e, cam, nullptr, s, false);
+              const float* r = o.row(o.height / 2) + 3 * (o.width / 2);
+              return double(r[0] + r[1] + r[2]) / 3.0;
+            };
+            lw[k] = centre(hi), lm[k] = centre(mid), ++k;
+          }
+          std::printf("  %s: white %.4f -> %.4f, mid %.4f -> %.4f under film_print EV +2\n", id, lw[0], lw[1], lm[0], lm[1]);
+          CHECK(std::fabs(lw[1] - lw[0]) < 0.01);  // the clear film stays at white
+          CHECK(lm[1] > lm[0] + 0.02);             // the midtones do brighten
+        }
         const double cTung5500 = greyCast(edit("kodak_vision3_500t", 5500, 1.f), &hue);
         std::printf("  film_wb 1, tungsten stock (Vision3 500T) under 5500 K: C* %.1f hue %.0f; under 3200 K C* %.1f\n", cTung5500, hue, greyCast(edit("kodak_vision3_500t", 3200, 1.f), nullptr));
-        CHECK(cTung5500 > 15.0 && hue > 235.0 && hue < 290.0);  // blue
+        CHECK(cTung5500 < 8.0);  // the 85 filter: the film sees ~3300 K light, near neutral (it was blue)
         CHECK(greyCast(edit("kodak_vision3_500t", 3200, 1.f), nullptr) < 10.0);
         // the cast grows with film_wb
         double prev = -1;
