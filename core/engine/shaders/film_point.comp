@@ -28,6 +28,7 @@ layout(constant_id = 0) const int MODE = 3;
 layout(constant_id = 1) const bool HAS_Q = false;  // MODE 1: the inhibitor field comes from FilmDirField instead of the pixel
 layout(constant_id = 2) const bool ENCODE = false;  // FUSED_POST: encode the linear light back to display sRGB (film_post MODE 5 without unsharp)
 layout(constant_id = 3) const bool CLAMP01 = false;  // FUSED_POST + ENCODE: clamp to 0..1 (the pure-clamp film_fin that would follow is skipped)
+layout(constant_id = 4) const bool DOWN = false;     // MODE 0: also write the 2 x 2 box average of the exposure (the first pyramid level of the mixtures) to uDown
 
 layout(std140, binding = 0) uniform P {
   vec4 m0, m1, m2;     // input matrix columns (3x3 ProPhoto -> XYZ in the film white) already multiplied by the gain
@@ -47,12 +48,13 @@ layout(binding = 2) uniform sampler2D uAux;   // MODE 0/3: raw LUT; MODE 1: q fi
 layout(binding = 3) uniform sampler3D uLut;   // print LUT
 layout(binding = 4, std430) readonly buffer Curves { float tab[]; };  // dn then d0, each [3][curveN] (value, slope)
 layout(binding = 5, rgba16f) uniform writeonly image2D uOut;
+layout(binding = 6) uniform sampler2D uFit;  // MODE 0 / 3 with the scene range fit: the packed (dl, ds) terms of film_src (R32F bits); a dummy plane otherwise
 #ifdef FUSED_POST
 // MODE 2 + FilmGlare's decode and glare add (film_post.comp MODE 0 / 2): the output is linear light, not display sRGB.
 // Parameters in unused fields (the DIR matrix is needed by MODE 8): linear display white = (dmin.w, dscale.w, dsub.w), glare mean = misc.w;
 // src.xy = offset of the glare field (its blur margin), src.z != 0: add the glare field.
-layout(binding = 6) uniform sampler2D uField;
-layout(binding = 7, std430) readonly buffer Dec { float dec[]; };
+layout(binding = 7) uniform sampler2D uField;
+layout(binding = 8, std430) readonly buffer Dec { float dec[]; };
 vec3 decodeLin(vec3 e) {
   vec3 l;
   for (int c = 0; c < 3; ++c) {
@@ -178,9 +180,37 @@ vec3 fitApply(vec3 x, float pk) {
 }
 vec3 qOf(ivec2 p) { return pxQ(pxCurves(0, pxLogE(texelFetch(uSrc, p, 0).rgb))); }
 
+#ifndef FUSED_POST
+layout(binding = 7, rgba16f) uniform writeonly image2D uDown;  // MODE 0 with DOWN: ceil(w / 2) x ceil(h / 2); a 1 x 1 dummy otherwise
+shared vec4 downTile[16 * 16];
+// The 2 x 2 box of the group's exposure values (film_mix3.comp MODE 0 semantics: the last column / row is replicated for an odd size) written by the
+// first quarter of the threads; `e` is the half-rounded value this thread stored (zero outside the plane). Every thread of the group calls it.
+void downReduce(vec3 e) {
+  const ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+  const int LX = int(gl_WorkGroupSize.x);
+  downTile[lid.y * LX + lid.x] = vec4(e, 0.0);
+  barrier();
+  const ivec2 q = ivec2(gl_WorkGroupID.xy) * (ivec2(gl_WorkGroupSize.xy) >> 1) + (lid);
+  if (lid.x * 2 >= int(gl_WorkGroupSize.x) || lid.y * 2 >= int(gl_WorkGroupSize.y)) return;
+  const ivec2 sz = u.dim.xy;
+  if (2 * q.x >= sz.x || 2 * q.y >= sz.y) return;
+  const ivec2 base = ivec2(gl_WorkGroupID.xy) * ivec2(gl_WorkGroupSize.xy);
+  const int xa = min(2 * q.x, sz.x - 1) - base.x, xb = min(2 * q.x + 1, sz.x - 1) - base.x;
+  const int ya = min(2 * q.y, sz.y - 1) - base.y, yb = min(2 * q.y + 1, sz.y - 1) - base.y;
+  vec3 v;
+  if (2 * q.x + 1 < sz.x)
+    v = 0.25 * (downTile[ya * LX + xa].rgb + downTile[ya * LX + xb].rgb + downTile[yb * LX + xa].rgb + downTile[yb * LX + xb].rgb);
+  else
+    v = 0.5 * (downTile[ya * LX + xa].rgb + downTile[yb * LX + xa].rgb);
+  imageStore(uDown, q, h16v(vec4(v, 1.0)));
+}
+#endif
+
 void main() {
   const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-  if (p.x >= u.dim.x || p.y >= u.dim.y) return;
+  const bool inb = p.x < u.dim.x && p.y < u.dim.y;
+  if (!inb && !(MODE == 0 && DOWN)) return;
+  const ivec2 pc = (MODE == 0 && DOWN) ? min(p, u.dim.xy - 1) : p;  // DOWN: every thread of the group reaches the barrier of downReduce
   if (MODE == 4) {
     const ivec2 sz = u.src.xy;
     const int ya = min(2 * p.y, sz.y - 1), yb = min(2 * p.y + 1, sz.y - 1);
@@ -196,15 +226,16 @@ void main() {
     imageStore(uOut, p, h16v(vec4(qOf(p), 1.0)));
     return;
   }
-  const vec4 s4 = texelFetch(uSrc, p + u.lutN.yz + u.org.xy, 0);
+  const vec4 s4 = texelFetch(uSrc, pc + u.lutN.yz + u.org.xy, 0);
   const vec3 s = s4.rgb;
   const bool fitIn = u.dq3.w > 0.5 && (MODE == 0 || MODE == 3);
+  const float fitBits = fitIn ? texelFetch(uFit, pc + u.lutN.yz + u.org.xy, 0).r : 0.0;
   vec3 o;
   if (MODE == 0) {
     o = pxExposure(s);
     if (fitIn) {  // the fitted linear exposure 10^x' (the CPU: film_kernels_impl.inc exposure), pixels without a term keep e
-      const vec3 xf = fitApply(pxLogE(o), s4.a);
-      if (s4.a != uintBitsToFloat(0x40000000u)) o = max(exp2(3.32192809 * xf) - 1e-10, vec3(0.0));
+      const vec3 xf = fitApply(pxLogE(o), fitBits);
+      if (fitBits != uintBitsToFloat(0x40000000u)) o = max(exp2(3.32192809 * xf) - 1e-10, vec3(0.0));
     }
   } else if (MODE == 1) {
     const vec3 x = pxLogE(s);
@@ -236,10 +267,18 @@ void main() {
 #endif
   } else {
     vec3 x = pxLogE(pxExposure(s));
-    if (fitIn) x = fitApply(x, s4.a);
+    if (fitIn) x = fitApply(x, fitBits);
     const vec3 d1 = pxCurves(0, x);
     const vec3 q = pxQ(d1);
     o = tetra(pxCurves(6 * u.dim.w, x - q));
   }
+#ifndef FUSED_POST
+  if (MODE == 0 && DOWN) {
+    const vec3 e = inb ? h16v(vec4(o, 1.0)).rgb : vec3(0.0);
+    if (inb) imageStore(uOut, p, h16v(vec4(o, 1.0)));
+    downReduce(e);
+    return;
+  }
+#endif
   imageStore(uOut, p, h16v(vec4(o, 1.0)));
 }

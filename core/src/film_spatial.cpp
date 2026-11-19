@@ -262,7 +262,7 @@ bool boostConstants(double M, double A, double P, double X, double& x0, double& 
 // ---- Gaussian taps -----------------------------------------------------------------------------------------------
 
 void gaussTaps(double sigma, std::vector<float>& w, int& r) {
-  r = sigma < 3.0 ? int(std::floor(3.0 * sigma + 0.5)) : int(std::ceil(4.0 * sigma));
+  r = sigma < 3.0 ? int(std::floor(3.0 * sigma + 0.5)) : wideGaussRadius(sigma);
   if (sigma <= 0 || r <= 0) {
     r = 0;
     w.assign(1, 1.f);
@@ -489,7 +489,7 @@ LevelPlan planLevels(const Mixture& mix, int W, int H, bool half, double kMinLow
     int r;
     if (g.sigma < 3.0) gaussTaps(g.sigma, taps, r);
     else {
-      r = int(std::ceil(4.0 * sl));
+      r = wideGaussRadius(sl);
       std::vector<double> t(r + 1);
       double sum = 0;
       for (int i = 0; i <= r; ++i) {

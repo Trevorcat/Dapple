@@ -90,19 +90,41 @@ struct GpuCtx {
   hal::Device& dev() { return core->dev(); }
 };
 
-// Source as RGBA32F image
+// float -> IEEE half bits, round to nearest even, saturating at the largest finite half (the resident source of the engine: convert.comp / h16)
+std::uint16_t toHalf(float f) {
+  std::uint32_t b;
+  std::memcpy(&b, &f, 4);
+  const std::uint32_t s = (b >> 16) & 0x8000u;
+  b &= 0x7FFFFFFFu;
+  if (b >= 0x477FF000u) return std::uint16_t(s | 0x7BFFu);  // >= 65520: saturate
+  if (b < 0x33000001u) return std::uint16_t(s);              // below half of the smallest denormal
+  if (b < 0x38800000u) {                                     // denormal
+    const int sh = 126 - int(b >> 23);
+    const std::uint32_t m = (b & 0x7FFFFFu) | 0x800000u;
+    std::uint32_t r = m >> (sh + 1);
+    const std::uint32_t rem = m & ((1u << (sh + 1)) - 1), half = 1u << sh;
+    if (rem > half || (rem == half && (r & 1u))) ++r;
+    return std::uint16_t(s | r);
+  }
+  std::uint32_t r = (b - 0x38000000u) >> 13;
+  const std::uint32_t rem = b & 0x1FFFu;
+  if (rem > 0x1000u || (rem == 0x1000u && (r & 1u))) ++r;
+  return std::uint16_t(s | r);
+}
+
+// Source as RGBA16F image (what the engine keeps resident; film inputs are scene-linear values well inside the half range)
 bool uploadSource(eg::Core& core, const ImageF& im, hal::ImageH* out, std::string& err) {
   hal::Device& dev = core.dev();
-  if (dev.createImage({hal::Format::RGBA32F, std::uint32_t(im.width), std::uint32_t(im.height), 1}, out) != hal::Status::Ok) return err = dev.lastError(), false;
-  const std::size_t bytes = std::size_t(im.width) * im.height * 16;
+  if (dev.createImage({hal::Format::RGBA16F, std::uint32_t(im.width), std::uint32_t(im.height), 1}, out) != hal::Status::Ok) return err = dev.lastError(), false;
+  const std::size_t bytes = std::size_t(im.width) * im.height * 8;
   auto cl = dev.begin();
   if (!cl || !core.ensureStaging(cl->slot(), bytes, err)) return false;
-  auto* dst = static_cast<float*>(core.slot(cl->slot()).staging.mapped);
+  auto* dst = static_cast<std::uint16_t*>(core.slot(cl->slot()).staging.mapped);
   for (std::size_t i = 0; i < std::size_t(im.width) * im.height; ++i) {
-    dst[4 * i] = im.data[3 * i];
-    dst[4 * i + 1] = im.data[3 * i + 1];
-    dst[4 * i + 2] = im.data[3 * i + 2];
-    dst[4 * i + 3] = 1.f;
+    dst[4 * i] = toHalf(im.data[3 * i]);
+    dst[4 * i + 1] = toHalf(im.data[3 * i + 1]);
+    dst[4 * i + 2] = toHalf(im.data[3 * i + 2]);
+    dst[4 * i + 3] = 0x3C00;
   }
   eg::GpuGraph g(dev, core.pool());
   g.copyBufferToImage(core.slot(cl->slot()).staging, g.external(*out), std::uint32_t(im.width), std::uint32_t(im.height), 1, 0);
@@ -585,6 +607,72 @@ void testBench(GpuCtx& G) {
   }
 }
 
+
+// Error of a finer raw-exposure table read with bilinear taps against the Mitchell lookup of the node (item: 4 fetches instead of 16).
+void testRawFine(GpuCtx&) {
+  ef::FilmFrameArgs a;
+  a.lib = library().get();
+  a.stock = "kodak_portra_400";
+  const std::string paper = film::defaultPaperFor(*library(), a.stock);
+  a.paper = paper.c_str();
+  a.gain[0] = 1.3f, a.gain[1] = 1.0f, a.gain[2] = 1.6f;
+  a.w = 640, a.h = 480;
+  a.quality = 2;
+  ef::FilmResolved r;
+  ef::filmFrameResolved(a, r);
+  ef::FilmTablesHandle tb;
+  std::string err;
+  CHECK(ef::bakeFilmTables(r, tb, &err));
+  const auto& t = tb.raw->t;
+  const int N = t.rawN, stride = N + 2;
+  const float* T = t.raw.data();
+  auto mk0 = [](double x) { return ((7.0 * x - 12.0) * x * x + 16.0 / 3.0) / 6.0; };
+  auto mk1 = [](double x) { return (((-7.0 / 3.0 * x + 12.0) * x - 20.0) * x + 32.0 / 3.0) / 6.0; };
+  auto mitch = [&](double aa, double cc, double out[3]) {
+    int ia = std::min(int(aa), N - 2), ic = std::min(int(cc), N - 2);
+    const double fa = aa - ia, fc = cc - ic;
+    const double wa[4] = {mk1(fa + 1), mk0(fa), mk0(1 - fa), mk1(2 - fa)}, wc[4] = {mk1(fc + 1), mk0(fc), mk0(1 - fc), mk1(2 - fc)};
+    out[0] = out[1] = out[2] = 0;
+    for (int dj = 0; dj < 4; ++dj)
+      for (int di = 0; di < 4; ++di)
+        for (int k = 0; k < 3; ++k) out[k] += wa[di] * wc[dj] * T[4 * (std::size_t(ic + dj) * stride + ia + di) + k];
+  };
+  double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
+  for (int j = 0; j < stride; ++j)
+    for (int i = 0; i < stride; ++i)
+      for (int k = 0; k < 3; ++k) {
+        lo[k] = std::min<double>(lo[k], T[4 * (std::size_t(j) * stride + i) + k]);
+        hi[k] = std::max<double>(hi[k], T[4 * (std::size_t(j) * stride + i) + k]);
+      }
+  std::printf("  raw table %d x %d, value range %.4g .. %.4g\n", N, N, lo[0], hi[0]);
+  for (int f : {1, 2, 4}) {
+    const int M = f * (N - 1) + 1;
+    std::vector<double> F(std::size_t(M) * M * 3);
+    for (int j = 0; j < M; ++j)
+      for (int i = 0; i < M; ++i) mitch(double(i) / f, double(j) / f, &F[(std::size_t(j) * M + i) * 3]);
+    double maxe = 0, sume = 0, maxrel = 0;
+    std::size_t n = 0;
+    for (int j = 0; j < 400; ++j)
+      for (int i = 0; i < 400; ++i) {
+        const double aa = (i + 0.37) / 400.0 * (N - 1), cc = (j + 0.61) / 400.0 * (N - 1);
+        double ex[3];
+        mitch(aa, cc, ex);
+        const double sx = aa * f, sy = cc * f;
+        const int ix = std::min(int(sx), M - 2), iy = std::min(int(sy), M - 2);
+        const double fx = sx - ix, fy = sy - iy;
+        for (int k = 0; k < 3; ++k) {
+          const double* p = &F[(std::size_t(iy) * M + ix) * 3 + k];
+          const double v = (p[0] * (1 - fx) + p[3] * fx) * (1 - fy) + (p[3 * M] * (1 - fx) + p[3 * M + 3] * fx) * fy;
+          const double e = std::fabs(v - ex[k]);
+          maxe = std::max(maxe, e / (hi[k] - lo[k] + 1e-30));
+          maxrel = std::max(maxrel, e / (std::fabs(ex[k]) + 1e-3 * (hi[k] - lo[k])));
+          sume += e / (hi[k] - lo[k] + 1e-30);
+          ++n;
+        }
+      }
+    std::printf("  bilinear of a %dx finer table (%d x %d): max err %.3g of range, mean %.3g, max relative %.3g\n", f, M, M, maxe, sume / double(n), maxrel);
+  }
+}
 
 // Interactive-tier merging of the small exposure-mixture components (film_gpu.cpp mergeSmallComps, GPU only): the GPU frame with merging
 // against the GPU frame without it, and both against the CPU frame, on a hard scene (dim surround, 4 to 16 times over-white lamps).
@@ -1143,6 +1231,7 @@ int main(int argc, char** argv) {
       for (const std::pair<int, int>& sz : {std::pair<int, int>{201, 151}, {37, 29}, {513, 331}, {1000, 3}, {64, 64}}) testMixture(G, sz.first, sz.second);
   }
   else if (id == "bench") testBench(G);
+  else if (id == "rawfine") testRawFine(G);
   else if (id == "merge") testMerge(G);
   else if (id.empty() || id == "all") testCases(G, false);
   // one frame of every kind (point chain, scan, interactive halation, final tier, grain, grain drag, boost, enlarger filter, dye-cloud blur) at 320 x 224

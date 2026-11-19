@@ -1,8 +1,8 @@
 # Film GPU nodes: shader variants and sources, included by core/gpu/CMakeLists.txt (append to DAPPLE_GPU_SHADERS before the
 # per-shader loop, add DAPPLE_FILM_GPU_SOURCES to dapple_gpu). Binding signature: I storage image, S sampled image, B storage buffer.
 set(DAPPLE_FILM_GPU_SHADERS
-  "film_point|film_point.comp||SSSBI"
-  "film_pd|film_point.comp|FUSED_POST=1|SSSBISB"
+  "film_point|film_point.comp||SSSBISI"
+  "film_pd|film_point.comp|FUSED_POST=1|SSSBISSB"
   "film_split|film_mix.comp|MODE=0|SI"
   "film_merge|film_mix.comp|MODE=1|SSSI"
   "film_down|film_mix.comp|MODE=2|SI"
@@ -23,7 +23,7 @@ set(DAPPLE_FILM_GPU_SHADERS
   "film_v3|film_mix3.comp|MODE=2|SSSSSSIB"
   "film_hv3|film_mix3.comp|MODE=4|SSSIB"
   "film_b3|film_mix3.comp|MODE=3|SSI"
-  "film_src|film_src.comp||SIB"
+  "film_src|film_src.comp||SIBI"
   "film_bmax|film_boost.comp|MODE=0|SB"
   "film_bcon|film_boost.comp|MODE=1|BB"
   "film_bapp|film_boost.comp|MODE=2|SBI"

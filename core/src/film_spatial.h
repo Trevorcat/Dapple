@@ -7,6 +7,7 @@
 // film_kernels_impl.inc. All blurs are separable FIR Gaussians; Gaussians wider than ~3 px run on a box-filtered
 // half-resolution pyramid (see applyMixture), so the cost per pixel is O(1) in the filter radius.
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -225,7 +226,10 @@ class MixtureBands {
 // Single separable Gaussian on one plane (tests, small filters). dst may not alias src.
 void gaussianBlurPlane(const SpatialKernels& K, const Plane& src, const Plane& dst, double sigma);
 
-// Half-kernel taps of the reference Gaussian: sigma < 3: truncated FIR, r = floor(3 sigma + 0.5); otherwise r = ceil(4 sigma).
+// Radius of a wide Gaussian (sigma >= 3, or the scaled sigma of a pyramid level): ceil(3.25 sigma), the tail beyond it is 0.1 % of the kernel mass. One rule for the CPU
+// kernels (gaussTaps, planLevels) and the GPU plan (film_gpu.cpp Mix3::plan, Mix::mixture).
+inline int wideGaussRadius(double sigma) { return int(std::ceil(3.25 * sigma)); }
+// Half-kernel taps of the reference Gaussian: sigma < 3: truncated FIR, r = floor(3 sigma + 0.5); otherwise r = wideGaussRadius(sigma).
 // w[0..r], normalised so that w[0] + 2 sum w[k] = 1. r == 0 means identity.
 void gaussTaps(double sigma, std::vector<float>& w, int& r);
 
