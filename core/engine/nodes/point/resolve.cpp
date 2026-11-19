@@ -195,6 +195,7 @@ PointOp makePointOp(const Params& rp, const SourceImage& source, const BakedLut*
   for (int c = 0; c < 3; ++c) op.wb[c] = rp.wb[c];
   op.exposureGain = std::exp2(rp.p.exposure + (scene ? rp.camera->baselineExposureEv : 0.f));
   op.contrast = (rp.p.contrast + (scene ? rp.camera->baselineContrast : 0.f)) / 100.f;
+  op.contrastU = rp.p.contrast / 100.f;
   op.hi = rp.p.highlights / 100.f;
   op.sh = rp.p.shadows / 100.f;
   op.wh = rp.p.whites / 100.f;
