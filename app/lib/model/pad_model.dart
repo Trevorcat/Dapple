@@ -121,6 +121,7 @@ List<PadItem> padItems(PadCat cat, {bool printed = true, bool modern = false}) {
       return [
         _s('temp', '色温', _sg),
         _s('tint', '色偏', _sg),
+        _s('hsl_orange_s', '橙 · 饱和度', _sg),
         _s('vibrance', '鲜艳度', _sg),
         _s('saturation', '饱和度', _sg),
         const PadItem('lookStrength', '风格强度', 0, 100, 100, _pct, kind: ItemKind.look),
@@ -198,7 +199,11 @@ Map<String, double> padRecipe(PadCat cat, double x, double y, double a, {PadCtx 
     case PadCat.color:
       return {
         'temp': x * 30,
-        'tint': 0,
+        // the cool side keeps skin: cooling the white balance takes the warmth out of a face (Oklab hue +4..9 deg towards yellow, chroma
+        // -15..36 % on the test portraits at temp -30); as a cool grade is done in practice, it gets a little magenta (hue back) and the
+        // orange band's saturation (chroma back: skin sits in the orange band). The warm side needs neither.
+        'tint': -12 * math.min(0.0, x),
+        'hsl_orange_s': 30 * math.max(0.0, -x),
         'vibrance': y * 55 + boost * 20,
         'saturation': y * 25 + boost * 8,
         'lookStrength': 100 * low,
