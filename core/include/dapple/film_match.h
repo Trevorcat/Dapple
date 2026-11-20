@@ -84,8 +84,8 @@ constexpr float kFilmRangeFraction = 0.80f;
 constexpr float kFilmRangeFractionMin = 0.55f, kFilmRangeFractionMax = 0.98f;  // film_latitude -1 / +1
 constexpr float kFilmShootEdgeFraction = 0.55f;  // film_shoot +-1: the EV where the in-range share drops to this
 constexpr float kFilmShootMaxEv = 3.f;           // ... never further than this from the automatic exposure
-// film_print (-1 .. +1) is a relative print exposure (v9): the automatic print / scan EV + s * kFilmPrintStops (s > 0 = lighter), the same number of
-// stops on every photo, clamped into the paper / scan range (FilmPrintRange). It no longer aims at absolute median targets.
+// film_print (-1 .. +1) is a brightness change of the picture (v10): the median's display luminance times 2^(s * kFilmPrintStops) (s > 0 = lighter),
+// the same number of output stops on every stock and photo; the print / scan EV is solved for it inside the paper / scan range (FilmPrintRange).
 constexpr float kFilmPrintStops = 1.f;
 // A film with no print (scan / slide): the automatic exposure stops at the lamp cap (clear film = display white); film_print +1 may lift the
 // scan exposure this many stops above the automatic value (film_print 0 is unchanged).

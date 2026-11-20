@@ -1177,24 +1177,20 @@ FilmExposure solveMeter(const MeterInputs& in, FilmMatchInfo* info) try {
         range.hiL = lightnessOfY(yOfLightness(double(range.hiL)) * std::exp2(double(raised - range.maxPrintEv)));
         range.maxPrintEv = raised;
       }
-      // v9: film_print is a relative print exposure: the automatic (solved) print EV +- kFilmPrintStops at the ends (s > 0 = lighter), the same number
-      // of stops on any photo; clamped into what the paper / scan reaches (the median stays inside [loL, hiL] unless the automatic one already lies
-      // beyond it, then the end that moves away from it is free and the other never moves against its sign).
+      // v10: film_print is a change of the picture's brightness, not of the lamp: the median's display luminance times 2^(s kFilmPrintStops)
+      // (s > 0 = lighter), the same number of output stops on any stock and photo. The print / scan EV is solved for it. A fixed lamp step (v9)
+      // was amplified by the paper's contrast: Vision3 on 2383 moved the median of a dark photo from L* 21 to 7 / 45 where Portra (scanned)
+      // moved it to 16 / 25. The target stays inside what the paper / scan reaches ([loL, hiL], unless the automatic median already lies beyond).
       const float autoPrint = printEv;
-      const float evLim = range.scan ? range.maxPrintEv : kFilmMaxPrintEv;
-      float ev = std::clamp(autoPrint + s * kFilmPrintStops, -printEvLimit(range), std::max(evLim, autoPrint));
-      float lNew = in.medianL(filmEv, ev);
       const float lAuto = in.medianL(filmEv, autoPrint), tHi = std::max(hiL0, lAuto), tLo = std::min(range.loL, lAuto);
-      if (lNew > tHi || lNew < tLo) {
-        const float tgt = std::clamp(lNew, tLo, tHi);
-        auto pl = [&](float e) { return in.medianL(filmEv, e); };
-        FilmMatchInfo clampInfo;
-        ev = solvePrintEv(pl, tgt, range, &clampInfo, 0.35f, ev);
-        ev = s > 0.f ? std::clamp(ev, autoPrint, autoPrint + s * kFilmPrintStops) : std::clamp(ev, autoPrint + s * kFilmPrintStops, autoPrint);
-        lNew = clampInfo.printL;
-        mi.printBound = clampInfo.printBound;
-      }
-      mi.printL = lNew;
+      const float want = lightnessOfY(yOfLightness(double(lAuto)) * std::exp2(double(s * kFilmPrintStops)));
+      const float tgt = std::clamp(want, tLo, tHi);
+      auto pl = [&](float e) { return in.medianL(filmEv, e); };
+      FilmMatchInfo solved;
+      float ev = solvePrintEv(pl, tgt, range, &solved, 0.35f, autoPrint + 0.5f * s * kFilmPrintStops);
+      ev = s > 0.f ? std::max(ev, autoPrint) : std::min(ev, autoPrint);  // never against the sign of the move
+      mi.printBound = solved.printBound;
+      mi.printL = in.medianL(filmEv, ev);
       printEv = ev;
     }
   }

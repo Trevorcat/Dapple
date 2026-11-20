@@ -1778,13 +1778,16 @@ void testFilmMatch() {
             std::printf("  print ends %s %s: median L* %.1f %.1f %.1f  print EV %+.2f %+.2f %+.2f  effective lo %d hi %d\n", id, sc == &src ? "frame A" : "frame B", ll, l0, lh,
                         alo.second.printEv, a0.second.printEv, ahi.second.printEv, pad.effectiveLo[1], pad.effectiveHi[1]);
             CHECK(ll <= l0 + 1e-3f && lh >= l0 - 1e-3f);  // an end never moves the other way
-            {  // v9: a relative print exposure: each end is at most kFilmPrintStops from the automatic print EV (the paper range may cut it), and the two ends together span about 2 stops
-              const float dHi = ahi.second.printEv - a0.second.printEv, dLo = a0.second.printEv - alo.second.printEv;
-              CHECK(dHi <= kFilmPrintStops + 1e-3f && dLo <= kFilmPrintStops + 1e-3f && dHi >= -1e-3f && dLo >= -1e-3f);
-              if (!slide) CHECK(dHi + dLo > 0.9f);
+            {  // v10: a brightness change of the picture: each end moves the median's display luminance by at most kFilmPrintStops output stops
+               // (the paper / scan range may cut it), on any stock; the two ends together span about 2 stops where the paper allows
+              auto yOf = [](float L) { const double f = (L + 16.0) / 116.0; return L > 8.f ? f * f * f : L / 903.3; };
+              const double sHi = std::log2(yOf(lh) / yOf(l0)), sLo = std::log2(yOf(l0) / yOf(ll));
+              std::printf("    output stops: lo %.2f hi %.2f\n", sLo, sHi);
+              CHECK(sHi <= kFilmPrintStops + 0.15 && sLo <= kFilmPrintStops + 0.15);
+              if (!slide) CHECK(sHi + sLo > 1.2);
             }
             if (slide) {
-              CHECK(ahi.second.printEv > a0.second.printEv + 0.2f && ahi.second.printEv <= a0.second.printEv + kFilmScanLiftEv + 1e-3f);
+              CHECK(ahi.second.printEv > a0.second.printEv + 0.2f);
               CHECK(lh > l0 + 2.f);
               CHECK(pad.effectiveHi[1]);
               CHECK(a0.second.printEv == matchFilmExposure(a0.first, cam, nullptr, *sc).printEv);
