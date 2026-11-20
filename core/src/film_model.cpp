@@ -690,6 +690,10 @@ void FilmModel::buildInputMatrix() {
   double sx = p_.camera.sceneWhiteX, sy = p_.camera.sceneWhiteY;
   const double D = std::clamp(p_.camera.adaptationDegree, 0.0, 1.0);
   if (!(sx > 0 && sy > 0 && D < 1.0)) return;
+  // Only the light's colour temperature is ambience: its offset from the locus (the green of fluorescent / LED light, a magenta cast) is
+  // what a photographer takes out with a CC filter, so the film sees the locus light of the same CCT (the white balance already removed
+  // the full offset from the image; putting back the locus point leaves the warm / cool character for film_wb and no green or magenta).
+  cctToXy(std::clamp(xyToCct(sx, sy), 2000.0, 12000.0), sx, sy);
   // Tungsten-balanced stock (reference CCT < 4000 K) in daylight: the Wratten 85 conversion filter (+131 mired) on the camera. The scene light the
   // film sees is the scene light through the filter, shifted along the locus by 131 mired with weight w (0 below 3800 K, 1 above 4800 K,
   // smoothstep in mired); film_wb then keeps its meaning relative to the filtered light.

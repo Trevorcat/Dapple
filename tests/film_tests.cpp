@@ -1892,6 +1892,19 @@ void testFilmMatch() {
         std::printf("  ... under 7500 K: C* %.1f hue %.0f\n", cDay7500, hue);
         CHECK(cDay7500 > 5.0 && hue > 235.0 && hue < 290.0);  // blue
         CHECK(greyCast(edit("kodak_portra_400", 5500, 1.f), nullptr) < 3.0);  // the stock's own light: nothing to see
+        // the light's offset from the locus (fluorescent green, a magenta cast) is not ambience: the CC filter takes it out at any film_wb,
+        // so a scene white off the locus renders like the locus point of its CCT (same McCamy CCT: the offset is along the iso-CCT line)
+        for (float w : {0.f, 1.f}) {
+          EditParams a = edit("kodak_portra_400", 4500, w), b = a;
+          const double n = (a.filmSceneX - 0.3320) / (0.1858 - a.filmSceneY);  // walk along the McCamy iso-CCT line: x = 0.3320 + n (0.1858 - y)
+          b.filmSceneY = float(a.filmSceneY + 0.012);                             // greener
+          b.filmSceneX = float(0.3320 + n * (0.1858 - b.filmSceneY));
+          const ImageF ra = renderF(a, cam, nullptr, src, false), rb = renderF(b, cam, nullptr, src, false);
+          double dmax = 0;
+          for (size_t i = 0; i < ra.data.size(); ++i) dmax = std::max(dmax, double(std::fabs(ra.data[i] - rb.data[i])));
+          std::printf("  film_wb %.0f, 4500 K light 0.012 off the locus (green) vs on it: max diff %.5f\n", w, dmax);
+          CHECK(dmax < 2e-3);
+        }
         // tungsten stock in daylight: the Wratten 85 conversion filter on the camera (+131 mired, weight 0 below 3800 K, 1 above 4800 K)
         {
           const double c0 = greyCast(edit("kodak_vision3_500t", 5500, 0.f), nullptr), c1 = greyCast(edit("kodak_vision3_500t", 6500, 0.f), nullptr);
