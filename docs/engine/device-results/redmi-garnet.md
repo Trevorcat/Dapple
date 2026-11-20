@@ -1,5 +1,11 @@
 # Xiaomi Redmi (2312DRA50C "garnet") device results, wave 8, 2026-11-12
 
+## 2026-11-20 GPU film rounds 3-4 and the film-model commits (01c7a08 .. 0fa3c3f), native binaries
+
+Native binaries under `/data/local/tmp/dv20` (removed afterwards): HEAD 0fa3c3f (`build/arm64-head`), arm64-v8a, android-29, Release, `DAPPLE_GPU=ON DAPPLE_GLES=ON DAPPLE_AI=OFF`; serial 268a8ef9, Adreno 710, Vulkan 1.1.128 (`backend: vulkan`). `dapple_gpu_tests`: PASSED (0 failures). `dapple_film_gpu_tests` (default parity), `frames`, `tiles` (0 differing values, all tile sizes), `bench`: all ok. Bench (final tier, GPU ms median of 14): 810x1080 app 71.2, 8.6 MP 676.5, 12 MP 979.2.
+
+`dapple_open_bench DSC00002.ARW export`, `DAPPLE_BENCH_PARAMS` `{"film":"kodak_portra_400","film_scan_sat":0.8,"film_print":0.5}`, 3 reps alternating (logcat confirms `export_stream GPU` vs `CPU`): GPU total 7225, 5411, 7219 ms; CPU 7791, 7786, 7815 ms. GPU vs CPU JPEG (6240x4168, per code value over RGB): mean 0.867, p99 5, max 33. The GPU JPEG is byte-comparable across the two phones (mean 0.000, p99 0, max 6).
+
 ## 2026-11-16 (59, stage 4) The film's low planes from a quarter-scale run: A7RM4 61 MP 20.0 -> 12.0 - 12.5 s, A6700 26 MP 7.5 -> 6.3 - 7.0 s (native binaries, pipeline-architecture.md section 59)
 
 Native binaries under `/data/local/tmp/dc59` (removed afterwards): `before` = HEAD e0d385c (`git archive` into `build/dc-head-src`, built in `build/dc-head-arm64`), `after` = this change (`build/dc-after-arm64`); arm64-v8a, android-29, Release, `DAPPLE_GPU=ON DAPPLE_GLES=ON`, `DAPPLE_AI=OFF` for both. Adreno 710 (Vulkan), `dapple_open_bench <raw> export out.jpg`, `DAPPLE_GPU=1`, `{"film":"kodak_portra_400","film_grain":100,"film_halation":100}`, 3 reps alternating, stage log from `logcat -d -s dapple_engine`. Serial 268a8ef9 only.
