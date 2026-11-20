@@ -201,8 +201,10 @@ Map<String, double> padRecipe(PadCat cat, double x, double y, double a, {PadCtx 
         'temp': x * 30,
         // the cool side keeps skin: cooling the white balance takes the warmth out of a face (Oklab hue +4..9 deg towards yellow, chroma
         // -15..36 % on the test portraits at temp -30); as a cool grade is done in practice, it gets a little magenta (hue back) and the
-        // orange band's saturation (chroma back: skin sits in the orange band). The warm side needs neither.
-        'tint': -12 * math.min(0.0, x),
+        // orange band's saturation (chroma back: skin sits in the orange band). The warm side warms towards amber, not magenta: the white
+        // balance alone adds red to a blue sky and turns it lavender / pink (Oklab sky hue 285 / 20 deg at temp +30), a little green (tint -10
+        // at the edge) keeps it blue / apricot (277 / 33 deg) while faces stay in the skin range (+4..5 deg).
+        'tint': -12 * math.min(0.0, x) - 10 * math.max(0.0, x),
         'hsl_orange_s': 30 * math.max(0.0, -x),
         'vibrance': y * 55 + boost * 20,
         'saturation': y * 25 + boost * 8,
