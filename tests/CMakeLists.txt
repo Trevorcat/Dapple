@@ -54,7 +54,7 @@ else()
 endif()
 # One ctest entry per test (`dapple_film_tests --list` prints the ids; an unknown id fails with exit code 2, so this
 # list cannot silently drift from the executable).
-set(DAPPLE_FILM_TEST_IDS profiles colorimetry upsample grey negative_scan scan_profile scan_fit spec_vectors baked_vs_direct dir_params render_paths
+set(DAPPLE_FILM_TEST_IDS profiles colorimetry upsample grey negative_scan scan_profile scanner_sat scanner_profiles scan_fit spec_vectors baked_vs_direct dir_params render_paths
     smoke_all gauss_mixture spatial_plans grain_stats spatial_render glare_enlarger spatial_extras editparams_json
     develop_film film_match c_api validation strong_guarantee robust_render render_rows pack_format cache_keys concurrency
     pool_exceptions kernel_exp library_errors print_const)

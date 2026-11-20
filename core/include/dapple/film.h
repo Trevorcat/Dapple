@@ -233,6 +233,9 @@ struct FilmParams {
   // level (the library keeps the reference output); the engine always passes the resolved name of the edit (EditParams::filmScanner, "" = frontier). Run-time
   // only like displayRef: not part of the JSON, but part of the bake key.
   std::string scannerProfile;
+  // The scanner's saturation setting of a scanned colour negative (film_model.cpp scanSaturate): -1..1, chroma x 1.4^s in Oklab, hue and lightness kept,
+  // ramped in from neutral. 0 = off (bit-exact to the scanner without it). Run-time only like scannerProfile; part of the bake key.
+  double scannerSat = 0.0;
   // The input is a display-referred picture (JPEG / PNG / HEIC): the inverse of a typical camera rendering goes in front of the film (core/src/film_kernels.h
   // DisplayInverse). Run-time only: not part of the JSON, the validation or any table key.
   bool displayRef = false;

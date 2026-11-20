@@ -233,6 +233,7 @@ Key bakeKey(const FilmParams& p) {
                    m.gammaFactorGreen, m.gammaFactorBlue})
     keyNum(k, v);
   keyStr(k, p.scannerProfile);  // the lab scanner rendering is baked into the scan table
+  keyNum(k, p.scannerSat);      // ... and so is its saturation setting
 
   keyNum(k, p.io.scanFilm);
   for (double v : {double(p.scanner.blackCorrection), double(p.scanner.whiteCorrection), p.scanner.blackLevel, p.scanner.whiteLevel,

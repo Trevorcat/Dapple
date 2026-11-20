@@ -456,6 +456,89 @@ void testScannerProfiles() {
 }
 
 
+// The scanner's saturation setting (scanner sat, film_model.cpp scanSaturate): off is bit-exact, chroma monotone in s, greys stay grey, hue stays.
+void testScannerSat() {
+  struct Pt {
+    double L, C, h;
+  };
+  const double rgbs[][3] = {{0.46, 0.29, 0.22}, {0.34, 0.21, 0.15}, {0.10, 0.20, 0.05}, {0.25, 0.38, 0.62}, {0.40, 0.12, 0.10}, {0.12, 0.30, 0.28},
+                            {0.45, 0.35, 0.10}, {0.30, 0.15, 0.35}, {0.20, 0.45, 0.15}, {0.55, 0.30, 0.35}, {0.16, 0.18, 0.40}, {0.60, 0.45, 0.20}};
+  for (const char* film : {"kodak_portra_400", "kodak_ektar_100", "fujifilm_pro_400h"}) {
+    for (const char* scanner : {"frontier", "neutral"}) {
+      const double ss[5] = {-1, -0.5, 0, 0.5, 1};
+      std::unique_ptr<FilmSimulator> sims[6];  // s = 0 untouched (the default field), then the five settings
+      bool ok = true;
+      for (int i = 0; i < 6; ++i) {
+        sims[i] = std::make_unique<FilmSimulator>(library());
+        FilmParams p = noSpatial(film, "none");
+        p.scannerProfile = scanner;
+        if (i > 0) p.scannerSat = ss[i - 1];
+        std::string err;
+        if (!sims[i]->setParams(p, &err)) ok = false;
+      }
+      if (!ok) continue;  // stock not in the pack
+      auto pt = [](FilmSimulator& sim, const double* rgb) {
+        double o[3];
+        sim.renderPixelDirect(rgb, o);
+        const float f[3] = {float(o[0]), float(o[1]), float(o[2])};
+        const auto l = lab(f);
+        // the hue is the Oklab hue of the display output (the model scales Oklab chroma; CIELAB hue drifts with chroma on its own)
+        double lin[3];
+        for (int c = 0; c < 3; ++c) lin[c] = f[c] <= 0.04045 ? f[c] / 12.92 : std::pow((f[c] + 0.055) / 1.055, 2.4);
+        const double ol = std::cbrt(0.4122214708 * lin[0] + 0.5363325363 * lin[1] + 0.0514459929 * lin[2]);
+        const double om = std::cbrt(0.2119034982 * lin[0] + 0.6806995451 * lin[1] + 0.1073969566 * lin[2]);
+        const double os = std::cbrt(0.0883024619 * lin[0] + 0.2817188376 * lin[1] + 0.6299787005 * lin[2]);
+        const double oa = 1.9779984951 * ol - 2.4285922050 * om + 0.4505937099 * os, ob = 0.0259040371 * ol + 0.7827717662 * om - 0.8086757660 * os;
+        return Pt{double(l.L), std::hypot(double(l.a), double(l.b)), std::atan2(ob, oa) * 180.0 / 3.14159265358979323846};
+      };
+      // s = 0 is bit-identical to the scanner without the setting (direct and baked)
+      std::mt19937 rng(5);
+      std::uniform_real_distribution<double> u(0, 1);
+      bool same = true;
+      for (int i = 0; i < 300; ++i) {
+        const double rgb[3] = {u(rng) * u(rng) * 1.6, u(rng) * u(rng) * 1.6, u(rng) * u(rng) * 1.6};
+        double d0[3], d1[3];
+        sims[0]->renderPixelDirect(rgb, d0);
+        sims[3]->renderPixelDirect(rgb, d1);
+        if (std::memcmp(d0, d1, sizeof d0) != 0) same = false;
+        const float f[3] = {float(rgb[0]), float(rgb[1]), float(rgb[2])};
+        float b0[3], b1[3];
+        sims[0]->renderPixelBaked(f, b0);
+        sims[3]->renderPixelBaked(f, b1);
+        if (std::memcmp(b0, b1, sizeof b0) != 0) same = false;
+      }
+      CHECK(same);
+      double med[5];
+      double worstDh = 0;
+      for (int k = 0; k < 5; ++k) {
+        std::vector<double> cs;
+        for (const auto& rgb : rgbs) {
+          const Pt q = pt(*sims[k + 1], rgb), q0 = pt(*sims[0], rgb);
+          cs.push_back(q.C);
+          double dh = q.h - q0.h;
+          while (dh > 180) dh -= 360;
+          while (dh < -180) dh += 360;
+          worstDh = std::max(worstDh, std::fabs(dh));
+        }
+        std::sort(cs.begin(), cs.end());
+        med[k] = 0.5 * (cs[cs.size() / 2 - 1] + cs[cs.size() / 2]);
+      }
+      double worstGrey = 0;
+      for (int k : {0, 4})
+        for (double v : {0.02, 0.05, 0.184, 0.5, 0.9}) {
+          const double g[3] = {v, v, v};
+          worstGrey = std::max(worstGrey, pt(*sims[k + 1], g).C - pt(*sims[0], g).C);  // the scanner's own tint is the baseline
+        }
+      std::printf("  scanner sat %-18s %-8s: median C* %.1f %.1f %.1f %.1f %.1f  (s -1..1)  hue max %.2f deg  grey C* change max %.3f\n", film, scanner, med[0], med[1],
+                  med[2], med[3], med[4], worstDh, worstGrey);
+      for (int k = 0; k < 4; ++k) CHECK(med[k] < med[k + 1]);
+      CHECK(med[4] >= 1.2 * med[2] && med[0] <= 0.8 * med[2]);
+      CHECK(worstDh < 2.0);
+      CHECK(worstGrey < 0.5);
+    }
+  }
+}
+
 void testSpecVectors() {
   // Informational comparison with the reference values of spec 01 s2.10 / 02 s8 (our own spectral
   // upsampling table differs from the reference's, so we only assert loose agreement).
@@ -521,6 +604,7 @@ void testBakedVsDirect() {
     const char* paper;
     int lut;
     const char* scanner = "";  // lab scanner rendering of a no-print scan ("" = neutral)
+    double sat = 0;            // scanner saturation setting
   };
   std::mt19937 rng(7);
   std::uniform_real_distribution<double> u(0, 1);
@@ -529,10 +613,12 @@ void testBakedVsDirect() {
                         Case{"kodak_portra_400", "kodak_portra_endura", 65}, Case{"kodak_ektachrome_100", "none", 33},
                         Case{"kodak_vision3_500t", "kodak_2383", 33}, Case{"kodak_portra_400", "none", 33},
                         Case{"kodak_portra_400", "none", 33, "frontier"}, Case{"kodak_portra_400", "none", 33, "noritsu"}, Case{"kodak_portra_400", "none", 33, "neutral"},
-                        Case{"kodak_ektar_100", "none", 33, "frontier"}, Case{"fujifilm_pro_400h", "none", 33, "noritsu"}}) {
+                        Case{"kodak_ektar_100", "none", 33, "frontier"}, Case{"fujifilm_pro_400h", "none", 33, "noritsu"},
+                        Case{"kodak_portra_400", "none", 33, "neutral", 0.5}, Case{"kodak_portra_400", "none", 33, "frontier", -1.0}, Case{"kodak_ektar_100", "none", 33, "frontier", 1.0}}) {
     FilmSimulator sim(library());
     FilmParams p = noSpatial(c.film, c.paper);
     p.scannerProfile = c.scanner;
+    p.scannerSat = c.sat;
     p.settings.lutResolution = c.lut;
     std::string err;
     CHECK(sim.setParams(p, &err));
@@ -3394,6 +3480,7 @@ int main(int argc, char** argv) {
                      {"grey", "grey neutral through Portra 400 + Endura", testGreyNeutral},
                      {"negative_scan", "negative with no print: lab scanner model", testNegativeScan},
                      {"scanner_profiles", "lab scanner rendering: frontier / noritsu / neutral", testScannerProfiles},
+                     {"scanner_sat", "scanner saturation setting: bit-exact off, monotone chroma, greys and hue kept", testScannerSat},
                      {"scan_profile", "shared lab scanner profile for colour negatives", testScanSharedProfile},
                      {"scan_fit", "lab scanner candidate fit (DAPPLE_SCAN_FIT=1)", testScanFit},
                      {"spec_vectors", "spec reference vectors (info)", testSpecVectors},

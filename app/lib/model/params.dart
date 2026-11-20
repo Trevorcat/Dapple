@@ -88,6 +88,8 @@ List<SliderSpec> _buildSpecs() {
     const SliderSpec('film_halation', '光晕', 0, 200, 100, Fmt.pct, EGroup.style),
     const SliderSpec('film_warmth', '冲印冷暖', -100, 100, 0, Fmt.signed, EGroup.style),
     const SliderSpec('film_tint', '冲印色调', -100, 100, 0, Fmt.signed, EGroup.style),
+    // the lab scanner's saturation of a scanned (no print) colour negative: chroma x 1.4^s, -1 淡 .. +1 浓 (the engine key is read as a plain float)
+    const SliderSpec('film_scan_sat', '扫描饱和度', -1, 1, 0, Fmt.signed, EGroup.style),
     // Old edits only: the 胶片曝光 slider left the UI (replaced by the 曝光 pad: film_shoot / film_print); the field stays.
     const SliderSpec('film_exp', '胶片曝光', -60, 60, 0, Fmt.ev, EGroup.style),
     // Film exposure pad and the black-point / latitude rulers (docs/design/editor-panel.md §5): normalised offsets in [-1, +1], 0 = automatic.
@@ -175,7 +177,7 @@ String tonePro(String id) {
 
 /// Keys of the film simulation (numeric ones; the stock and the paper are [EditState.film] / [EditState.filmPaper]).
 const filmValueKeys = [
-  'film_strength', 'film_grain', 'film_halation', 'film_warmth', 'film_tint', 'film_exp', //
+  'film_strength', 'film_grain', 'film_halation', 'film_warmth', 'film_tint', 'film_scan_sat', 'film_exp', //
   'film_shoot', 'film_print', 'film_black', 'film_wb', 'film_latitude',
 ];
 

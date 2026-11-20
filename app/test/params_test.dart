@@ -4,7 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   test('spec table has the 75 numeric keys of chapter 6', () {
-    expect(sliderSpecs.length, 86, reason: '75 (incl. the single-image HDR) + 6 film knobs + the 5 film pad / ruler keys');
+    expect(sliderSpecs.length, 87, reason: '75 (incl. the single-image HDR) + 7 film knobs (the scanner saturation included) + the 5 film pad / ruler keys');
     expect(specByKey['sharpen']!.def, 40);
     expect(specByKey['nrColor']!.def, 25);
     expect(specByKey['gr_blend']!.def, 50);

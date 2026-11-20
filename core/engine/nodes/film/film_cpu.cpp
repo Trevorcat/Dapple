@@ -854,7 +854,7 @@ NodeDesc tableCurvesDesc() {  // density + pre-coupler curves, DIR matrix: the f
 }
 NodeDesc tablePrintScanDesc() {  // 33^3 film density -> display sRGB LUT, glare white, sRGB decode: dragging print warmth / tint re-bakes only this
   return tableDesc(NodeType::FilmTablePrintScan, "FilmTablePrintScan",
-                   keys({"filmStock", "filmPaper", "filmScanner", "film_warmth", "film_tint", "ctx.filmPrintEv", "film_black", "ctx.filmLib"}));
+                   keys({"filmStock", "filmPaper", "filmScanner", "film_warmth", "film_tint", "film_scan_sat", "ctx.filmPrintEv", "film_black", "ctx.filmLib"}));
 }
 NodeDesc exposureDesc() {  // gain (white balance x exposure x film exposure) folded into the input matrix; local adjustments' stage L (40.7)
   ParamMask m = ParamGroups::get().wb;

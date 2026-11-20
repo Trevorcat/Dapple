@@ -592,6 +592,7 @@ bool filmFrameResolved(const FilmFrameArgs& a, FilmResolved& r) {
   for (int c = 0; c < 3; ++c) r.gain[c] = a.gain[c] * evGain;
   r.warmth = a.warmth;
   r.tint = a.tint;
+  r.scanSat = a.scanSat;
   r.printEv = a.printEv;
   r.black = a.black;
   r.sceneX = a.sceneX;

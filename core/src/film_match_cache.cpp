@@ -30,7 +30,7 @@ EditParams developEdit(const EditParams& p) {
   ref.filmStock.clear();
   ref.filmPaper.clear();
   ref.filmKeyEv = ref.filmPrintEv = 0.f;
-  ref.filmExposure = ref.filmWarmth = ref.filmTint = ref.filmGrain = ref.filmHalation = ref.filmShoot = ref.filmPrint = ref.filmBlack = 0.f;
+  ref.filmExposure = ref.filmWarmth = ref.filmTint = ref.filmScanSat = ref.filmGrain = ref.filmHalation = ref.filmShoot = ref.filmPrint = ref.filmBlack = 0.f;
   ref.filmLatitude = ref.filmWb = 0.f;
   ref.filmStrength = 100.f;
   ref.clarity = ref.texture = ref.dehaze = ref.grain = 0.f;
@@ -79,6 +79,7 @@ std::string filmMatchKeyLean(const EditParams& p) {
   const film::FilmStock* s = lib ? lib->find(p.filmStock) : nullptr;
   const bool needsMedian = FilmMatchOptions::fromEnv().v7 || p.filmPrint != 0.f || !s || (p.filmShoot != 0.f && (s->positive() || p.filmPaper == "none"));
   if (!needsMedian) k.filmWarmth = k.filmTint = k.filmWb = 0.f;
+  k.filmScanSat = 0.f;  // the scanner saturation keeps Oklab lightness: no effect on the film match
   return toJson(k);
 }
 

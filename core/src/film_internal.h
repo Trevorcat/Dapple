@@ -233,6 +233,7 @@ constexpr int kScanChartN = 114;  // 24 ColorChecker patches + 18 chromatic ones
 Vec3 scanChartTarget(int i);                        // linear sRGB of training patch i (0..23 the chart, 24..41 chart patch i-24 mixed 50 % with its own grey, 42..59 chart patch i-42 mixed 50 % with light grey, 60..113 cyan-blue)
 Vec3 scanChartGoal(int i);                          // what the scanner should deliver: the patch with the scanner tone curve on its luminance
 Vec3 scanProfiled(const Mat3& m, const ScanCorr& cr, const Vec3& inv);  // tone(correct(m * inv)): scanner output (linear) for inverted values inv
+void scanSaturate(double s, double r[3]);  // the scanner's saturation setting: Oklab chroma x 1.4^s, ramped in from neutral like scanCorrect (s == 0: untouched)
 void scanCorrect(const ScanCorr& cr, double r[3]);  // the hue-sectored correction on linear scanner RGB (Oklab hue / chroma, lightness kept, grey exact)
 Vec3 scanLabOfRgb(const Vec3& linRgb);              // CIELAB (D65 white) of a linear sRGB colour
 double scanDeltaE76(const Vec3& a, const Vec3& b);  // Lab, Lab
@@ -285,6 +286,8 @@ class FilmModel {
     p_.camera.adaptationDegree = degree;
     buildInputMatrix();
   }
+  // The scanner's saturation setting (FilmParams::scannerSat) for the next bake*(): a run-time knob of the scan table, no rebuild.
+  void setScanSat(double s) { scanSat_ = s; }
   void setBlackMix(double mix) {
     p_.scanner.blackMix = mix;
     buildBlackWhite();
@@ -354,7 +357,8 @@ class FilmModel {
   // developed film are inverted per channel (base / slope calibrated on the stock's own grey ramp), neutral-balanced along the ramp,
   // profiled to sRGB with one 3x3 matrix (row sums 1) and passed through the scanner's default tone curve.
   bool negScan_ = false;
-  int scannerId_ = 2;         // lab rendering after the neutral scan (scannerProfileId; 2 = none)
+  double scanSat_ = 0.0;      // scanner saturation setting, -1..1 (scanSaturate); 0 = skipped
+  int scannerId_ = 2;        // lab rendering after the neutral scan (scannerProfileId; 2 = none)
   Spec scanSens_[3]{};        // scanner lamp * channel sensitivity
   double scanNorm_[3]{};      // the lamp through clear air
   Vec3 scanBase_{}, scanGamma_{}, scanGrey_{};  // clear-film density, mid-scale slope (density per log10 exposure), 18 % grey density

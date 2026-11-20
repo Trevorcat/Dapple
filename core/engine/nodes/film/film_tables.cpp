@@ -53,6 +53,7 @@ dapple::film::FilmParams makeParams(const FilmResolved& r, int quality) {
   fp.camera.filmFormatMm *= r.formatScale;
   fp.enlarger.yFilterShift = -r.warmth / 100.f * kWarmthFilterUnits;
   fp.enlarger.mFilterShift = -r.tint / 100.f * kWarmthFilterUnits;
+  fp.scannerSat = r.scan ? r.scanSat : 0.f;  // the scanner's saturation setting belongs to the no-print scan only
   const double g = std::clamp(r.grainPct / 100.f, 0.f, 2.f);
   if (g <= 0) {
     fp.filmRender.grain.active = false;
@@ -237,6 +238,7 @@ void resolveFilm(const ParamSet& ps, const FrameGeom& geom, FilmResolved& out) {
   }
   out.warmth = e.filmWarmth;
   out.tint = e.filmTint;
+  out.scanSat = e.filmScanSat;
   out.grainPct = e.filmGrain;
   out.halationPct = e.filmHalation;
   out.pitch = geom.scale > 0.f ? geom.scale : 1.f;
@@ -302,6 +304,7 @@ Status bakePrintScanN(const void* resolved, int lutN, void** payloadOut) try {
     const dapple::film::FilmParams fp = makeParams(r, r.quality == 0 ? 0 : 2);
     std::lock_guard<std::mutex> lock(m->m);
     m->model->setBlackMix(fp.scanner.blackMix);
+    m->model->setScanSat(fp.scannerSat);
     m->model->rebalance(fp.enlarger.mFilterShift, fp.enlarger.yFilterShift);
     m->model->setPrintExposure(std::exp2(-double(std::clamp(r.printEv, -9.f, 9.f))));
     m->model->bakePrintScan(t->t, lutN);
@@ -508,6 +511,7 @@ Hash128 diskKeyOf(const FilmResolved& r, int kind, const std::string& salt) {
     h.i32(r.scan ? r.scanner : -1);
     h.f32(r.warmth);
     h.f32(r.tint);
+    h.f32(r.scan ? r.scanSat : 0.f);
     h.f32(r.printEv);
     h.f32(r.black);
     h.i32(dapple::filmPaperMappingEnabled());
@@ -1015,6 +1019,7 @@ bool tablesFor(const FilmResolved& r, FilmTablesHandle& out, bool advance) {
   hp.hash(base);
   hp.f32(r.warmth);
   hp.f32(r.tint);
+  hp.f32(r.scan ? r.scanSat : 0.f);
   hp.f32(r.printEv);
   hp.f32(r.black);
   Hasher hr;  // the raw table also carries the input matrix: scene illuminant and degree of adaptation (only when the film's own balance is not in use)
@@ -1357,6 +1362,7 @@ StockKeys stockKeys(const FilmResolved& r) {
   hp.hash(hb.finish());
   hp.f32(r.warmth);
   hp.f32(r.tint);
+  hp.f32(r.scan ? r.scanSat : 0.f);
   hp.f32(r.printEv);
   hp.f32(r.black);
   k.kp = hp.finish();

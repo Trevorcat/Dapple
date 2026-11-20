@@ -56,6 +56,7 @@ struct Film {
   float black = 0.f;              // paper black (EditParams::filmBlack)
   float sceneX = 0.f, sceneY = 0.f, adapt = 1.f;  // film white balance: assumed scene illuminant xy and degree of adaptation
   float warmth = 0.f, tint = 0.f, grainPct = 100.f, halationPct = 100.f;
+  float scanSat = 0.f;            // EditParams::filmScanSat
   float formatScale = 1.f;
   int quality = 2;                // 0 off, 1 interactive, 2 full
   bool keepGrain = false;

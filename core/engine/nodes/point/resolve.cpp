@@ -540,7 +540,7 @@ std::string pointKey(const Params& rp) {
   k.filmGrain = k.filmHalation = 100.f;  // spatial film parameters do not touch the lattice
   // Nor do the film's own continuous controls: the film branch applies them inside the film simulator, the lattice is
   // only the blend partner of the normal render, and the tonal class analysis ignores the film look.
-  k.filmExposure = k.filmWarmth = k.filmTint = 0.f;
+  k.filmExposure = k.filmWarmth = k.filmTint = k.filmScanSat = 0.f;
   // crop, straighten, rotate, flip and vignette stay in the key: the tonal analysis (histogram, tonal class, the move built
   // from it) is taken from the cropped / vignetted render of the proxy, so a bake made for another framing is stale
   // (the old key masked them: a crop change returned the previous crop's analysis; documented in docs/engine, a4b).
@@ -645,6 +645,7 @@ Blocks resolveFrame(const Params& rp, int srcW, int srcH, bool sceneReferred, co
     }
     f.warmth = rp.p.filmWarmth;
     f.tint = rp.p.filmTint;
+    f.scanSat = rp.p.filmScanSat;
     f.grainPct = rp.p.filmGrain;
     f.halationPct = rp.p.filmHalation;
     f.formatScale = g.pitch() * float(std::max(g.outW, g.outH)) / float(std::max(srcW, srcH));

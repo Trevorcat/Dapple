@@ -354,6 +354,7 @@ bool Executor::filmResolve(const GpuRun& in, filmnode::FilmResolved& r) {
   a.adapt = f.adapt;
   a.warmth = f.warmth;
   a.tint = f.tint;
+  a.scanSat = f.scanSat;
   a.grainPct = f.grainPct;
   a.halationPct = f.halationPct;
   a.formatScale = f.formatScale;

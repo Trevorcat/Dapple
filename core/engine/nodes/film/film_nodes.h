@@ -59,6 +59,7 @@ struct FilmResolved {
   const dapple::film::FilmStock* paper = nullptr;   // null: scan the film itself (paper "none")
   float gain[3] = {1, 1, 1};     // white balance x exposure x 2^filmExposure, folded into the input matrix
   float warmth = 0, tint = 0;    // percent, -100..100
+  float scanSat = 0;             // EditParams::filmScanSat, -1..1: the scanner's saturation setting (colour negative scanned without a print)
   float printEv = 0;             // EditParams::filmPrintEv: print exposure (paper) / scan lamp gain, stops
   float black = 0;               // EditParams::filmBlack, -1..1
   float sceneX = 0, sceneY = 0, adapt = 1;  // film white balance: assumed scene illuminant xy (0 = none) and the degree of adaptation (EditParams::filmWb)
@@ -158,6 +159,7 @@ struct FilmFrameArgs {
   float black = 0;                 // paper black, -1..1 (EditParams::filmBlack)
   float sceneX = 0, sceneY = 0, adapt = 1;  // film white balance (EditParams::filmWb): assumed scene illuminant xy and degree of adaptation
   float warmth = 0, tint = 0, grainPct = 100, halationPct = 100;
+  float scanSat = 0;               // EditParams::filmScanSat, -1..1
   float formatScale = 1;
   int w = 0, h = 0;
   FilmFx fx;                       // optional effects (default off)

@@ -373,6 +373,25 @@ ScanSetup& scanSetup() {
   return s;
 }
 
+void scanSaturate(double s, double r[3]) {
+  const double l = std::cbrt(0.4122214708 * r[0] + 0.5363325363 * r[1] + 0.0514459929 * r[2]);
+  const double m = std::cbrt(0.2119034982 * r[0] + 0.6806995451 * r[1] + 0.1073969566 * r[2]);
+  const double sc = std::cbrt(0.0883024619 * r[0] + 0.2817188376 * r[1] + 0.6299787005 * r[2]);
+  const double L = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * sc;
+  const double a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * sc;
+  const double b = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * sc;
+  const double C = std::hypot(a, b);
+  if (!(L > 1e-5) || !(C > 0)) return;
+  const double c0 = scanSetup().corr.c0, c = C / L, w = c * c / (c * c + c0 * c0);
+  const double k = std::exp(w * s * std::log(1.4));  // C' = C * 1.4^s at full weight; the weight ramps in from neutral (greys exact)
+  const double an = a * k, bn = b * k;
+  const double l3 = std::pow(L + 0.3963377774 * an + 0.2158037573 * bn, 3), m3 = std::pow(L - 0.1055613458 * an - 0.0638541728 * bn, 3),
+               s3 = std::pow(L - 0.0894841775 * an - 1.2914855480 * bn, 3);
+  r[0] = 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3;
+  r[1] = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3;
+  r[2] = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3;
+}
+
 void scanCorrect(const ScanCorr& cr, double r[3]) {
   constexpr double d2r = 3.14159265358979323846 / 180.0;
   const double l = std::cbrt(0.4122214708 * r[0] + 0.5363325363 * r[1] + 0.0514459929 * r[2]);
@@ -829,6 +848,7 @@ void FilmModel::init() {
   }
   negScan_ = scanFilm_ && !film_.positive();
   scannerId_ = negScan_ ? scannerProfileId(p_.scannerProfile) : kScannerNeutral;
+  scanSat_ = p_.scannerSat;
   if (negScan_) buildNegScan();
   if (!scanFilm_) {
     if (p_.settings.neutralPrintFilters) solveNeutral();
@@ -1061,6 +1081,7 @@ Vec3 FilmModel::scanOut(const Vec3& dp) const {
 Vec3 FilmModel::scanLinear(const Vec3& dp, bool glare) const {
   if (negScan_) {  // the lamp gain is the scan exposure
     Vec3 r = negScanRgb(dp, pe_ != 1.0 ? 1.0 / pe_ : 1.0);
+    if (scanSat_ != 0.0) scanSaturate(scanSat_, r.data());  // the lab's saturation setting, for every scanner id
     if (scannerId_ != kScannerNeutral) scannerRender(scannerId_, r.data());  // the lab rendering; the black / white reference of the post map stays the neutral scan's
     return r;
   }
