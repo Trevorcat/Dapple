@@ -1119,6 +1119,19 @@ FilmExposure solveMeter(const MeterInputs& in, FilmMatchInfo* info) try {
         return solvePrintEv(pl, in.targetL, range, o, 0.5f, hint);
       };
       printEv = solveAt(filmEv, &mi);
+      // an under-exposed slide (film_shoot < 0): the scan lifts it by at most kSlideScanLiftEv over the scan of the automatic exposure. Beyond
+      // that a scan only brings up the dense film's dye / base colour (fwolny Velvia at film_shoot -0.8: +4.2 EV over the automatic scan, purple
+      // milky shadows and a magenta face); the rest of the under-exposure stays as what it is on a light table, a darker, denser slide
+      constexpr float kSlideScanLiftEv = 1.5f;
+      const float autoFilmEv = std::clamp(autoEv, -9.f, 9.f);
+      if (reversal && filmEv < autoFilmEv - 1e-3f) {
+        FilmMatchInfo autoInfo;
+        const float autoScan = solveAt(autoFilmEv, &autoInfo);
+        if (printEv > autoScan + kSlideScanLiftEv) {
+          range.maxPrintEv = std::min(range.maxPrintEv, autoScan + kSlideScanLiftEv);
+          printEv = solveAt(filmEv, &mi);
+        }
+      }
       // a slide (scan) whose scan exposure ran out: move the film EV toward the target inside the latitude window (re-solving the scan each step)
       float wlo = 0.f, whi = 0.f;
       const bool bound = mi.printBound == PrintBound::PaperWhite || mi.printBound == PrintBound::PaperBlack || mi.printBound == PrintBound::SolverLimit;

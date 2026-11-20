@@ -741,10 +741,10 @@ void _reversalPad() {
   group('the 曝光 pad: 淡 is more exposure on every stock; a scanned negative gets its 浓 from the scanner saturation', () {
     const slide = PadCtx(defaultTone: 60, reversal: true);
     const scan = PadCtx(defaultTone: 60, negScan: true);
-    test('right is 浓: slide and printed negative get film_shoot -0.8 x, a scanned negative -0.5 x plus film_scan_sat 0.8 x', () {
+    test('right is 浓: a slide gets film_shoot -0.4 x, a printed negative -0.8 x, a scanned negative -0.5 x plus film_scan_sat 0.8 x', () {
       final prn = padRecipe(PadCat.film, 1, 0.5, 0.5, ctx: ctx), rev = padRecipe(PadCat.film, 1, 0.5, 0.5, ctx: slide);
       final sc = padRecipe(PadCat.film, 1, 0.5, 0.5, ctx: scan);
-      expect(rev['film_shoot'], closeTo(-0.8, 1e-9));
+      expect(rev['film_shoot'], closeTo(-0.4, 1e-9));
       expect(prn['film_shoot'], closeTo(-0.8, 1e-9));
       expect(sc['film_shoot'], closeTo(-0.5, 1e-9));
       expect(sc['film_scan_sat'], closeTo(0.8, 1e-9));
@@ -754,7 +754,7 @@ void _reversalPad() {
       expect(rev['film_scan_sat'], 0);
       expect(rev['film_print'], prn['film_print']);
       expect(sc['film_print'], prn['film_print']);
-      expect(padRecipe(PadCat.film, -1, 0, 0.5, ctx: slide)['film_shoot'], closeTo(0.8, 1e-9));
+      expect(padRecipe(PadCat.film, -1, 0, 0.5, ctx: slide)['film_shoot'], closeTo(0.4, 1e-9));
     });
     test('the scanner saturation item exists only where it applies', () {
       expect(padItems(PadCat.film, scanned: true).map((i) => i.id), contains('film_scan_sat'));
@@ -764,7 +764,7 @@ void _reversalPad() {
       for (final c in [ctx, slide, scan]) {
         final e = applyPadState(const EditState(film: 'x'), PadCat.film, const PadState(x: 0.5, y: 0.2, a: 0.5), c);
         expect(padViewOf(e, PadCat.film, c).x, 0.5);
-        expect(e.value('film_shoot'), closeTo(c.negScan ? -0.25 : -0.4, 1e-9));
+        expect(e.value('film_shoot'), closeTo(c.negScan ? -0.25 : (c.reversal ? -0.2 : -0.4), 1e-9));
         expect(e.value('film_scan_sat'), closeTo(c.negScan ? 0.4 : 0, 1e-9));
         expect(padStateOf(e, PadCat.film, c).x, 0.5);
       }

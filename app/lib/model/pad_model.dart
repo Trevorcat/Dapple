@@ -219,8 +219,9 @@ Map<String, double> padRecipe(PadCat cat, double x, double y, double a, {PadCtx 
       return {
         // 淡 (left) is more exposure on every stock: the slide's paler picture, the negative overexposed for pastel. A scanned negative
         // gets its 浓 from the lab scanner's saturation (a shoot change barely moves a negative's colour); a printed one keeps the old
-        // magnitude, the print has no scanner.
-        'film_shoot': ctx.reversal ? -x * 0.8 : (ctx.negScan ? -x * 0.5 : -x * 0.8),
+        // magnitude, the print has no scanner. A slide shows every shoot stop on the light table: 0.4 (about 1.2 stops each way) is the
+        // denser / paler slide; at 0.8 the 浓 edge was 2.4 stops under (median L* 8..17 after the scanner's bounded lift).
+        'film_shoot': ctx.reversal ? -x * 0.4 : (ctx.negScan ? -x * 0.5 : -x * 0.8),
         'film_scan_sat': ctx.negScan ? x * 0.8 : 0,
         'film_print': y * 0.65,
         // the bundle: the film effect fades in over the lower half (grain and halation with it); above the middle the
