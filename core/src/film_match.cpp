@@ -1040,10 +1040,14 @@ FilmExposure solveMeter(const MeterInputs& in, FilmMatchInfo* info) try {
   mi.sharedEv = shared;
   const float target = rangeFractionFor(in.latitude);
   float autoEv = placeEv(in.stFull, lat, shared, target);
-  {  // DAPPLE_FILM_SLIDE_PROTECT=1: decision material, the v4 slide rule (the unclipped highlight at the shoulder margin)
-    const char* pv = std::getenv("DAPPLE_FILM_SLIDE_PROTECT");
+  {  // a slide is exposed for its highlights: never past the EV that puts the scene's p99.5 at the shoulder margin. Only a cap: a scene with
+     // room above keeps its placement (setting the EV to that limit over-exposes a low-contrast slide, which the scan then pulls down flat);
+     // a high-contrast one (sunlit subject, dark surround) keeps its colour in the highlights and the scan lifts the midtones to the key.
+     // At most kSlideProtectMaxEv: beyond it the highlight is a source / specular a photographer lets go, and the scan that lifts the
+     // midtones back starts lifting the paper black too (14 stop ramp, share at L* < 8: 17 % at 0 / 1 stop, 12 % at 1.5, 0 % at 2)
+    constexpr float kSlideProtectMaxEv = 1.f;
     float lo = 0.f, hi = 0.f;
-    if (pv && pv[0] && pv[0] != '0' && reversal && filmExposureWindow(lat, in.stFull, lo, hi)) autoEv = hi;
+    if (reversal && filmExposureWindow(lat, in.stFull, lo, hi)) autoEv = std::max(std::min(autoEv, hi), autoEv - kSlideProtectMaxEv);
   }
   float filmEv = std::clamp(shootEv(in.stFull, lat, autoEv, in.shoot), -9.f, 9.f);
   // film_shoot is the character of the exposure on the film, not the brightness: a slide (or any scan: the lamp constant is fixed) shows
