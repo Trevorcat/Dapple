@@ -108,6 +108,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
   final ValueNotifier<bool> _cropHandleDrag = ValueNotifier(false);
   bool _lastPortrait = false, _lastPortraitKnown = false;
   bool menuOpen = false;
+  final GlobalKey _moreKey = GlobalKey(debugLabel: 'toolbar-more');
 
   /// A cover-size window (docs/design/foldables.md section 9): the photo to look at, previous / next, 发布; the editing waits for a larger window.
   bool _cover = false;
@@ -819,12 +820,12 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
                         final pr = _photoRect();
                         // a narrow photo beside the low window's column: the bar keeps its width and reaches over the free area beside the photo, never the column
                         final barW = fp.low ? math.min(math.max(pr.width - 16, 344.0), fp.photo.right - pr.left - 8) : pr.width - 16;
-                        return Positioned(top: pr.top + 8, left: pr.left + 8, width: math.max(0.0, barW), child: EditorTopBar(app: app, ctl: ctl, photoId: () => id, onBack: _onBackButton, onMore: _toggleMenu, immersive: imm));
+                        return Positioned(top: pr.top + 8, left: pr.left + 8, width: math.max(0.0, barW), child: EditorTopBar(app: app, ctl: ctl, photoId: () => id, onBack: _onBackButton, onMore: _toggleMenu, moreKey: _moreKey, immersive: imm));
                       },
                     );
                   }
                   final sideOpen = to.open && to.place == PanelPlace.side;
-                  final bar = EditorTopBar(app: app, ctl: ctl, photoId: () => id, onBack: _onBackButton, onMore: _toggleMenu, vertical: sideOpen, immersive: imm);
+                  final bar = EditorTopBar(app: app, ctl: ctl, photoId: () => id, onBack: _onBackButton, onMore: _toggleMenu, moreKey: _moreKey, vertical: sideOpen, immersive: imm);
                   if (sideOpen) {
                     // a rail on the photo column's outer edge (the pane is on the other side): the photo keeps the full height
                     final paneLeading = to.panel.center.dx < size.width / 2;
@@ -1174,13 +1175,35 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
           ),
         );
     void close() => setState(() => menuOpen = false);
+    // the menu hangs from the 更多 button wherever the top bar put it (below it; above it in the lower half; beside a rail at the left edge).
+    // No button laid out (a test without a bar): above the dock as before.
+    const menuW = 240.0;
+    final btn = _moreKey.currentContext?.findRenderObject() as RenderBox?;
+    final root = context.findRenderObject() as RenderBox?;
+    Rect? b;
+    if (btn != null && btn.attached && btn.hasSize && root != null) {
+      b = btn.localToGlobal(Offset.zero, ancestor: root) & btn.size;
+    }
+    // its height (the rows below: 48 each, 8 + 8 padding, the divider after the extra categories) keeps it on the screen
+    final menuH = 16.0 + 48.0 * (5 + moreGroups.length) + (moreGroups.isEmpty ? 0 : 9);
+    final double mTop, mLeft;
+    if (b == null) {
+      mTop = dock.top - 8 - menuH;
+      mLeft = dock.right - menuW;
+    } else if (b.right - menuW < 12) {
+      mTop = b.top < size.height / 2 ? b.top : b.bottom - menuH;
+      mLeft = math.min(b.right + 8, size.width - menuW - 12);
+    } else {
+      mTop = b.center.dy < size.height / 2 ? b.bottom + 8 : b.top - 8 - menuH;
+      mLeft = math.min(b.right - menuW, size.width - menuW - 12);
+    }
     return Positioned.fill(
       child: Stack(children: [
         Positioned.fill(child: GestureDetector(key: const ValueKey('menu-scrim'), behavior: HitTestBehavior.opaque, onTap: close)),
         Positioned(
-          bottom: size.height - dock.top + 8,
-          right: math.max(12.0, size.width - dock.right),
-          width: 240,
+          top: math.max(8.0, math.min(mTop, size.height - 8 - menuH)),
+          left: math.max(12.0, mLeft),
+          width: menuW,
           child: Container(
             decoration: BoxDecoration(
               color: c.surfaceHi,

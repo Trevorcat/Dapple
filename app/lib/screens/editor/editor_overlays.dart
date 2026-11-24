@@ -52,7 +52,11 @@ class EditorTopBar extends StatelessWidget {
     this.ctl,
     this.vertical = false,
     this.immersive = false,
+    this.moreKey,
   });
+
+  /// Key around the 更多 button (a GlobalKey from the editor: its menu hangs from the button).
+  final Key? moreKey;
 
   /// The editor: when set, the bar carries the crop button (裁切's entry; it is not a dock category).
   final EditorController? ctl;
@@ -79,20 +83,16 @@ class EditorTopBar extends StatelessWidget {
         PerfProbe.count('topbar');
         final saving = app.isSaving(id);
         final done = app.photoById(id)?.exported ?? false;
-        return Flex(
-          direction: vertical ? Axis.vertical : Axis.horizontal,
-          mainAxisSize: vertical ? MainAxisSize.min : MainAxisSize.max,
-          children: [
-            GlassCapsule(
-              radius: 24,
-              child: DIconButton(
-                DI.back,
-                key: const ValueKey('toolbar-back'),
-                label: '返回',
-                onPressed: onBack,
-              ),
-            ),
-            if (vertical) const SizedBox(height: 8) else const Spacer(),
+        final back = GlassCapsule(
+          radius: 24,
+          child: DIconButton(
+            DI.back,
+            key: const ValueKey('toolbar-back'),
+            label: '返回',
+            onPressed: onBack,
+          ),
+        );
+        final groups = <Widget>[
             // the tools: 裁切, its own capsule beside the history and output group
             if (ed != null)
               IgnorePointer(
@@ -168,19 +168,33 @@ class EditorTopBar extends StatelessWidget {
                         if (p != null) app.saveOneToAlbum(p);
                       },
                     ),
-                  DIconButton(
-                    DI.more,
-                    key: const ValueKey('toolbar-more'),
-                    label: '更多',
-                    onPressed: onMore,
+                  KeyedSubtree(
+                    key: moreKey,
+                    child: DIconButton(
+                      DI.more,
+                      key: const ValueKey('toolbar-more'),
+                      label: '更多',
+                      onPressed: onMore,
+                    ),
                   ),
                 ],
               ),
             ),
             ),
             ),
-          ],
-        );
+        ];
+        if (vertical) return Column(mainAxisSize: MainAxisSize.min, children: [back, const SizedBox(height: 8), ...groups]);
+        // narrower than the groups need (the 351 dp outer screen of a foldable): the groups shrink a little as one, never clip at the edge
+        return Row(children: [
+          back,
+          const SizedBox(width: 4),
+          Expanded(
+            child: Align(
+              alignment: Alignment.centerRight,
+              child: FittedBox(fit: BoxFit.scaleDown, alignment: Alignment.centerRight, child: Row(mainAxisSize: MainAxisSize.min, children: groups)),
+            ),
+          ),
+        ]);
       },
     );
   }
