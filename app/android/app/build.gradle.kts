@@ -9,6 +9,11 @@ plugins {
 // AI masks: runtime libraries (tools/ai-rt/jniLibs/<abi>) and model files (tools/ai-rt/assets/ai-models, ~150 MB) go into the APK. -Pdapple.ai=false: neither.
 // The depth model (99 MB of the 149 MB) is left out by default: depth masks then report unavailable. -Pdapple.aiDepth=true bundles it.
 val aiRt = file("../../../tools/ai-rt")
+// host-side build inputs, relative to the repository (no machine-specific paths)
+val librawSrc: File? = file("../../../tools/_dl/libraw").listFiles()?.filter { it.isDirectory && it.name.startsWith("LibRaw-") }?.maxByOrNull { it.name }
+val shadercExe: File? = ((project.findProperty("dapple.shaderc") as String?)?.let { listOf(file(it)) } ?: emptyList<File>())
+    .plus(listOf("build/shaderc", "build/shaderc-host").flatMap { d -> listOf("dapple_shaderc.exe", "dapple_shaderc").map { file("../../../$d/$it") } })
+    .firstOrNull { it.isFile }
 val aiEnabled = project.findProperty("dapple.ai") != "false" && file("$aiRt/jniLibs").isDirectory
 val aiDepth = project.findProperty("dapple.aiDepth") == "true"
 
@@ -56,17 +61,16 @@ android {
                     "-DDAPPLE_BUILD_CLI=OFF",
                     "-DDAPPLE_BUILD_TESTS=OFF",
                     "-DANDROID_STL=c++_shared",
-                    "-DFETCHCONTENT_SOURCE_DIR_LIBRAW=F:/projects/sony-render/tools/_dl/libraw/LibRaw-0.22.2",
                 )
+                // a LibRaw source tree unpacked under tools/_dl saves the download (else CMake FetchContent fetches it)
+                if (librawSrc != null) arguments("-DFETCHCONTENT_SOURCE_DIR_LIBRAW=${librawSrc.invariantSeparatorsPath}")
                 // GPU executor (core/engine, docs/engine/pipeline-architecture.md 24): Vulkan + GLES 3.1 are compiled in by default and used when the
                 // start-up self-test of the device passed (no user switch; developer kill switch: setprop debug.dapple.gpu 0).
                 // -Pdapple.gpu=false builds a CPU-only app. The GLES shaders are translated by the host tool dapple_shaderc (tools/shaderc).
                 if (project.findProperty("dapple.gpu") != "false") {
-                    arguments(
-                        "-DDAPPLE_GPU=ON",
-                        "-DDAPPLE_GLES=ON",
-                        "-DDAPPLE_SHADERC_EXE=F:/projects/sony-render/build/shaderc/dapple_shaderc.exe",
-                    )
+                    arguments("-DDAPPLE_GPU=ON", "-DDAPPLE_GLES=ON")
+                    // a prebuilt host dapple_shaderc (-Pdapple.shaderc=<exe>, or build/shaderc[-host]/ of this repo); else CMake builds it for the host
+                    if (shadercExe != null) arguments("-DDAPPLE_SHADERC_EXE=${shadercExe.invariantSeparatorsPath}")
                 }
                 // AI masks (core/ai: LiteRT + ONNX Runtime, docs/engine/pipeline-architecture.md section 41): on by default when the runtime libraries are
                 // staged under tools/ai-rt/jniLibs (CMake option DAPPLE_AI=AUTO); -Pdapple.ai=false builds without them (smaller APK, C API says unavailable).
