@@ -107,7 +107,6 @@ const double kCreaseClear = 24; // what stays free beside a fold
 // the column takes what the photo leaves, between these; at its narrowest (inner width colW - 12) it still holds the five categories in
 // one row of 48 dp items inside a 4 dp inset
 const double kColumnMin = 260, kColumnMax = 400;
-const double kBenchPhotoMin = 300; // the photo area keeps the cluster's height (ring, ball, grip) in the bench layout
 
 /// Where everything goes. The rectangles are in window coordinates.
 class FoldPlan {
@@ -133,9 +132,6 @@ class FoldPlan {
 
   /// A half-opened window wide enough for the workbench's two halves under the fold ([info] and [work] are set).
   bool get hasHalves => !info.isEmpty;
-
-  /// The one-thumb cluster floats over the photo in the workbench and above a fold that has the workbench's halves under it.
-  bool get holdsBall => mode == FoldMode.bench || (mode == FoldMode.half && hasHalves);
 
   /// The widest the photo can be drawn in [photo] for [aspect]: the rectangle of the photo itself, top-aligned in its area.
   Rect photoRect(double aspect) {
@@ -187,10 +183,10 @@ class FoldPlan {
       case FoldMode.bench:
         final bottom = h - bottomInset;
         var photoH = math.min(w / aspect, bottom - top - (kBenchMin + benchExtra) * math.max(1.0, textScale * 0.9));
-        photoH = math.max(photoH, kBenchPhotoMin);
+        photoH = math.max(0.0, photoH);
         var benchTop = top + photoH;
         // a fold across the bench zone: the bench lies wholly below it, the photo wholly above
-        if (crease != null && crease.horizontal && crease.bounds.bottom + 8 + kBenchMin + benchExtra <= bottom && crease.bounds.top > top + kBenchPhotoMin && crease.bounds.top < benchTop + 40) {
+        if (crease != null && crease.horizontal && crease.bounds.bottom + 8 + kBenchMin + benchExtra <= bottom && crease.bounds.top > top + 8 && crease.bounds.top < benchTop + 40) {
           benchTop = crease.bounds.bottom + 4;
           photoH = crease.bounds.top - 8 - top;
         }
@@ -232,7 +228,7 @@ class FoldPlan {
         final photo = Rect.fromLTWH(0, top, w, avail);
         final below = Rect.fromLTRB(0, c.bottom + 8, w, bottom);
         // a wide window (a book standing half open) has room for the workbench's two halves under the fold: the same workbench as the
-        // flat window, the cluster on the photo above; a narrow one (flip style) gets the phone's panel and dock
+        // flat window; a narrow one (flip style) gets the phone's panel and dock
         if (w >= kHalfBenchMinW && below.height >= kBenchMin + 20 && avail >= 220) {
           final cr = Rect.fromLTRB(edge, below.top + 4, w - edge, below.bottom - 8);
           final (infoR, workR) = _halves(cr, null, hand);
@@ -241,75 +237,4 @@ class FoldPlan {
         return FoldPlan(mode: mode, photo: photo, controls: below);
     }
   }
-}
-
-/// The one-thumb cluster of the bench layout, laid out over the photo only (the photo's rectangle, never beyond it). The ball is the
-/// centre; the rail of the five categories stands at the holding edge, the strength ring above the ball, the 分项 pill beside it and the
-/// grip under it that moves the whole cluster along the edge.
-class BallGeo {
-  const BallGeo({required this.ball, required this.ring, required this.grip, required this.pill, required this.rail, required this.photo, required this.side, this.itemH = railItem});
-
-  static const double ballD = 76, ringD = 52, edgeGap = 136, railW = 64;
-
-  /// One category item of the rail (the dock's item: icon over word) at text scale 1; [BallGeo.of] takes the scaled height.
-  static const double railItem = 60;
-  static const int railCount = 5;
-  static const double ringUp = 110, gripDown = 48;
-  static const double gripW = 44, gripH = 30, pillW = 52, pillH = 36;
-  static const double above = ringUp + ringD / 2 + 64, below = gripDown + gripH / 2 + 4 + 24 + 4; // reach above and below the ball's centre
-  static const double railTopClear = 64; // the corner buttons on the photo keep the top of the edge
-
-  /// The square at each corner of the photo that stays free of the cluster in 裁切 (a crop frame's corner handle and its touch margin).
-  static const double cornerZone = 56;
-
-  /// The four corner squares of [photo].
-  static List<Rect> corners(Rect photo) => [
-        Rect.fromLTWH(photo.left, photo.top, cornerZone, cornerZone),
-        Rect.fromLTWH(photo.right - cornerZone, photo.top, cornerZone, cornerZone),
-        Rect.fromLTWH(photo.left, photo.bottom - cornerZone, cornerZone, cornerZone),
-        Rect.fromLTWH(photo.right - cornerZone, photo.bottom - cornerZone, cornerZone, cornerZone),
-      ];
-
-  final Rect ball, ring, grip, pill, rail, photo;
-  final Hand side;
-
-  /// Height of one rail item.
-  final double itemH;
-
-  /// The ball's centre is between these heights (top, bottom of the allowed range) for [photo].
-  static (double, double) range(Rect photo) {
-    final lo = photo.top + above, hi = photo.bottom - below;
-    return hi >= lo ? (lo, hi) : ((lo + hi) / 2, (lo + hi) / 2);
-  }
-
-  /// [t] (0..1): where along the allowed range the cluster stands.
-  factory BallGeo.of(Rect photo, Hand side, double t, {bool clearCorners = false, double itemH = railItem}) {
-    final (lo, hi) = range(photo);
-    final by = lo + (hi - lo) * t.clamp(0.0, 1.0);
-    final right = side == Hand.right;
-    // a photo too short for the five items in one column gets the rail in two columns (three and two; every category stays on screen,
-    // none scrolls)
-    final railMax = photo.bottom - (clearCorners ? cornerZone + 8 : 8);
-    final railTop = photo.top + railTopClear;
-    final fullH = railCount * itemH + 8.0;
-    final cols = railMax - railTop >= fullH ? 1 : 2;
-    final cx = right ? photo.right - edgeGap - (cols - 1) * railW : photo.left + edgeGap + (cols - 1) * railW;
-    Rect box(double x, double y, double w, double h) => Rect.fromCenter(center: Offset(x, y), width: w, height: h);
-    final railH = math.min(cols == 1 ? fullH : ((railCount + 1) ~/ 2) * itemH + 8.0, math.max(itemH, railMax - railTop));
-    final ry = (by - railH / 2).clamp(railTop, math.max(railTop, railMax - railH)).toDouble();
-    final rw = railW * cols;
-    final rx = right ? photo.right - rw - 10 : photo.left + 10;
-    return BallGeo(
-      ball: box(cx, by, ballD, ballD),
-      ring: box(cx, by - ringUp, ringD, ringD),
-      grip: box(cx, by + gripDown + gripH / 2 + 4, 48, 48),
-      pill: box(right ? cx - 98 + pillW / 2 : cx + 98 - pillW / 2, by, pillW, 48),
-      rail: Rect.fromLTWH(rx, ry, rw, railH),
-      photo: photo,
-      side: side,
-      itemH: itemH,
-    );
-  }
-
-  Iterable<Rect> get parts => [ball, ring, grip, pill, rail];
 }
