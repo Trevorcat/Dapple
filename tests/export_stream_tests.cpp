@@ -38,6 +38,7 @@
 #include "engine/exec/engine_session.h"
 #include "engine/nodes/demosaic/demosaic_session.h"
 #include "export_stream.h"
+#include "capi/session.h"
 #include "dapple/film.h"
 #include "engine/nodes/film/film_node_internal.h"
 #include "local_eval.h"
@@ -86,7 +87,7 @@ static void setEnv(const char* k, const char* v) {
 }
 
 using Clock = std::chrono::steady_clock;
-static double msSince(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+static double testMsSince(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
 static bool loadFilm() {
   static int ok = -1;
@@ -484,11 +485,11 @@ static void syntheticImpl(int W, int H, int tile, bool xtrans, int flip, const c
     Image8 s, wt, wn;
     const auto t0 = Clock::now();
     const bool okS = streamed(z, p, a, tile, s, err);
-    const double msS = msSince(t0);
+    const double msS = testMsSince(t0);
     if (!okS) std::printf("  %s: streamed failed: %s\n", c.id, err.c_str());
     const auto t1 = Clock::now();
     const bool okW = wholeRender(whole, p, tile, wt, err);
-    const double msW = msSince(t1);
+    const double msW = testMsSince(t1);
     const bool okN = wholeRender(whole, p, 0, wn, err);
     CHECK(okS && okW && okN);
     const Diff d = diff(s, wt), dn = diff(s, wn);
@@ -498,6 +499,29 @@ static void syntheticImpl(int W, int H, int tile, bool xtrans, int flip, const c
     CHECK(dn.sizeOk && dn.maxCode <= 1);
   }
 }
+static void testLazySkin() {
+  auto z = lazyOf(makeMosaic(731, 579, false));
+  auto full = materializeFull(z);
+  const auto expected = aimask::photoIdOf(full.linear.data.data(), full.linear.width, full.linear.height);
+  DappleSession s;
+  s.source = z.meta;
+  s.cameraOwned = effectiveCamera(cameras(), s.source.meta);
+  s.camera = &s.cameraOwned;
+  s.lazy = std::make_unique<LazyFull>(std::move(z));
+  s.lazyOpen = true;
+  EditParams p;
+  p.filmStock = "kodak_portra_400";
+  p.filmSkin = 1.f;
+  CHECK(capi::withFilmKey(&s, p).filmSkinPhoto == "ai:" + expected);
+  char* id = dapple_session_ai_photo_id(&s);
+  CHECK(id && expected == id);
+  dapple_free_string(id);
+  char* missing = dapple_session_ai_missing_json(&s, "{}");
+  CHECK(missing != nullptr);
+  dapple_free_string(missing);
+  CHECK(s.lazyOpen && s.source.linear.data.empty());
+}
+
 static void testSynthetic() { syntheticImpl(6000, 4000, 512, false, 0); }
 // the same matrix on small mosaics (both colour filter layouts, sizes off the band grid, a rotated orientation, four to five bands each): in the default run.
 // The long edge stays above 512: below it the streamed analysis has no 512 px copy and the HDR / modern stage dereferences the empty virtual source (a
@@ -553,7 +577,7 @@ static void testPeak() {
   std::printf("  largest source window %.0f MB, %llu windows, analysis pass %.0f ms; stage peaks (MB, absolute): %s\n", double(bs2.peakWindowBytes()) / 1048576.0,
               (unsigned long long)bs2.windows(), a.ms, smp.summary().c_str());
   std::printf("  60 MP (9504x6336) streamed: %s in %.1f s, %zu rows, JPEG %.1f MB; mosaic %.0f MB; footprint added at the peak %.0f MB (bound 300)\n", ok ? "ok" : err.c_str(),
-              msSince(t0) / 1000.0, rows, bytes ? double(bytes->size()) / 1048576.0 : 0.0, double(m->data.size() * 2) / 1048576.0, added);
+              testMsSince(t0) / 1000.0, rows, bytes ? double(bytes->size()) / 1048576.0 : 0.0, double(m->data.size() * 2) / 1048576.0, added);
   CHECK(ok && rows == 6336 && bytes);
   CHECK(added <= 300.0);
   dapple_perf_configure(0, 0);
@@ -597,7 +621,7 @@ static int exportOnce(const std::string& raw, const Preset& p, const std::string
   if (rc != DAPPLE_OK) std::printf("  export failed: %s\n", dapple_last_error());
   if (smp) smp->stage("close");
   dapple_session_close(s);
-  if (ms) *ms = msSince(t0);
+  if (ms) *ms = testMsSince(t0);
   return rc;
 }
 
@@ -759,7 +783,7 @@ static int exportEx(const std::string& raw, const std::string& params, int longE
   if (rc != DAPPLE_OK) std::printf("  export failed: %s\n", dapple_last_error());
   if (smp) smp->stage("close");
   dapple_session_close(s);
-  if (ms) *ms = msSince(t0);
+  if (ms) *ms = testMsSince(t0);
   return rc;
 }
 
@@ -1315,6 +1339,7 @@ int main(int argc, char** argv) {
   else if (id == "mixbands_small") testMixBandsSmall();
   else if (id == "filmbands") testFilmBands();
   else if (id == "filmbands_small") testFilmBandsSmall();
+  else if (id == "lazy_skin") testLazySkin();
   else if (id == "synthetic") testSynthetic();
   else if (id == "synthetic_small") testSyntheticSmall();
   else if (id == "synthetic_xt_small") testSyntheticXtSmall();

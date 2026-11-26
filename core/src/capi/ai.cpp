@@ -8,7 +8,7 @@ namespace {
 aimask::Source aiSource(DappleSession* s) {
   aimask::Source src;
   src.owner = s;
-  src.photoId = aimask::photoIdOf(s->source.linear.data.data(), s->source.linear.width, s->source.linear.height);
+  src.photoId = capi::sessionPhotoId(s);
   src.render = [s](aimask::Rendition& r, std::string& err) {
     EditParams p;
     p.crop = "orig", p.rotate = 0, p.straighten = 0.f, p.flip = false, p.outputSpace = 0;
@@ -178,7 +178,7 @@ char* dapple_session_ai_missing_json(DappleSession* s, const char* params_json) 
         }
         EditParams params;
         if (!parseParams(params_json, params)) return nullptr;
-        const std::string photo = aimask::photoIdOf(s->source.linear.data.data(), s->source.linear.width, s->source.linear.height);
+        const std::string photo = capi::sessionPhotoId(s);
         std::string j = "{\"missing\":[";
         bool first = true;
         for (const std::string& id : missingRasterIds(params)) {

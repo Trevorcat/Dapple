@@ -148,6 +148,10 @@ struct PlaneSet {
 std::vector<std::uint8_t> packSet(const PlaneSet& s);
 bool unpackSet(const std::uint8_t* data, std::size_t n, PlaneSet& out);  // false on any inconsistency (checksum, sizes, epoch)
 // 16 hex digits identifying the photo content: size + a 256 x 256 sample of the decoded scene-linear picture (16 bit quantised).
+inline constexpr int kPhotoIdSide = 256;
+inline int photoIdSample(int i, int extent) { return int((2LL * i + 1) * extent / (2 * kPhotoIdSide)); }
+// A row-major kPhotoIdSide square of samples from the full-resolution picture.
+std::string photoIdFromSamples(const float* samples, int w, int h);
 std::string photoIdOf(const float* linearRgb, int w, int h);
 
 // ---- runtime layer (ai_masks_service.cpp) ------------------------------------------------------------------------------------------

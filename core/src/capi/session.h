@@ -233,6 +233,7 @@ GpuWhole gpuWholeCheck(int W, int H, bool film);
 // ---- streaming export of a lazy session (stream.cpp), section 42 ----
 // A lazy FULL session gets its float picture here when a call needs the whole of it (no-op otherwise).
 bool ensureSource(DappleSession* s);
+const std::string& sessionPhotoId(DappleSession* s);
 using RowSink = std::function<bool(int y0, int n, const std::uint8_t* rgb)>;
 // The render of a lazy session in bands. 1 = done, 0 = this edit cannot stream, -1 = failed.
 int streamRender(DappleSession* s, const EditParams& paramsIn, const char* lutPath, int32_t outLongEdge, const std::function<void(int, int)>& onSize,

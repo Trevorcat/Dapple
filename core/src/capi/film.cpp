@@ -130,8 +130,7 @@ EditParams withFilmKey(DappleSession* s, EditParams params, const char* lutPath,
   // skin protection: the id prefix of this photo's AI planes (faceskin / bodyskin); the engine looks them up in the raster store and does nothing when they are not there
   params.filmSkinPhoto.clear();
   if (params.filmSkin > 0.f && !params.filmStock.empty() && !isModernId(params.filmStock)) {
-    std::call_once(s->photoIdOnce, [s] { s->photoId = aimask::photoIdOf(s->source.linear.data.data(), s->source.linear.width, s->source.linear.height); });
-    params.filmSkinPhoto = "ai:" + s->photoId;
+    params.filmSkinPhoto = "ai:" + sessionPhotoId(s);
   }
   if (params.filmStock.empty() || isModernId(params.filmStock) || std::getenv("DAPPLE_FILM_MATCH_OFF")) return params;
   const std::string lutFile = lutPath && lutPath[0] ? lutPath : params.lutPath;

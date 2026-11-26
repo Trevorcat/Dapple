@@ -1,5 +1,6 @@
 // Streaming (band) export: docs/engine/pipeline-architecture.md section 42.
 #include "export_stream.h"
+#include "ai_masks.h"
 
 #include <algorithm>
 #include <chrono>
@@ -480,6 +481,9 @@ bool analyse(BandSource& src, const SourceImage& meta, const Wants& want, Analys
     addRz(256);
     addRz(512);
     for (int le : want.longEdges) addRz(le);
+    const int side = aimask::kPhotoIdSide;
+    ImageF identity;
+    if (want.photoId) identity = ImageF(side, side);
     // modern end-point samples
     int gw = 0, gh = 0;
     engine::point::modernGridSize(W, H, gw, gh);
@@ -556,6 +560,14 @@ bool analyse(BandSource& src, const SourceImage& meta, const Wants& want, Analys
       }
       for (RowResizer& r : rz) r.feed(*buf, b0, b1);
       lap(out.msFeed);
+      if (want.photoId) {
+        for (int j = 0; j < side; ++j) {
+          const int y = aimask::photoIdSample(j, H);
+          if (y < y0 || y >= y1) continue;
+          const float* row = buf->row(y - b0);
+          for (int i = 0; i < side; ++i) std::copy_n(row + 3 * aimask::photoIdSample(i, W), 3, identity.row(j) + i * 3);
+        }
+      }
       for (int j = 0; j < gh; ++j) {
         const int y = gridRowY[std::size_t(j)];
         if (y < y0 || y >= y1) continue;
@@ -602,6 +614,7 @@ bool analyse(BandSource& src, const SourceImage& meta, const Wants& want, Analys
       out.shadow = true;
       continue;
     }
+    if (want.photoId) out.photoId = aimask::photoIdFromSamples(identity.data.data(), W, H);
     // results
     out.reduced.clear();
     for (std::size_t k = 0; k < rz.size(); ++k) {

@@ -41,7 +41,7 @@ std::shared_ptr<const xstream::Analyses> lazyAnalyses(DappleSession* s, xstream:
   std::lock_guard<std::recursive_mutex> lk(s->lazyMtx);
   if (!s->lazy) return nullptr;
   if (const auto have = s->streamA) {
-    bool ok = true;
+    bool ok = !want.photoId || !have->photoId.empty();
     for (int le : want.longEdges) ok &= have->at(le) != nullptr || le >= std::max(s->lazy->width, s->lazy->height);
     for (const auto& g : want.guideGrids) {
       bool found = false;
@@ -50,6 +50,7 @@ std::shared_ptr<const xstream::Analyses> lazyAnalyses(DappleSession* s, xstream:
       ok &= found;
     }
     if (ok) return have;
+    want.photoId |= !have->photoId.empty();
     for (const auto& r : have->reduced)
       if (std::find(want.longEdges.begin(), want.longEdges.end(), r.first) == want.longEdges.end()) want.longEdges.push_back(r.first);
     if (have->guide)
@@ -120,6 +121,24 @@ void srgb8RowsToDisplayP3(std::uint8_t* rgb, std::size_t pixels) {
 
 namespace capi {
 
+const std::string& sessionPhotoId(DappleSession* s) {
+  std::lock_guard<std::recursive_mutex> lock(s->lazyMtx);
+  std::call_once(s->photoIdOnce, [s] {
+    if (s->lazy) {
+      xstream::Wants want;
+      want.photoId = true;
+      const auto analysis = lazyAnalyses(s, want, 0.f, 0.f);
+      if (!analysis) throw std::runtime_error(lastError());
+      s->photoId = analysis->photoId;
+    } else {
+      const auto& image = s->source.linear;
+      if (image.empty()) throw std::runtime_error("cannot identify an empty image");
+      s->photoId = aimask::photoIdOf(image.data.data(), image.width, image.height);
+    }
+  });
+  return s->photoId;
+}
+
 int streamRender(DappleSession* s, const EditParams& paramsIn, const char* lutPath, int32_t outLongEdge, const std::function<void(int, int)>& onSize,
                  const RowSink& sink, const std::vector<int>& extraLongEdges) {
   if (!s->lazyOpen.load() || !s->lazy) return 0;
@@ -131,6 +150,7 @@ int streamRender(DappleSession* s, const EditParams& paramsIn, const char* lutPa
     // solved first, as renderSessionParams does (the match cache of the session remembers it: the sRGB solve that follows starts from it)
     xstream::Wants want;
     want.longEdges = extraLongEdges;
+    want.photoId = s->streamFilm && paramsIn.filmSkin > 0.f;
     if (reduced) want.longEdges.push_back(outLongEdge);
     want.guideGrids = local::guideGridSizes(paramsIn.local, W, H, false);
     want.guide = !want.guideGrids.empty();
@@ -153,6 +173,7 @@ int streamRender(DappleSession* s, const EditParams& paramsIn, const char* lutPa
   const bool film = engine::point::filmActive(paramsIn);
   xstream::Wants want;
   want.longEdges = extraLongEdges;
+  want.photoId = s->streamFilm && paramsIn.filmSkin > 0.f;
   if (reduced) want.longEdges.push_back(outLongEdge);
   want.guideGrids = local::guideGridSizes(paramsIn.local, W, H, false);
   want.guide = !want.guideGrids.empty();

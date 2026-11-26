@@ -189,8 +189,10 @@ struct Wants {
   std::vector<int> longEdges;  // further reductions resizeToLongEdge(full, n) (Ultra HDR quarter renders, a session opened at a long edge)
   std::vector<std::pair<int, int>> guideGrids;  // raster refinement guide grids (local::guideGridSizes); non-empty also captures the 64 x 64 samples
   bool guide = false;
+  bool photoId = false;
 };
 struct Analyses {
+  std::string photoId;
   bool shadow = false;  // the shadow-chroma floor applies (the BandSource was switched on)
   std::shared_ptr<SourceImage> p256, p512, grid;
   std::shared_ptr<engine::ReducedL2> l2;  // the 4 x 4 box reduction of the picture (what the film's low planes are built from, section 59)

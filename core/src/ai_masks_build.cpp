@@ -678,22 +678,30 @@ bool unpackSet(const std::uint8_t* d, std::size_t n, PlaneSet& out) {
   return true;
 }
 
-std::string photoIdOf(const float* lin, int w, int h) {
+template <class Sample>
+static std::string hashPhotoSamples(int w, int h, Sample sample) {
   std::uint64_t hs = 0xcbf29ce484222325ull ^ (std::uint64_t(w) << 32 | std::uint32_t(h));
   auto mix = [&](std::uint64_t v) {
     hs ^= v;
     hs *= 0x100000001b3ull;
     hs ^= hs >> 29;
   };
-  for (int j = 0; j < 256; ++j)
-    for (int i = 0; i < 256; ++i) {
-      const int x = std::min(w - 1, (2 * i + 1) * w / 512), y = std::min(h - 1, (2 * j + 1) * h / 512);
-      const float* p = lin + (std::size_t(y) * w + x) * 3;
+  for (int j = 0; j < kPhotoIdSide; ++j)
+    for (int i = 0; i < kPhotoIdSide; ++i) {
+      const float* p = sample(i, j);
       for (int c = 0; c < 3; ++c) mix(std::uint64_t(std::clamp(p[c], 0.f, 64.f) * 4096.f));
     }
   char b[20];
   std::snprintf(b, sizeof b, "%016llx", (unsigned long long)hs);
   return b;
+}
+
+std::string photoIdOf(const float* lin, int w, int h) {
+  return hashPhotoSamples(w, h, [&](int i, int j) { return lin + (std::size_t(photoIdSample(j, h)) * w + photoIdSample(i, w)) * 3; });
+}
+
+std::string photoIdFromSamples(const float* samples, int w, int h) {
+  return hashPhotoSamples(w, h, [&](int i, int j) { return samples + (j * kPhotoIdSide + i) * 3; });
 }
 
 }  // namespace dapple::aimask
