@@ -72,6 +72,9 @@ final class MacAutomation {
       case "openFolder":
         files.automationSelection = try child(call.arguments)
         result(nil)
+      case "ftpInbox":
+        files.automationInbox = try child(call.arguments)
+        result(nil)
       case "exportFolder":
         let folder = try child(call.arguments)
         files.automationBookmark = try folder.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)

@@ -25,7 +25,13 @@ The editor fits the photo to the dark central canvas. The left inspector shows t
 
 **导出 JPEG** (⌘E) renders the original using its saved edit. The first export asks for a folder. Dapple stores an app-scoped security bookmark and gives additional exports unique names. Change the destination under **文件 → 选择导出文件夹**. Set `DAPPLE_ENGINE_LOG=1` when launching to record the Metal probe, frame executor, and the timing and edit parameters of a newly rendered JPEG.
 
-AI segmentation is unavailable in this build. Manual local masks work. Camera ingest, FTP, AI runtimes, and OpenCV merge tools are outside this desktop phase.
+AI segmentation is unavailable in this build. Manual local masks work.
+
+## Receive a camera over Wi-Fi
+
+In **设置 → 相机无线接收**, choose the original and JPEG folders, select the film look or current default, enable **收到即导出**, and start the receiver. Allow incoming connections in the macOS firewall prompt. Keep the app open. The receiver uses passive, unencrypted FTP on your local IPv4 network. Originals default to the app container's `Pictures/Dapple Inbox`. Finished JPEGs use the size and quality under **发布**. For JPEG-only shooting, turn off **只导出 RAW**. The library's **直出队列** shows each export and lets you retry a failed job.
+
+On a Sony α7R V, join the Mac's Wi-Fi network. Under **Network → FTP Transfer → FTP Transfer Func.**, enable **FTP Function**, register the Mac's displayed address, port, username and password under **Server Setting**, and turn secure protocol off. The camera uses passive FTP. Enable **Auto FTP Transfer**, select still images as the target, and include RAW under **RAW+J/H Transfer Target**. [Sony server settings](https://helpguide.sony.net/di/ftp_2230/v1/en/contents/FTP_server_registration.html), [automatic transfer](https://helpguide.sony.net/di/ftp_2230/v1/en/contents/auto_transfer.html), [RAW transfer target](https://helpguide.sony.net/di/ftp_2230/v1/en/contents/target_file_setting.html)
 
 ## Tests
 
@@ -33,7 +39,7 @@ Run `flutter analyze` and `flutter test` in `app` with `DAPPLE_LIB` unset. The w
 
 ### Capture a release run over SSH
 
-Create a test directory containing a `photos` subfolder, an empty `exported` subfolder and an `automation.json` file. Use a test library or test images because the run imports the photos and saves their edits. For example, this script selects a RAW by filename and applies Portra 400.
+Create a test directory containing a `photos` subfolder, an empty `exported` subfolder and an `automation.json` file. The scripted launch keeps its test library in that directory. For example, this script selects a RAW by filename and applies Portra 400.
 
 ```json
 [

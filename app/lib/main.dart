@@ -37,7 +37,7 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
       final overlay = nav.overlay;
       if (overlay != null) openEditor(overlay.context, state, id);
     };
-    state.init().then((_) => runMacAutomation(state));
+    macAutomationDocuments().then((docs) => state.init(documents: docs)).then((_) => runMacAutomation(state));
     DebugOpen.start(state); // debug builds only
     IosDebugOpen.start(state); // debug builds on iOS only (DAPPLE_OPEN)
     IosAutotest.runIfRequested(); // --dart-define=DAPPLE_IOS_AUTOTEST=true builds only

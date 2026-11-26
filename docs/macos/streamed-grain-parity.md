@@ -20,4 +20,6 @@ For λ below 4, both implementations invert the Poisson cumulative distribution.
 
 A single-thread replay on the M1 GPU returned 23 for the CPU λ and 7 for the Metal λ. Replaying the CPU input with an accurately rounded exp(−λ) gave 5. The large discrepancy comes from the shared approximate sampler's sensitivity in its extreme upper tail. The half-precision density change exposes it. With film grain disabled, the same pixel was (27, 27, 27) in both renders.
 
-A correction to the cumulative distribution would change the CPU reference. This investigation leaves both renderers' grain output intact. The relevant implementations are [the CPU spatial kernel](../../core/src/film_spatial_kernels.inc) and [the shared GPU grain shader](../../core/engine/shaders/film_grain.comp).
+## Corrected sampler
+
+For the highest 1/1024 of draws at λ below 4, both implementations invert the upper tail from the original 24-bit half-bin. Summing unnormalized masses down from 24 avoids the nearly saturated cumulative sum. Both traced inputs now produce 5 particles. In a streamed full-resolution comparison the pixel was RGB (28, 28, 28) on both backends. Mean absolute channel difference across the image was 0.83448, p99 was 5 and the maximum was 20. Before and after CPU golden dumps on arm64 were identical across 153 frames and 19,654,162 pixels. [CPU spatial kernel](../../core/src/film_spatial_kernels.inc), [shared GPU grain shader](../../core/engine/shaders/film_grain.comp)
