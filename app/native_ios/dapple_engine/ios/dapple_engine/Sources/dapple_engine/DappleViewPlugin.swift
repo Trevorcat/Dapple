@@ -1,7 +1,11 @@
 import CoreVideo
-import Flutter
 import Metal
+#if os(macOS)
+import FlutterMacOS
+#else
+import Flutter
 import UIKit
+#endif
 
 // Zero-copy display for the editor on iOS (docs/engine/present.md, docs/ios/metal-backend.md): channel "dapple/view", same methods as the Kotlin
 // DappleViewPlugin (available / create / bind / resize / unbind / dispose). One entry = one Flutter texture (FlutterTexture) backed by a ring of
@@ -94,7 +98,11 @@ final class DappleTexture: NSObject, FlutterTexture {
     func acquire(device: MTLDevice) -> UnsafeMutableRawPointer? {
         lock.lock()
         defer { lock.unlock() }
-        if ring.isEmpty || allocW != w || allocH != h { rebuild(device: device) }
+        if ring.isEmpty || allocW != w || allocH != h {
+            // A completion belongs to the generation that acquired its surface.
+            guard pending.isEmpty else { return nil }
+            rebuild(device: device)
+        }
         guard let i = state.firstIndex(of: 0), let t = ring[i].tex else { return nil }
         state[i] = 1
         pending.append(i)
@@ -134,13 +142,21 @@ public final class DappleViewPlugin: NSObject {
     private let registry: FlutterTextureRegistry
 
     init(registrar: FlutterPluginRegistrar) {
+        #if os(macOS)
+        registry = registrar.textures
+        let messenger = registrar.messenger
+        #else
         registry = registrar.textures()
+        let messenger = registrar.messenger()
+        #endif
         super.init()
-        let ch = FlutterMethodChannel(name: "dapple/view", binaryMessenger: registrar.messenger())
+        let ch = FlutterMethodChannel(name: "dapple/view", binaryMessenger: messenger)
         ch.setMethodCallHandler(handle)
+        #if os(iOS)
         NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak self] _ in
             for e in self?.entries.values ?? [:].values { if let v = e.view { dapple_view_trim_c(v, 1) } }
         }
+        #endif
     }
 
     private func handle(_ call: FlutterMethodCall, _ result: @escaping FlutterResult) {
