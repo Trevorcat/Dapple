@@ -167,6 +167,7 @@ class SessionCache {
       final src = await _resolve(ph);
       if (src == null) throw '没有源文件';
       final s = await DappleSession.open(src.path, full: false, longEdge: 2048, background: background);
+      if (_app.usesDesktopFiles && ph.exif == null) ph.readExposureMetadata(await s.info());
       await _app.refreshCorrection(ph, s); // a correction of an older algorithm is recomputed before the first render
       return s;
     } catch (e) {

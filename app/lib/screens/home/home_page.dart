@@ -10,6 +10,7 @@ import '../../widgets/float_bar.dart';
 import '../../widgets/icons.dart';
 import '../../widgets/photo_art.dart';
 import 'capture_flow.dart';
+import 'desktop_library.dart';
 import 'conn_card.dart';
 import 'import_flow.dart';
 import '../tools/launcher.dart';
@@ -60,6 +61,7 @@ class _HomePageState extends State<HomePage> {
 
   @override
   Widget build(BuildContext context) {
+    if (app.usesDesktopFiles) return DesktopLibrary(app: app);
     final c = context.c;
     final top = MediaQuery.paddingOf(context).top;
     return ColoredBox(

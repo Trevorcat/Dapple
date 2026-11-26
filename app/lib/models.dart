@@ -101,6 +101,21 @@ class Photo {
   int? pxW, pxH;
   String? exif;
 
+  void readExposureMetadata(Map<String, dynamic> info) {
+    double value(String key) => (info[key] as num?)?.toDouble() ?? 0;
+    String number(double x) => x == x.roundToDouble() ? x.toInt().toString() : x.toStringAsFixed(1);
+    final iso = value('iso'), shutter = value('shutter'), aperture = value('aperture'), focal = value('focalLength');
+    final denominator = shutter > 0 && shutter < 1 ? (1 / shutter).round() : 0;
+    final reciprocal = denominator > 1 && (shutter * denominator - 1).abs() < .015;
+    final fields = [
+      if (iso > 0) 'ISO ${number(iso)}',
+      if (shutter > 0) reciprocal ? '1/$denominator s' : '${number(shutter)} s',
+      if (aperture > 0) 'ƒ/${number(aperture)}',
+      if (focal > 0) '${number(focal)} mm',
+    ];
+    if (fields.isNotEmpty) exif = fields.join('  ·  ');
+  }
+
   /// Index into `demoPhotos` (tests / screenshots only).
   int? demo;
 

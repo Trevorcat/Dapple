@@ -19,7 +19,9 @@ The engine build stages `libdapple.dylib` in the runner's ignored Flutter direct
 
 Use **文件 → 打开照片** (⌘O), **打开文件夹** (⇧⌘O), or drop files and folders onto the window. Folder imports include supported photos in subfolders. Dapple copies originals into its sandbox and keeps edits in its own library. Reopening an unchanged file selects the existing item.
 
-In the editor, drag the pads, scroll or pinch over the photo to zoom, and use the left and right arrows to change photos. ⌘Z and ⇧⌘Z undo and redo. Backslash toggles the original. The folder thumbnails can be hidden from the toolbar and collapse on smaller windows.
+In the library, filter by filename, sort by capture date or name, and adjust thumbnail size with the slider. Double-click a thumbnail or select it and press Return to edit it.
+
+The editor fits the photo to the dark central canvas. The left inspector shows the histogram, available exposure metadata and editing pads. The toolbar contains crop, automatic correction, undo, redo, compare and export. Drag the pads, scroll or pinch over the photo to zoom, and use the left and right arrows to change photos. ⌘Z and ⇧⌘Z undo and redo. Backslash toggles the original. The folder thumbnails move below the photo on narrow windows. The toolbar toggle or ⌘⌥R shows or hides them.
 
 **导出 JPEG** (⌘E) renders the original using its saved edit. The first export asks for a folder. Dapple stores an app-scoped security bookmark and gives additional exports unique names. Change the destination under **文件 → 选择导出文件夹**. Set `DAPPLE_ENGINE_LOG=1` when launching to record the Metal probe, frame executor, and the timing and edit parameters of a newly rendered JPEG.
 

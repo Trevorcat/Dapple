@@ -1354,6 +1354,7 @@ class AppState extends ChangeNotifier {
       if (src.temp) tempPath = src.path;
       s = await DappleSession.open(src.path, full: false, longEdge: 2048);
       final info = await s.info();
+      if (usesDesktopFiles) ph.readExposureMetadata(info);
       ph.camera = ((info['camera'] as Map?)?['displayName'] ?? info['model'])?.toString();
       final w = (info['width'] as num?)?.toDouble(), h = (info['height'] as num?)?.toDouble();
       if (w != null && h != null && h > 0) {
