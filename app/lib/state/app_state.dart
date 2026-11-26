@@ -1032,8 +1032,7 @@ class AppState extends ChangeNotifier {
   /// own files are not touched. Unlike [removeFromLibrary] there is nothing to undo: the picture cannot be shown any more.
   void removeUnopenable(Photo ph) {
     if (_photos.remove(ph.id) == null) return;
-    unawaited(sessions.close(ph.id));
-    _tryDelete(ph.previewPath);
+    _forget(ph);
     changed();
     showToast('已移除「${ph.title}」');
   }
