@@ -11,6 +11,12 @@ final class MainFlutterWindow: NSWindow {
   private var presenter: DappleViewPlugin?
   private var files: DesktopFiles?
 
+  // A release capture can exercise a desktop larger than the attached display.
+  override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+    if automation != nil { return frameRect }
+    return super.constrainFrameRect(frameRect, to: screen)
+  }
+
   override func awakeFromNib() {
     let flutter = FlutterViewController()
     let registrar = flutter.registrar(forPlugin: "DappleDesktop")

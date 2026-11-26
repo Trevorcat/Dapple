@@ -79,6 +79,12 @@ final class MacAutomation {
       case "resize":
         guard let size = call.arguments as? [Int], size.count == 2 else { throw CocoaError(.coderInvalidValue) }
         window.setContentSize(NSSize(width: size[0], height: size[1]))
+        let actual = window.contentRect(forFrameRect: window.frame).size
+        guard Int(actual.width.rounded()) == size[0], Int(actual.height.rounded()) == size[1] else {
+          throw NSError(domain: "DappleAutomation", code: 1, userInfo: [
+            NSLocalizedDescriptionKey: "Requested \(size[0])×\(size[1]) content, got \(actual)"
+          ])
+        }
         result(nil)
       case "capture":
         let url = try child(call.arguments)
