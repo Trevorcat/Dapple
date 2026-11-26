@@ -2,6 +2,8 @@ import 'package:flutter/material.dart' show Brightness, MaterialApp, TextField, 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:dapple/state/app_state.dart';
+import 'package:dapple/models.dart';
+import 'package:dapple/services/ingest.dart';
 import 'package:dapple/screens/home/desktop_library.dart';
 import 'package:dapple/theme/tokens.dart';
 import 'package:dapple/widgets/desktop_photos.dart';
@@ -17,6 +19,31 @@ class _DesktopLibrary extends AppState {
 }
 
 void main() {
+  test('RAW-only FTP pairs within camera folders and keeps the JPEG as a ready-made preview', () {
+    final app = _DesktopLibrary()..nativeOk = false;
+    app.settings..ftpAutoExport = true..ftpStyle = 'kodak_portra_400';
+    IncomingFile file(String path) => IncomingFile(id: 'ftp:$path', path: path, name: path.split('/').last, addedMs: 1);
+    app.ingestFtpFiles([file('/A/SHOT.JPG'), file('/B/SHOT.ARW')]);
+    final jpeg = app.photoById('ftp:/A/SHOT.JPG')!;
+    expect(jpeg.ftpExport, 'skipped');
+    expect(jpeg.previewPath, jpeg.path);
+    expect(jpeg.status, PhotoStatus.done);
+    expect(app.photoById('ftp:/B/SHOT.ARW')!.pairedJpeg, isNull);
+
+    app.ingestFtpFiles([file('/A/SHOT.ARW')]);
+    final raw = app.photoById('ftp:/A/SHOT.ARW')!;
+    expect(app.photoById(jpeg.id), isNull);
+    expect(raw.pairedJpeg, jpeg.path);
+    expect(raw.edit.film, 'kodak_portra_400');
+    app.settings.ftpRawOnly = false;
+    app.ingestFtpFiles([file('/C/SHOT.JPG'), file('/C/SHOT.ARW')]);
+    expect(app.photoById('ftp:/C/SHOT.JPG')!.ftpExport, isNot('skipped'));
+    expect(app.photoById('ftp:/C/SHOT.ARW')!.pairedJpeg, isNull);
+    raw.ftpExport = 'saving';
+    expect(Photo.fromJson(raw.toJson()).ftpExport, 'queued');
+    app.dispose();
+  });
+
   test('desktop film export skips skin planes when segmentation is unavailable', () {
     final app = _DesktopLibrary();
     final photo = app.editable.first;

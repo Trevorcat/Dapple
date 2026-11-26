@@ -16,6 +16,7 @@ import '../../widgets/icons.dart';
 import 'codec_diagnostics_page.dart';
 import 'licenses_page.dart';
 import 'page_bar.dart';
+import 'desktop_ftp.dart';
 
 /// 设置 tab (requirements 4.13). Android: no cards, accent section titles. Wide: categories + detail.
 class SettingsPage extends StatefulWidget {
@@ -33,7 +34,7 @@ const kAppVersion = '1.0.0';
 const _cats = ['相机', '相机无线接收', '自动处理', '发布', '编辑', '关于'];
 
 class _SettingsPageState extends State<SettingsPage> {
-  int _cat = 0;
+  late int _cat = app.usesDesktopFiles ? 1 : 0;
   AppState get app => widget.app;
 
   @override
@@ -132,6 +133,7 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   List<Widget> _ftpSection(BuildContext context) {
+    if (app.usesDesktopFiles) return [DesktopFtpSettings(app)];
     final c = context.c;
     final s = app.settings;
     final addr = app.ftpAddresses;

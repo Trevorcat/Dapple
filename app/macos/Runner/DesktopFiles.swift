@@ -12,6 +12,32 @@ final class DesktopFiles {
   private let bookmarkKey = "DappleExportFolder"
   var automationSelection: URL?
   var automationBookmark: Data?
+  var automationInbox: URL?
+  private var inboxScopes: [String: URL] = [:]
+
+  deinit { for url in inboxScopes.values { url.stopAccessingSecurityScopedResource() } }
+
+  private func restoreInbox() throws -> URL {
+    if let url = automationInbox { return url }
+    let key = "DappleInboxBookmarks"
+    var saved = defaults.dictionary(forKey: key) as? [String: Data] ?? [:]
+    for (id, data) in saved where inboxScopes[id] == nil {
+      var stale = false
+      if let url = try? URL(resolvingBookmarkData: data, options: [.withSecurityScope, .withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale),
+         url.startAccessingSecurityScopedResource() {
+        inboxScopes[id] = url
+        if stale, let fresh = try? url.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil) {
+          saved[id] = fresh
+          defaults.set(saved, forKey: key)
+        }
+      }
+    }
+    if let id = defaults.string(forKey: "DappleInboxChoice") {
+      guard let url = inboxScopes[id] else { throw CocoaError(.fileReadNoPermission) }
+      return url
+    }
+    return URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Pictures/Dapple Inbox", isDirectory: true)
+  }
   private var waiting: [URL] = []
   private var ready = false
 
@@ -21,13 +47,13 @@ final class DesktopFiles {
     channel.setMethodCallHandler { [weak self] call, result in self?.handle(call, result) }
   }
 
-  private func panel(folder: Bool, export: Bool = false, completion: @escaping ([URL]) -> Void) {
+  private func panel(folder: Bool, export: Bool = false, prompt: String? = nil, completion: @escaping ([URL]) -> Void) {
     let panel = NSOpenPanel()
     panel.canChooseDirectories = folder
     panel.canChooseFiles = !folder
     panel.allowsMultipleSelection = !export
     panel.canCreateDirectories = export
-    panel.prompt = export ? "选择导出文件夹" : "打开"
+    panel.prompt = prompt ?? (export ? "选择导出文件夹" : "打开")
     panel.begin { completion($0 == .OK ? panel.urls : []) }
   }
 
@@ -86,6 +112,24 @@ final class DesktopFiles {
         waiting.removeAll()
         copy(urls)
       } else { panel(folder: source == "folder", completion: copy) }
+    case "inbox":
+      do { result(try restoreInbox().path) }
+      catch { result(FlutterError(code: "inbox", message: error.localizedDescription, details: nil)) }
+    case "chooseInbox":
+      panel(folder: true, export: true, prompt: "选择接收文件夹") { urls in
+        guard let url = urls.first else { return result(nil) }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        do {
+          let data = try url.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
+          var saved = self.defaults.dictionary(forKey: "DappleInboxBookmarks") as? [String: Data] ?? [:]
+          saved[url.path] = data
+          self.defaults.set(saved, forKey: "DappleInboxBookmarks")
+          self.defaults.set(url.path, forKey: "DappleInboxChoice")
+          result(try self.restoreInbox().path)
+        } catch { result(FlutterError(code: "inbox", message: error.localizedDescription, details: nil)) }
+      }
+    case "chooseExport": chooseExportFolder { result($0) }
     case "prepareExport":
       if let folder = exportFolder() {
         folder.stopAccessingSecurityScopedResource()

@@ -7,6 +7,7 @@ import '../../theme/tokens.dart';
 import '../../widgets/desktop_photos.dart';
 import '../../widgets/icons.dart';
 import '../editor/editor_page.dart';
+import '../library/desktop_ftp.dart';
 
 enum _Order { date, name }
 
@@ -77,6 +78,7 @@ class _DesktopLibraryState extends State<DesktopLibrary> {
               ],
             ),
           ),
+          DesktopFtpCard(app),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 20),
             child: Row(

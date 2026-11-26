@@ -57,6 +57,9 @@ class Photo {
     this.nearest,
     this.takenMs,
     this.pairedJpeg,
+    this.ftpExport,
+    this.ftpExportError,
+    this.ftpExportMs,
     this.liveSrc,
     this.liveStartMs,
     this.liveCoverMs,
@@ -134,6 +137,8 @@ class Photo {
 
   /// RAW+JPEG pair: the camera JPEG that arrived with this RAW (kept, never listed on its own).
   String? pairedJpeg;
+  String? ftpExport, ftpExportError;
+  int? ftpExportMs;
 
   /// Motion Photo (kind == live) provenance, so it can be regenerated: source video (MediaStore URI, or a path),
   /// clip start / cover time in ms, mute flag, and the generator revision that wrote the still and clip
@@ -218,6 +223,7 @@ class Photo {
         'nearest': nearest,
         'takenMs': takenMs,
         'pairedJpeg': pairedJpeg,
+        if (ftpExport != null) ...{'ftpExport': ftpExport, 'ftpExportError': ftpExportError, 'ftpExportMs': ftpExportMs},
         if (kind == PhotoKind.live) ...{'liveSrc': liveSrc, 'liveStartMs': liveStartMs, 'liveCoverMs': liveCoverMs, 'liveMute': liveMute, 'liveGen': liveGen, 'liveSource': liveSource, 'liveInfo': liveInfo},
         if (kind == PhotoKind.hdr || kind == PhotoKind.pano || kind == PhotoKind.live) ...{'kind': kind.name, 'badge': badge},
       };
@@ -244,6 +250,9 @@ class Photo {
         nearest: j['nearest'] as String?,
         takenMs: (j['takenMs'] as num?)?.toInt(),
         pairedJpeg: j['pairedJpeg'] as String?,
+        ftpExport: j['ftpExport'] == 'saving' ? 'queued' : j['ftpExport'] as String?,
+        ftpExportError: j['ftpExportError'] as String?,
+        ftpExportMs: j['ftpExportMs'] as int?,
         liveSrc: j['liveSrc'] as String?,
         liveStartMs: (j['liveStartMs'] as num?)?.toInt(),
         liveCoverMs: (j['liveCoverMs'] as num?)?.toInt(),
@@ -272,6 +281,9 @@ class AppSettings {
     this.ftpUser = 'dapple',
     this.ftpPass = '',
     this.ftpPort = 2121,
+    this.ftpAutoExport = false,
+    this.ftpRawOnly = true,
+    this.ftpStyle,
     this.handedness = 0,
     this.haptics = true,
     this.handSide = 1,
@@ -297,6 +309,8 @@ class AppSettings {
   String ftpUser;
   String ftpPass;
   int ftpPort;
+  bool ftpAutoExport, ftpRawOnly;
+  String? ftpStyle;
 
   /// Editor handedness (requirements 4.15.12): 0 auto, 1 left, 2 right.
   int handedness;

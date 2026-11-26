@@ -28,6 +28,9 @@ class MacFiles extends NullMediaLibrary {
   @override
   Future<List<IncomingFile>> pick(Directory inbox) async => [for (final item in await pickItems(inbox, 'files', [])) ?item.file];
 
+  Future<Directory> inboxFolder() async => Directory((await channel.invokeMethod<String>('inbox'))!);
+  Future<String?> chooseInbox() => channel.invokeMethod<String>('chooseInbox');
+  Future<bool> chooseExport() async => await channel.invokeMethod<bool>('chooseExport') ?? false;
   Future<bool> prepareExport() async => await channel.invokeMethod<bool>('prepareExport') ?? false;
 
   @override
