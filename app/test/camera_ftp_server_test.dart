@@ -72,6 +72,9 @@ void main() {
     final a = await connect(), b = await connect();
     await a.send('USER camera', 331);
     await a.send('PASS wrong', 530);
+    expect((await server.status()).error, '相机登录失败：用户名或密码不对');
+    server.clearError();
+    expect((await server.status()).error, isNull);
     await a.send('MKD bad', 530);
     await Future.wait([a.login(), b.login()]);
     expect((await server.status()).clients, 2);
@@ -113,11 +116,21 @@ void main() {
     s.destroy();
     final b = await connect();
     await b.login();
+    await b.send('MKD other', 257);
+    await b.upload('other/pair.CR3', [9]);
+    expect((await server.status()).error, '传输中断，等相机续传');
     expect(await b.send('SIZE pair.CR3', 213), endsWith(' 3'));
     await b.send('REST 3', 350);
     await b.upload('pair.CR3', [4, 5, 6], append: true);
     expect(await File('${root.path}/pair.CR3').readAsBytes(), [1, 2, 3, 4, 5, 6]);
-    expect((await server.listInbox()).single.size, 6);
+    final published = await File('${root.path}/pair.CR3').resolveSymbolicLinks();
+    expect((await server.listInbox()).singleWhere((f) => f.path == published).size, 6);
+    expect((await server.status()).error, isNull);
+  });
+  test('reports an occupied port in Chinese', () async {
+    final other = CameraFtpServer(() async => root, receipts: File('${temp.path}/other-receipts'), bindAddress: InternetAddress.loopbackIPv4);
+    await expectLater(other.start(port: port, user: 'camera', pass: 'pass'), throwsA(isA<SocketException>()));
+    expect((await other.status()).error, '端口被占用，换一个端口');
   });
   test('handles a declared short upload and publishes a client-owned temporary name', () async {
     final c = await connect();

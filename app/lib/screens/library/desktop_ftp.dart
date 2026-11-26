@@ -5,6 +5,7 @@ import '../../model/bases.dart';
 import '../../platform/mac_services.dart';
 import '../../platform/platform_services.dart';
 import '../../state/app_state.dart';
+import '../../services/ftp_issue.dart';
 
 class DesktopFtpCard extends StatelessWidget {
   const DesktopFtpCard(this.app, {super.key});
@@ -38,23 +39,27 @@ class DesktopFtpCard extends StatelessWidget {
               for (final t in transfers.take(2))
                 Builder(
                   builder: (_) {
-                    final n = t.bytes ?? 0, size = t.size;
-                    final fraction = size != null && size > 0 ? (n / size).clamp(0.0, 1.0) : null;
+                    final n = t.bytes ?? 0, fraction = t.fraction;
                     return Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          '${t.name} · ${(n / 1048576).toStringAsFixed(1)} MB${fraction == null ? "" : " · ${(fraction * 100).round()}%"}',
+                          '${t.filename} · ${(n / 1048576).toStringAsFixed(1)} MB${fraction == null ? "" : " · ${(fraction * 100).round()}%"}',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                         ),
+                        if (t.folder case final folder?) Text(folder, maxLines: 1, overflow: TextOverflow.ellipsis, style: Theme.of(context).textTheme.bodySmall),
                         LinearProgressIndicator(value: fraction),
                       ],
                     );
                   },
                 ),
             ],
-            if (app.ftpError != null) Text('最近错误 · ${app.ftpError}', maxLines: 2, overflow: TextOverflow.ellipsis),
+            if (app.ftpError != null)
+              Row(children: [
+                Expanded(child: Text('最近错误 · ${FtpIssue.display(app.ftpError, fallback: FtpIssue.receive)}')),
+                IconButton(tooltip: '忽略此错误', onPressed: app.dismissFtpError, icon: const Icon(Icons.close, size: 16)),
+              ]),
           ],
         ),
       ),
@@ -81,7 +86,7 @@ Future<void> showFtpQueue(BuildContext context, AppState app) => showDialog<void
               final status = switch (ph.ftpExport) {
                 'saving' => '正在导出 JPEG',
                 'done' => '已导出 · ${((ph.ftpExportMs ?? 0) / 1000).toStringAsFixed(1)} 秒',
-                'failed' => '失败 · ${ph.ftpExportError}',
+                'failed' => '失败 · ${FtpIssue.display(ph.ftpExportError, fallback: FtpIssue.exportPhoto)}',
                 'skipped' => '相机 JPEG · 仅导出 RAW',
                 _ => ph.status == PhotoStatus.developing ? '正在生成预览' : '等待处理',
               };

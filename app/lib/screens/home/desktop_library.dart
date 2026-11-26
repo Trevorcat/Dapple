@@ -150,6 +150,7 @@ class _DesktopLibraryState extends State<DesktopLibrary> {
                           itemCount: rows.length,
                           itemBuilder: (_, i) => DesktopThumbnail(
                             photo: rows[i],
+                            transfer: rows[i].id.startsWith('ftp:arr:') ? app.ftpTransfers[rows[i].id.substring('ftp:arr:'.length)] : null,
                             selected: rows[i].id == _selection,
                             onTap: () {
                               _gridFocus.requestFocus();

@@ -8,6 +8,7 @@ import 'package:ffi/ffi.dart';
 import 'package:path/path.dart' as p;
 
 import 'ftp_ingest.dart';
+import 'ftp_issue.dart';
 import 'ingest.dart';
 
 /// Passive FTP receiver for camera stills. Only a completed data transfer
@@ -24,15 +25,30 @@ class CameraFtpServer implements FtpBackend {
   ServerSocket? _listener;
   Directory? _root;
   String? _error;
+  String? _errorPath;
   String _user = '', _pass = '';
   static const partialPrefix = '.dapple-upload-';
 
   @override
   Stream<FtpEvent> get events => _events.stream;
   void _emit(FtpEvent e) => _events.add(e);
-  void _failed(String error) {
-    _error = error;
-    _emit(FtpEvent('state', running: _listener != null, error: error));
+  void _failed(FtpIssue issue, Object detail, {String? path}) {
+    issue.log(detail, file: path == null ? null : p.basename(path));
+    _error = issue.message;
+    _errorPath = path;
+    _emit(FtpEvent('state', running: _listener != null, error: _error));
+  }
+
+  void clearError() {
+    if (_error == null) return;
+    _error = null;
+    _errorPath = null;
+    _emit(FtpEvent('state', running: _listener != null));
+  }
+
+  void _completed(FtpEvent event) {
+    if (_errorPath != null && _errorPath == event.path) clearError();
+    _emit(event);
   }
 
   @override
@@ -48,15 +64,16 @@ class CameraFtpServer implements FtpBackend {
       final listener = await ServerSocket.bind(bindAddress ?? InternetAddress.anyIPv4, port);
       _listener = listener;
       _error = null;
+      _errorPath = null;
       listener.listen((socket) {
         final client = _CameraConnection(this, socket, _root!);
         _clients.add(client);
         _emit(FtpEvent('clients', count: _clients.length));
         client.listen();
-      }, onError: (Object e) => _failed(e.toString()));
+      }, onError: (Object e) => _failed(FtpIssue.connection, e));
       _emit(FtpEvent('state', running: true));
     } catch (e) {
-      _failed(e.toString());
+      _failed(FtpIssue.start(e), e);
       rethrow;
     }
   }
@@ -361,12 +378,14 @@ class _CameraConnection {
         if (closed || aborted || await File(full).exists()) throw const SocketException('Transfer cancelled');
         await _publish(tmp, full);
         if (!isRawName(full) && !isJpegName(full)) _temporaryUploads.add(full);
-        server._emit(FtpEvent('done', name: name, path: full, bytes: received));
+        server._completed(FtpEvent('done', name: name, path: full, bytes: received));
       });
     } catch (e) {
       if (!closed && e is! _TransferFailure) reply('550 Cannot store file');
-      server._emit(FtpEvent('failed', name: name, error: e.toString()));
-      server._failed('$name · $e');
+      final cause = e is _TransferFailure ? e.cause : e;
+      final issue = FtpIssue.upload(cause);
+      server._failed(issue, cause, path: full);
+      server._emit(FtpEvent('failed', name: name, error: issue.message));
     } finally {
       server._writers.remove(key);
     }
@@ -389,6 +408,7 @@ class _CameraConnection {
         return;
       case 'PASS':
         authenticated = username == server._user && arg == server._pass;
+        if (!authenticated) server._failed(FtpIssue.login, '530 Login incorrect');
         reply(authenticated ? '230 Logged in' : '530 Login incorrect');
         return;
       case 'FEAT':
@@ -516,7 +536,7 @@ class _CameraConnection {
           server._writers.remove(to.toLowerCase());
         }
         reply('250 Renamed');
-        server._emit(FtpEvent('done', name: virtual(to).substring(1), path: to));
+        server._completed(FtpEvent('done', name: virtual(to).substring(1), path: to));
       default:
         reply('502 Command unavailable');
     }

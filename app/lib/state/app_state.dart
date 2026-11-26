@@ -29,6 +29,7 @@ import '../services/detection.dart';
 import '../platform/usb_camera.dart';
 import '../services/ftp_ingest.dart';
 import '../services/camera_ftp_server.dart';
+import '../services/ftp_issue.dart';
 import '../services/usb_ingest.dart';
 import '../services/ingest.dart';
 import '../services/ingest_log.dart';
@@ -685,7 +686,8 @@ class AppState extends ChangeNotifier {
       try {
         ftpRoot = (await desktop.inboxFolder()).path;
       } catch (e) {
-        ftpError = e.toString();
+        FtpIssue.inbox.log(e);
+        ftpError = FtpIssue.inbox.message;
       }
       pickBackend = (source, known) => desktop.pickItems(inbox, source, known);
     }
@@ -2326,6 +2328,12 @@ class AppState extends ChangeNotifier {
   bool ftpRunning = false;
   int ftpClients = 0;
   String? ftpError;
+  void dismissFtpError() {
+    final backend = ftpBackend;
+    if (backend is CameraFtpServer) backend.clearError();
+    ftpError = null;
+    notifyListeners();
+  }
   List<FtpAddress> ftpAddresses = [];
   int ftpReceived = 0;
   final Map<String, String> _ftpArriving = {}; // file name -> placeholder photo id
@@ -2379,7 +2387,7 @@ class AppState extends ChangeNotifier {
           await Future<void>.delayed(const Duration(milliseconds: 200));
         }
       } catch (e) {
-        ftpError = '$e';
+        ftpError = usesDesktopFiles ? FtpIssue.start(e).message : '$e';
         showToast('无法启动相机无线接收');
       }
       await refreshFtpStatus();
@@ -2419,7 +2427,7 @@ class AppState extends ChangeNotifier {
         _ftpArriving[name] = id;
         _photos[id] = Photo(
             id: id,
-            name: name,
+            name: usesDesktopFiles ? e.filename : name,
             addedMs: DateTime.now().millisecondsSinceEpoch,
             status: PhotoStatus.arriving,
             camera: cameraName.isEmpty ? null : cameraName);
@@ -2462,7 +2470,8 @@ class AppState extends ChangeNotifier {
       final f = await CameraFtpServer.incomingPhoto(path);
       if (f != null) ingestFtpFiles([f]);
     } on FileSystemException catch (e) {
-      ftpError = e.toString();
+      FtpIssue.inbox.log(e);
+      ftpError = FtpIssue.inbox.message;
       notifyListeners();
     }
   }
