@@ -514,8 +514,15 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
   // ------------------------------------------------------------ navigation
 
   /// Next and previous photo of [of] in the editable list (prefetch targets).
-  List<Photo> _neighborsOf(String of) {
+  List<Photo> _navigationPhotos(String photoId) {
     final list = app.editable;
+    if (!_desktop || !app.desktopSelection.contains(photoId)) return list;
+    final ids = app.desktopSelection.toSet();
+    return list.where((p) => ids.contains(p.id)).toList();
+  }
+
+  List<Photo> _neighborsOf(String of) {
+    final list = _navigationPhotos(of);
     final i = list.indexWhere((p) => p.id == of);
     if (i < 0 || list.length < 2) return const [];
     final n = list[(i + 1) % list.length], pv = list[(i - 1 + list.length) % list.length];
@@ -523,7 +530,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
   }
 
   void _go(int delta) {
-    final list = app.editable;
+    final list = _navigationPhotos(id);
     if (list.isEmpty) return;
     var i = list.indexWhere((p) => p.id == id);
     if (i < 0) i = 0;
@@ -679,8 +686,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
       child: LayoutBuilder(
         builder: (context, bounds) {
           final wide = bounds.maxWidth >= 1040;
-          final selection = app.desktopSelection.toSet();
-          final photos = app.editable.where((p) => selection.isEmpty || selection.contains(p.id)).toList();
+          final photos = _navigationPhotos(id);
           return Column(
             children: [
               Material(

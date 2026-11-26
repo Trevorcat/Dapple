@@ -22,7 +22,13 @@ void main() {
   });
 
   testWidgets('desktop editor keeps edits and shortcuts across a window resize', (t) async {
-    final (app, id) = await openFold(t, const Size(1280, 800));
+    late String nextName;
+    final (app, id) = await openFold(t, const Size(1280, 800), before: (app, id) {
+      final photos = app.editable;
+      final next = photos[(photos.indexWhere((p) => p.id == id) + 2) % photos.length];
+      app.desktopSelection = [id, next.id];
+      nextName = next.name;
+    });
     final title = app.photoById(id)!.name;
     expect(find.byTooltip('显示或隐藏照片'), findsOneWidget);
     expect(find.text(title), findsOneWidget);
@@ -41,7 +47,7 @@ void main() {
     expect(find.text('导出 JPEG'), findsOneWidget);
     await t.sendKeyEvent(LogicalKeyboardKey.arrowRight);
     await settle(t, 4);
-    expect(find.text(title), findsNothing);
+    expect(find.text(nextName), findsOneWidget);
     await t.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
     await settle(t, 4);
     expect(find.text(title), findsOneWidget);
