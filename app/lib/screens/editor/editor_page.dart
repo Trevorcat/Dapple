@@ -11,6 +11,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 
+import '../../platform/mac_capture.dart';
 import '../../services/base_swatches.dart' show SwatchSource;
 import '../../editor/fold_layout.dart';
 import '../../editor/handedness.dart';
@@ -591,7 +592,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
   Widget _artNow(Photo p, bool original) {
     if (engine.live) {
       final tex = original ? null : engine.gpuTextureId; // zero-copy texture (stage d) while it is live
-      if (tex != null) return Texture(textureId: tex, filterQuality: FilterQuality.medium);
+      if (tex != null) return macCaptureTexture(Texture(textureId: tex, filterQuality: FilterQuality.medium));
       final img = original ? (engine.original ?? engine.image) : engine.image;
       if (img != null) return RawImage(image: img, fit: BoxFit.cover);
       final pl = engine.placeholder;

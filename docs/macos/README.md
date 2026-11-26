@@ -28,3 +28,24 @@ AI segmentation is unavailable in this build. Manual local masks work. Camera in
 ## Tests
 
 Run `flutter analyze` and `flutter test` in `app` with `DAPPLE_LIB` unset. The widget suite includes fallback tests that require an absent native engine. For CPU and Metal integration tests, build all targets in the engine build directory, then run `ctest --test-dir <engine-build> -j2 --output-on-failure`. Fixture-dependent cases skip when the specified images are absent.
+
+### Capture a release run over SSH
+
+Create a test directory containing a `photos` subfolder, an empty `exported` subfolder and an `automation.json` file. Use a test library or test images because the run imports the photos and saves their edits. For example, this script selects a RAW by filename and applies Portra 400.
+
+```json
+[
+  {"openFolder":"photos"}, {"capture":"library.png"},
+  {"select":"sample.ARW"}, {"film":"kodak_portra_400"}, {"capture":"editor.png"},
+  {"resize":[800,600]}, {"capture":"narrow.png"}, {"export":"exported"}, {"quit":true}
+]
+```
+
+From that directory, launch the release with the test directory as a Finder open event.
+
+```sh
+open -n --env DAPPLE_AUTOMATION_DIR="$PWD" --env DAPPLE_ENGINE_LOG=1 \
+  --stderr "$PWD/app.log" -a /absolute/path/to/Dapple.app "$PWD"
+```
+
+The runner enables the test channel only on this launch. The Finder event grants sandbox access. The script supplies the folder selection and a temporary security-scoped export bookmark and uses the normal importer, editor and JPEG exporter. The saved export-folder preference stays available for future interactive launches. PNG captures use the app's window ID. If WindowServer denies capture or supplies a blank image, Flutter captures its content at the display scale and composites the presenter's completed Metal texture in place. The log identifies the capture method. This works without giving the SSH session screen recording or accessibility permissions.

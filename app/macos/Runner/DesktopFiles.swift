@@ -10,6 +10,8 @@ final class DesktopFiles {
   private let channel: FlutterMethodChannel
   private let defaults: UserDefaults
   private let bookmarkKey = "DappleExportFolder"
+  var automationSelection: URL?
+  var automationBookmark: Data?
   private var waiting: [URL] = []
   private var ready = false
 
@@ -50,12 +52,12 @@ final class DesktopFiles {
   }
 
   private func exportFolder() -> URL? {
-    guard let data = defaults.data(forKey: bookmarkKey) else { return nil }
+    guard let data = automationBookmark ?? defaults.data(forKey: bookmarkKey) else { return nil }
     var stale = false
     guard let url = try? URL(resolvingBookmarkData: data, options: [.withSecurityScope, .withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale),
           url.startAccessingSecurityScopedResource() else { return nil }
     if stale, let fresh = try? url.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil) {
-      defaults.set(fresh, forKey: bookmarkKey)
+      if automationBookmark != nil { automationBookmark = fresh } else { defaults.set(fresh, forKey: bookmarkKey) }
     }
     return url
   }
@@ -76,7 +78,10 @@ final class DesktopFiles {
         }
       }
       let source = args["source"] as? String
-      if source == "drop" {
+      if let folder = automationSelection {
+        automationSelection = nil
+        copy([folder])
+      } else if source == "drop" {
         let urls = waiting
         waiting.removeAll()
         copy(urls)

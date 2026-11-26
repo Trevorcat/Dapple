@@ -141,6 +141,15 @@ public final class DappleViewPlugin: NSObject {
     private var entries: [Int64: DappleTexture] = [:]
     private let registry: FlutterTextureRegistry
 
+    #if os(macOS)
+    func completedSurface() -> (Int64, CVPixelBuffer)? {
+        for (id, entry) in entries {
+            if let frame = entry.copyPixelBuffer() { return (id, frame.takeRetainedValue()) }
+        }
+        return nil
+    }
+    #endif
+
     init(registrar: FlutterPluginRegistrar) {
         #if os(macOS)
         registry = registrar.textures

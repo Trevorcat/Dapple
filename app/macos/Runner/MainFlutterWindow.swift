@@ -7,6 +7,7 @@ import Metal
 @_silgen_name("dapple_film_load_pack_memory") private func loadFilm(_ data: UnsafeRawPointer?, _ size: Int) -> Int32
 
 final class MainFlutterWindow: NSWindow {
+  private var automation: MacAutomation?
   private var presenter: DappleViewPlugin?
   private var files: DesktopFiles?
 
@@ -15,7 +16,9 @@ final class MainFlutterWindow: NSWindow {
     let registrar = flutter.registrar(forPlugin: "DappleDesktop")
     let files = DesktopFiles(messenger: registrar.messenger)
     self.files = files
-    presenter = DappleViewPlugin(registrar: registrar)
+    let presenter = DappleViewPlugin(registrar: registrar)
+    self.presenter = presenter
+    automation = MacAutomation(window: self, files: files, presenter: presenter, messenger: registrar.messenger)
 
     let host = NSViewController()
     let drop = PhotoDropView()
@@ -62,7 +65,7 @@ final class MainFlutterWindow: NSWindow {
     super.awakeFromNib()
   }
 
-  func acceptFiles(_ urls: [URL]) { files?.enqueue(urls) }
+  func acceptFiles(_ urls: [URL]) { files?.enqueue(urls.filter { automation?.accept($0) != true }) }
 
   @objc private func openPhotos() { files?.open(folder: false) }
   @objc private func openFolder() { files?.open(folder: true) }
