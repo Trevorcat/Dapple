@@ -15,6 +15,7 @@ import '../services/ingest.dart';
 import '../services/live_bridge.dart';
 import '../services/share_service.dart';
 import 'ios_services.dart';
+import 'mac_services.dart';
 
 /// Reading photos that arrive on the phone and writing results back to the user's library.
 abstract class MediaLibrary {
@@ -78,6 +79,7 @@ abstract class PlatformServices {
 PlatformServices _forThisPlatform() {
   if (Platform.isAndroid) return AndroidPlatformServices();
   if (Platform.isIOS) return IosPlatformServices();
+  if (Platform.isMacOS) return MacPlatformServices();
   return NullServices('host');
 }
 

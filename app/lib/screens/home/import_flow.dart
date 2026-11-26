@@ -31,7 +31,8 @@ bool get canPickFiles => Platform.isAndroid;
 /// (iOS today: one source, no tools) it goes straight to the album.
 Future<void> importMenu(BuildContext context, AppState app) async {
   final merge = app.engine.available, live = app.videoLayer;
-  if (!canPickFiles && !merge && !live) return importAndEdit(context, app);
+  final desktop = app.usesDesktopFiles;
+  if (!desktop && !canPickFiles && !merge && !live) return importAndEdit(context, app);
   final source = await showModalBottomSheet<String>(
     context: context,
     backgroundColor: context.c.surface,
@@ -55,8 +56,9 @@ Future<void> importMenu(BuildContext context, AppState app) async {
           );
       return SafeArea(
         child: Column(mainAxisSize: MainAxisSize.min, children: [
-          row('import-photos', DI.photos, '从相册选…', 'photos'),
-          if (canPickFiles) row('import-files', DI.folder, '从文件选…', 'files'),
+          if (desktop) row('import-folder', DI.folder, '打开文件夹…', 'folder'),
+          if (!desktop) row('import-photos', DI.photos, '从相册选…', 'photos'),
+          if (desktop || canPickFiles) row('import-files', DI.folder, '从文件选…', 'files'),
           if (merge || live) Divider(height: Sp.l, color: c.sep),
           if (merge) row('tool-hdr', DI.hdr, 'HDR 合成…', 'tool:hdr'),
           if (merge) row('tool-pano', DI.pano, '全景拼接…', 'tool:pano'),

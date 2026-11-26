@@ -222,6 +222,7 @@ class _SettingsPageState extends State<SettingsPage> {
           ConnState.idle => '未连接',
         };
         final act = app.connAction;
+        if (app.usesDesktopFiles) return [_row(context, '本地文件', sub: '通过文件菜单或拖放导入照片')];
         if (!app.isDemo) {
           return [
             _row(context, '手机相册',

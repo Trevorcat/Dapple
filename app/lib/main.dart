@@ -5,6 +5,7 @@ import 'app.dart';
 import 'platform/ios_autotest.dart';
 import 'platform/ios_debug_open.dart';
 import 'services/debug_open.dart';
+import 'screens/editor/editor_page.dart';
 import 'services/perf_probe.dart';
 import 'state/app_state.dart';
 
@@ -27,6 +28,13 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    state.onDesktopOpenPhoto = (id) {
+      final nav = state.navigatorKey.currentState;
+      if (!mounted || nav == null) return;
+      nav.popUntil((route) => route.isFirst);
+      final overlay = nav.overlay;
+      if (overlay != null) openEditor(overlay.context, state, id);
+    };
     state.init();
     DebugOpen.start(state); // debug builds only
     IosDebugOpen.start(state); // debug builds on iOS only (DAPPLE_OPEN)

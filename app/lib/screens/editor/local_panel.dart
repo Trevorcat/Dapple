@@ -2,6 +2,7 @@
 // the two pads, the itemised view, the shape card, the area's actions) and the tool strip (a reserved line under the photo, never over it) for
 // the "where" of brushes and ranges. No scrolling lists, no second-level menus: a card replaces the body in place and closes itself.
 import 'dart:math' as math;
+import 'dart:io' show Platform;
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
@@ -537,7 +538,8 @@ class ShapeCard extends StatelessWidget {
         final lines = rows.fold<int>(0, (n, r) => n + (r.length / perRow).ceil());
         final tileW = TileGrid.tileWidth(cons.maxWidth, perRow);
         const titleH = 20.0;
-        final titles = rows.length * titleH;
+        final aiUnavailable = Platform.isMacOS && !lc.ctl.app.isDemo && lc.avail?.available == false;
+        final titles = rows.length * titleH + (aiUnavailable ? 24.0 : 0);
         // a tile with a note (天空 粗略) under large text needs more than 56 dp for its icon, word and note
         final ts = MediaQuery.textScalerOf(context).scale(12) / 12;
         final minH = math.max(56.0, 18 + (kinds.any((k) => k.note != null) ? 32 : 16) * ts);
@@ -575,6 +577,8 @@ class ShapeCard extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            if (aiUnavailable)
+              Text('此 Mac 版本暂不支持 AI 蒙版', style: T.cap(c.text2)),
             for (var i = 0; i < rows.length; i++) ...[
               if (i > 0) const SizedBox(height: TileGrid.gap),
               SizedBox(

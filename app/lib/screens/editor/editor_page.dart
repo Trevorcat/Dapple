@@ -4,10 +4,12 @@
 // pointer move: every moving part listens to its own small notifier.
 import 'dart:async';
 import 'dart:math' as math;
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, TargetPlatform;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
+import 'package:flutter/services.dart';
 
 import '../../services/base_swatches.dart' show SwatchSource;
 import '../../editor/fold_layout.dart';
@@ -116,13 +118,16 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
   int lastRev = 0;
   bool _resampling = false;
 
+  bool get _desktop => defaultTargetPlatform == TargetPlatform.macOS;
+  bool _showLibrary = true;
+
   Photo get ph => app.photoById(id)!;
 
   @override
   void initState() {
     super.initState();
     final s = app.settings;
-    final side = s.handedness == 1 ? Hand.left : (s.handedness == 2 ? Hand.right : (s.handSide == 0 ? Hand.left : Hand.right));
+    final side = _desktop || s.handedness == 1 ? Hand.left : (s.handedness == 2 ? Hand.right : (s.handSide == 0 ? Hand.left : Hand.right));
     wm = WindowManager(side: side);
     ctl = EditorController(
       app: app,
@@ -635,7 +640,125 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
           },
           child: child!,
         ),
-        child: LayoutBuilder(builder: (context, cons) => _body(context, cons)),
+        child: _desktop ? _desktopEditor() : LayoutBuilder(builder: _body),
+      ),
+    );
+  }
+
+  Widget _desktopEditor() {
+    final c = context.c;
+    return Focus(
+      autofocus: true,
+      onKeyEvent: (_, event) {
+        final target = FocusManager.instance.primaryFocus?.context;
+        if (event is! KeyDownEvent || target?.findAncestorWidgetOfExactType<EditableText>() != null) {
+          return KeyEventResult.ignored;
+        }
+        final keys = HardwareKeyboard.instance;
+        final key = event.logicalKey;
+        if (keys.isMetaPressed && key == LogicalKeyboardKey.keyZ) {
+          if (keys.isShiftPressed) {
+            app.redo(id);
+          } else {
+            app.undo(id);
+          }
+        } else if (keys.isMetaPressed && key == LogicalKeyboardKey.keyE) {
+          app.saveOneToAlbum(ph);
+        } else if (!keys.isMetaPressed && key == LogicalKeyboardKey.arrowLeft) {
+          _go(-1);
+        } else if (!keys.isMetaPressed && key == LogicalKeyboardKey.arrowRight) {
+          _go(1);
+        } else if (key == LogicalKeyboardKey.backslash) {
+          ctl.toggleCompareA11y();
+        } else {
+          return KeyEventResult.ignored;
+        }
+        return KeyEventResult.handled;
+      },
+      child: LayoutBuilder(
+        builder: (context, bounds) {
+          final wide = bounds.maxWidth >= 1040;
+          final selection = app.desktopSelection.toSet();
+          final photos = app.editable.where((p) => selection.isEmpty || selection.contains(p.id)).toList();
+          return Column(
+            children: [
+              Material(
+                color: c.surface,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(ph.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: T.body17(c.text)),
+                            if (ph.exif?.isNotEmpty == true)
+                              Text(ph.exif!, maxLines: 1, overflow: TextOverflow.ellipsis, style: T.cap(c.text2)),
+                          ],
+                        ),
+                      ),
+                      TextButton.icon(
+                        icon: const DIcon(DI.compare),
+                        label: const Text('对比原片'),
+                        onPressed: ctl.toggleCompareA11y,
+                      ),
+                      if (wide)
+                        IconButton(
+                          tooltip: '显示或隐藏照片',
+                          icon: const DIcon(DI.photos),
+                          onPressed: () => setState(() => _showLibrary = !_showLibrary),
+                        ),
+                      FilledButton.icon(
+                        icon: const DIcon(DI.save),
+                        label: const Text('导出 JPEG'),
+                        onPressed: () => app.saveOneToAlbum(ph),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              Expanded(
+                child: Row(
+                  children: [
+                    Expanded(child: LayoutBuilder(builder: _body)),
+                    if (wide && _showLibrary)
+                      SizedBox(
+                        width: 180,
+                        child: ColoredBox(
+                          color: c.surface,
+                          child: GridView.builder(
+                            padding: const EdgeInsets.all(8),
+                            itemCount: photos.length,
+                            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                              crossAxisCount: 2,
+                              crossAxisSpacing: 5,
+                              mainAxisSpacing: 5,
+                            ),
+                            itemBuilder: (context, i) {
+                              final item = photos[i];
+                              return Tooltip(
+                                message: item.name,
+                                child: InkWell(
+                                  onTap: () => _switchTo(item),
+                                  child: DecoratedBox(
+                                    decoration: BoxDecoration(
+                                      border: Border.all(color: item.id == id ? c.accent : c.sep, width: 2),
+                                    ),
+                                    child: Padding(padding: const EdgeInsets.all(2), child: PhotoArt(item, cacheWidth: 180)),
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          );
+        },
       ),
     );
   }
@@ -670,7 +793,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
     final modeAspect = grp == EGroup.crop && _lastPortraitKnown ? (_lastPortrait ? 0.75 : 1.5) : realAspect;
     final foldBottom = math.max(math.max(pad.bottom, gi.bottom), 8.0);
     final cover = isCoverSize(size) && keyboard == 0;
-    final mode = foldModeOf(size, crease, modeAspect);
+    final mode = _desktop ? FoldMode.column : foldModeOf(size, crease, modeAspect);
     FoldPlan plan({double extra = 0}) => FoldPlan.compute(mode: mode, size: size, pad: pad, bottomInset: foldBottom, crease: crease, aspect: realAspect, hand: wm.side, textScale: textScale, benchExtra: extra);
     var fp = plan();
     if (mode == FoldMode.bench && grp == EGroup.local) {
@@ -700,6 +823,18 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
 
     return Listener(
       behavior: HitTestBehavior.translucent,
+      onPointerSignal: _desktop ? (e) {
+        if (e is PointerScrollEvent && _photoRect().contains(e.localPosition)) {
+          GestureBinding.instance.pointerSignalResolver.register(e, (_) {
+            zoom.scaleStart(e.localPosition);
+            zoom.scaleUpdate(e.localPosition, math.exp(-e.scrollDelta.dy / 240));
+            zoom.scaleEnd(Offset.zero);
+          });
+        }
+      } : null,
+      onPointerPanZoomStart: _desktop ? (e) => zoom.scaleStart(e.localPosition) : null,
+      onPointerPanZoomUpdate: _desktop ? (e) => zoom.scaleUpdate(e.localPosition, e.scale * math.exp(-e.pan.dy / 240)) : null,
+      onPointerPanZoomEnd: _desktop ? (_) => zoom.scaleEnd(Offset.zero) : null,
       onPointerDown: (_) => _dismissPadHint(),
       child: Stack(children: [
       // 0 photo + the single gesture surface

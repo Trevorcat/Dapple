@@ -12,6 +12,7 @@ import 'package:permission_handler/permission_handler.dart';
 import '../services/live_edit.dart';
 import '../services/safe_name.dart';
 import '../platform/platform_services.dart';
+import '../platform/mac_services.dart';
 import '../services/media_permission.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -281,7 +282,7 @@ class AppState extends ChangeNotifier {
       final first = DateTime.fromMillisecondsSinceEpoch(l.map((e) => e.addedMs).reduce((a, b) => a < b ? a : b));
       final place = l.map((e) => e.place).whereType<String>().cast<String?>().firstWhere((_) => true, orElse: () => null);
       final day = k == 't' ? '今天' : k == 'y' ? '昨天' : '${first.month} 月 ${first.day} 日';
-      final where = place ?? (!isDemo && !cameraSource ? '手机相册' : null);
+      final where = place ?? (!isDemo && !cameraSource ? sourceLabel : null);
       final title = where == null ? day : '$day · $where';
       final unit = k == 'y' ? '项' : '张';
       out.add(PhotoGroup(title, '${l.length} $unit · ${_hhmm(first)}${k == 'y' ? '' : ' 起'}', l,
@@ -301,7 +302,7 @@ class AppState extends ChangeNotifier {
   late String cameraName = isDemo ? 'Sony α7R V' : '';
 
   /// What the status UI calls the origin of the photos.
-  String get sourceLabel => cameraSource && cameraName.isNotEmpty ? cameraName : '手机相册';
+  String get sourceLabel => cameraSource && cameraName.isNotEmpty ? cameraName : (usesDesktopFiles ? '本地文件' : '手机相册');
 
   ConnState get connState {
     if (usbCardActive) {
@@ -337,9 +338,12 @@ class AppState extends ChangeNotifier {
   }
 
   /// The production app without the photo permission: not a lost link, just nothing to read yet.
+  bool get usesDesktopFiles => !isDemo && defaultTargetPlatform == TargetPlatform.macOS && PlatformServices.current.media is MacFiles;
+
   bool get needsMediaPermission => !isDemo && !mediaPermitted;
 
   String get connTitle {
+    if (usesDesktopFiles) return sourceLabel;
     if (usbCardActive) return usb.cardTitle;
     if (needsMediaPermission) return '还不能读取照片';
     switch (connState) {
@@ -354,6 +358,7 @@ class AppState extends ChangeNotifier {
   }
 
   String get connLine {
+    if (usesDesktopFiles) return processingCount > 0 ? '正在处理 $processingCount 张' : '可将照片或文件夹拖入窗口';
     if (usbCardActive) return usb.cardLine;
     // the action says what to do (允许访问 / 打开设置): the line only states what happened, or nothing (audit C)
     if (needsMediaPermission) return mediaBlocked ? '已被系统拒绝' : (mediaAddOnly ? '只能存入照片，读不到相册' : '');
@@ -381,6 +386,7 @@ class AppState extends ChangeNotifier {
 
   /// Label of the card's action button or null.
   String? get connAction {
+    if (usesDesktopFiles) return null;
     if (usbCardActive) return usb.cardAction;
     if (needsMediaPermission) return mediaBlocked || mediaAddOnly ? '打开设置' : '允许访问';
     switch (connState) {
@@ -668,6 +674,10 @@ class AppState extends ChangeNotifier {
       await d.create(recursive: true);
     }
     pickerSource = PickerIngestSource(inbox);
+    final desktop = PlatformServices.current.media;
+    if (desktop is MacFiles) {
+      pickBackend = (source, known) => desktop.pickItems(inbox, source, known);
+    }
     _prefs = await SharedPreferences.getInstance();
     padHintSeen = _prefs.getBool('padHintSeen') ?? false;
     settings = AppSettings(
@@ -701,6 +711,7 @@ class AppState extends ChangeNotifier {
     await _loadDetection();
     ready = true;
     notifyListeners();
+    if (desktop is MacFiles) await desktop.listenForDrops(_onDrop);
     await refreshPermission();
     _applyWatch();
     unawaited(scan());
@@ -1095,6 +1106,19 @@ class AppState extends ChangeNotifier {
 
   /// True while picked originals are being copied into the app (large RAWs take a while); the home screen shows a status bar.
   bool importing = false;
+  bool _pendingDrop = false;
+  List<String> desktopSelection = [];
+  ValueChanged<String>? onDesktopOpenPhoto;
+
+  void _onDrop() {
+    if (importing) {
+      _pendingDrop = true;
+    } else {
+      unawaited(importFromPicker(source: 'drop').then((id) {
+        if (id != null) onDesktopOpenPhoto?.call(id);
+      }));
+    }
+  }
 
   /// Replaces the native picker (tests). Gets the source ("photos" / "files") and the ids already in the library.
   Future<List<PickedItem>> Function(String source, List<String> known)? pickBackend;
@@ -1140,6 +1164,10 @@ class AppState extends ChangeNotifier {
           only = it.file!.id;
         }
       }
+      if (usesDesktopFiles) {
+        final ids = [for (final item in items) if (item.file != null || item.dup) item.key];
+        if (ids.isNotEmpty && (ids.length != 1 || !desktopSelection.contains(ids.single))) desktopSelection = ids;
+      }
       _addIncoming(fresh);
       if (fresh.isNotEmpty && frozen) releaseNew(); // a pick is the user's own action: show it now
       final notes = <String>[
@@ -1158,6 +1186,10 @@ class AppState extends ChangeNotifier {
     } finally {
       importing = false;
       notifyListeners();
+      if (_pendingDrop) {
+        _pendingDrop = false;
+        _onDrop();
+      }
     }
   }
 
@@ -1577,6 +1609,8 @@ class AppState extends ChangeNotifier {
     final src = await _resolveWithOriginal(ph);
     if (le == 0 || le > 4096) await MemoryPolicy.beforeExport(ph.id); // full size: the sessions the export does not use go first (42.9)
     try {
+      final trace = Platform.isMacOS && Platform.environment['DAPPLE_ENGINE_LOG'] == '1';
+      final watch = trace ? (Stopwatch()..start()) : null;
       await DappleSession.exportOneShot(src.path, params,
           full: true,
           decodeLongEdge: le,
@@ -1586,6 +1620,9 @@ class AppState extends ChangeNotifier {
           skinPlanes: skin,
           exportJson: exportMetaJson(original: src.original, stripLocation: strip, wideGamut: wideGamut),
           outPath: out);
+      if (watch != null) {
+        stderr.writeln('dapple export: ${watch.elapsedMilliseconds} ms, longEdge=$le quality=${settings.jpegQuality} params=${jsonEncode(params)}');
+      }
     } finally {
       await src.cleanup();
     }
@@ -1662,12 +1699,14 @@ class AppState extends ChangeNotifier {
     } finally {
       _saving.remove(ph.id);
     }
-    if (ok) showToast('已存入相册「Dapple」');
+    if (ok) showToast(usesDesktopFiles ? 'JPEG 已导出到所选文件夹' : '已存入相册「Dapple」');
     notifyListeners();
     return ok;
   }
 
   Future<int> saveToGallery(List<Photo> list, {int? longEdge, String? cropOverride, bool hdr = false, bool? stripLocation, bool wideGamut = false}) async {
+    final media = PlatformServices.current.media;
+    if (!isDemo && media is MacFiles && !await media.prepareExport()) return 0;
     var n = 0;
     for (final ph in list) {
       try {
@@ -1676,7 +1715,12 @@ class AppState extends ChangeNotifier {
           continue;
         }
         final f = await exportJpeg(ph, longEdge: longEdge, cropOverride: cropOverride, hdr: hdr, stripLocation: stripLocation, wideGamut: wideGamut);
-        await MediaBridge.saveToGallery(f, f.endsWith('_MP.jpg') ? '${p.basenameWithoutExtension(ph.name).replaceFirst(RegExp(r'_MP$'), '')}_dapple_MP.jpg' : '${p.basenameWithoutExtension(ph.name)}_dapple.jpg');
+        final name = f.endsWith('_MP.jpg') ? '${p.basenameWithoutExtension(ph.name).replaceFirst(RegExp(r'_MP$'), '')}_dapple_MP.jpg' : '${p.basenameWithoutExtension(ph.name)}_dapple.jpg';
+        if (media is MacFiles) {
+          if (!await media.saveToLibrary(f, name)) throw FileSystemException('Export failed', name);
+        } else {
+          await MediaBridge.saveToGallery(f, name);
+        }
         ph.exported = true;
         n++;
       } catch (e) {
