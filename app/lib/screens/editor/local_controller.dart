@@ -1486,46 +1486,6 @@ class LocalController extends ChangeNotifier {
   }
 
   /// One finger landed on the photo.
-  // ------------------------------------------------------------ the one-thumb ball moves the selected area (fold layouts)
-
-  MaskComponent? _remote;
-
-  /// The selected area's shape can be moved by a push on the ball (a circle or a gradient; a brush or a mask of the photo has no centre).
-  bool get canMoveRemote {
-    final c = comp;
-    return active && c != null && !_healing && (c.kind == MaskKindId.radial || c.kind == MaskKindId.linear);
-  }
-
-  void remoteMoveBegin() {
-    final c = comp;
-    if (c == null || !canMoveRemote) return;
-    _remote = c;
-    ctl.gestureBegin('local-shape', param: null);
-    shaping = true;
-    _updateVis();
-  }
-
-  /// [d]: the shape's travel since [remoteMoveBegin], in frame dp.
-  void remoteMoveBy(Offset d) {
-    final s = _remote;
-    if (s == null) return;
-    final sp = space;
-    if (s.kind == MaskKindId.radial) {
-      _writeComp((_) => RadialHandles(sp, s).moved(d));
-    } else {
-      final h = LinearHandles(sp, s);
-      _writeComp((_) => linearFrom(sp, s, h.p0 + d, h.p1 + d));
-    }
-  }
-
-  void remoteMoveEnd() {
-    if (_remote == null) return;
-    _remote = null;
-    ctl.gestureEnd();
-    shaping = false;
-    flash();
-  }
-
   void pointerDown(Offset p, int ms) {
     _multi = false;
     final c = comp;

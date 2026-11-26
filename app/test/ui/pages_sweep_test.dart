@@ -159,14 +159,14 @@ Future<void> tapK(WidgetTester t, String k, {int n = 4}) async {
 }
 
 Future<void> dock(WidgetTester t, EGroup g) async {
-  // 裁切 is the top bar's crop button; the fold layouts have no dock: the category row of the column, the rail of the cluster
+  // 裁切 is the top bar's crop button; the fold layouts have no dock: both layouts use the panel category row
   if (g == EGroup.crop) {
     await t.tap(find.byKey(const ValueKey('toolbar-crop')));
     await settle(t, 8);
     return;
   }
   final d = find.byKey(ValueKey('dock-$g'));
-  final f = d.evaluate().isNotEmpty ? d : (find.byKey(ValueKey('fold-cat-${g.name}')).evaluate().isNotEmpty ? find.byKey(ValueKey('fold-cat-${g.name}')) : find.byKey(ValueKey('cluster-cat-${g.name}')));
+  final f = d.evaluate().isNotEmpty ? d : find.byKey(ValueKey('fold-cat-${g.name}'));
   await t.tap(f);
   await settle(t, 8);
 }
@@ -744,24 +744,13 @@ void main() {
       win(t, z);
       final fake = FakeLocalAi()..setFace(1, iod: 0.125);
       await openEd(t, z, group: EGroup.light, before: filmSetup, ai: fake);
-      await step(t, z, '光线', () async => snap(t, z, 'bench_light', '工作台 光线: histogram + title row left, strip + pad right, the cluster on the photo', suffix: sfx));
+      await step(t, z, '光线', () async => snap(t, z, 'bench_light', '工作台 光线: histogram + title row left, strip + pad right, categories in the workbench', suffix: sfx));
       await step(t, z, '分项', () async {
         await t.tap(key('items-button'));
         await settle(t, 8);
         await snap(t, z, 'bench_light_items', '工作台 光线 分项 (swaps with the pad)', suffix: sfx);
         await t.tap(key('header-back'));
         await settle(t, 6);
-      });
-      await step(t, z, 'ball push', () async {
-        final c = t.getCenter(key('cluster-ball'));
-        final g = await t.startGesture(c);
-        await t.pump(const Duration(milliseconds: 50));
-        await g.moveBy(const Offset(34, -20));
-        await g.moveBy(const Offset(12, -8));
-        await t.pump(const Duration(milliseconds: 100));
-        await snap(t, z, 'bench_ball_push', '工作台: pushing the ball moves the pad cursor relatively', suffix: sfx);
-        await g.up();
-        await settle(t, 4);
       });
       await step(t, z, '颜色', () async {
         await dock(t, EGroup.color);
@@ -796,7 +785,7 @@ void main() {
     testWidgets('fold workbench left hand ${z.dir}', (t) async {
       win(t, z);
       await openEd(t, z, group: EGroup.light, before: (app, id) => app.settings.handedness = 1);
-      await step(t, z, 'left hand', () async => snap(t, z, 'bench_light_left', '工作台 光线, left hand: the pad on the left, the cluster at the left edge', suffix: sfx));
+      await step(t, z, 'left hand', () async => snap(t, z, 'bench_light_left', '工作台 光线, left hand: the pad on the left', suffix: sfx));
       await drain(t);
     });
     testWidgets('fold column ${z.dir}', (t) async {
@@ -863,7 +852,7 @@ void main() {
     await openEd(t, z, group: EGroup.light, dark: true, before: filmSetup);
     await snap(t, z, 'bench_light_dark', '工作台 光线, dark theme', suffix: sfx);
     await dock(t, EGroup.crop);
-    await snap(t, z, 'bench_crop_dark', '工作台 裁切, dark theme: the cluster keeps off the photo corners', suffix: sfx);
+    await snap(t, z, 'bench_crop_dark', '工作台 裁切, dark theme', suffix: sfx);
     await openEd(t, z, group: EGroup.light, dark: true, before: filmSetup, title: '街角咖啡');
     await snap(t, z, 'column_light_dark', '竖构图 光线, dark theme', suffix: sfx);
     await drain(t);

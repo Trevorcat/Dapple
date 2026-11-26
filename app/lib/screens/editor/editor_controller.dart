@@ -194,7 +194,7 @@ class EditorController extends ChangeNotifier implements GestureSink {
   /// fold anything.
   bool controlsHome = false;
 
-  /// The side of the cluster / column was chosen by hand this session: the passive handedness inference stops moving it.
+  /// The side of the column was chosen by hand this session: the passive handedness inference stops moving it.
   bool handPinned = false;
 
   bool itemised = false;
