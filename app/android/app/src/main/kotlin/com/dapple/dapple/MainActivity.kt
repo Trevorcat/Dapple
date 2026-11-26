@@ -25,6 +25,7 @@ import java.util.concurrent.Executors
  */
 class MainActivity : FlutterActivity() {
     private val io = Executors.newSingleThreadExecutor()
+    private val library by lazy { LibraryMedia(this, io) }
     private val main = Handler(Looper.getMainLooper())
     private var observer: ContentObserver? = null
     private val liveIo = Executors.newFixedThreadPool(2)
@@ -36,13 +37,14 @@ class MainActivity : FlutterActivity() {
     private var usbPlugin: UsbCameraPlugin? = null
     private var memoryPlugin: MemoryPlugin? = null
 
-    private val extensions = listOf("arw", "raf", "dng", "jpg", "jpeg")
+    private val extensions = listOf("arw", "raf", "dng", "jpg", "jpeg", "heic", "heif")
 
     // Only camera-ish locations (DCIM / Pictures) are ingested; chat apps and screenshots are skipped.
     private val excluded = listOf("%/Screenshots/%", "%/WeiXin/%", "%/WeChat/%", "%/Tencent/%", "%/MicroMsg/%", "%/Download/%")
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (library.result(requestCode, resultCode)) return
         if (capturePlugin?.onActivityResult(requestCode, resultCode, data) == true) return
         if (pickPlugin?.onActivityResult(requestCode, resultCode, data) == true) return
         if (videoPick?.onActivityResult(requestCode, resultCode, data) == true) return
@@ -104,6 +106,7 @@ class MainActivity : FlutterActivity() {
 
         MethodChannel(messenger, "dapple/media").setMethodCallHandler { call, result ->
             when (call.method) {
+                "libraryStates", "libraryRequest" -> library.handle(call, result)
                 "queryNew" -> {
                     val limit = call.argument<Int>("limit") ?: 100
                     val sinceSec = (call.argument<Number>("sinceSec") ?: 0).toLong()

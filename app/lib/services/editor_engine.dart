@@ -515,7 +515,7 @@ class EditorEngine extends ChangeNotifier {
         openFailure = null;
         final interactive = _interactiveNow;
         final params = app.wireParams(ph);
-        unawaited(SkinPlanes.ensure(s, params)); // 肤色保护: the person planes, once per session, off the frame path
+        unawaited(SkinPlanes.ensure(s, params, onPlanes: (ids) => app.rememberAiPlanes(ph.id, ids))); // 肤色保护: the person planes, once per session, off the frame path
         if (hideLocal) params.remove('local'); // 局部's 对比: the photo without its local areas
         if (hideLocal) params.remove('reshape'); // ... and without its reshaping (形体 is part of the 人像 work)
         final rung = quality.rung;
@@ -1008,7 +1008,7 @@ class EditorEngine extends ChangeNotifier {
           final r = rd.rect;
           final local = ui.Rect.fromLTRB(((region.left - r.left) / r.width).clamp(0.0, 1.0), ((region.top - r.top) / r.height).clamp(0.0, 1.0),
               ((region.right - r.left) / r.width).clamp(0.0, 1.0), ((region.bottom - r.top) / r.height).clamp(0.0, 1.0));
-          unawaited(SkinPlanes.ensure(rd.session, wp));
+          unawaited(SkinPlanes.ensure(rd.session, wp, onPlanes: (ids) => app.rememberAiPlanes(ph.id, ids)));
           final frame = await rd.session.renderFrame(wp, region: local, regionLongEdge: out, analysis: false, background: true);
           if (gen != _detailGen || myGen != _gen) {
             frame.dispose();
@@ -1033,7 +1033,7 @@ class EditorEngine extends ChangeNotifier {
       final ds = await app.sessions.detail(ph); // decodes lazily the first time (about a second)
       if (ds == null || gen != _detailGen || myGen != _gen) return;
       final dwp = app.wireParams(ph);
-      unawaited(SkinPlanes.ensure(ds, dwp));
+      unawaited(SkinPlanes.ensure(ds, dwp, onPlanes: (ids) => app.rememberAiPlanes(ph.id, ids)));
       final frame = await ds.renderFrame(dwp, region: region, regionLongEdge: out, analysis: false, background: true);
       if (gen != _detailGen || myGen != _gen) {
         frame.dispose();

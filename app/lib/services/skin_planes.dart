@@ -20,16 +20,17 @@ class SkinPlanes {
   static bool wanted(Map<String, dynamic> params) => params['film'] != null && params['film_skin'] == 1;
 
   /// Starts the person task on [s] when [params] want it (once per session). Completes true when planes landed that were not there before.
-  static Future<bool> ensure(DappleSession s, Map<String, dynamic> params) {
+  static Future<bool> ensure(DappleSession s, Map<String, dynamic> params, {void Function(Iterable<String>)? onPlanes}) {
     if (!wanted(params)) return Future.value(false);
-    return _jobs[s] ??= _run(s);
+    return _jobs[s] ??= _run(s,onPlanes);
   }
 
-  static Future<bool> _run(DappleSession s) async {
+  static Future<bool> _run(DappleSession s, void Function(Iterable<String>)? onPlanes) async {
     try {
       final av = await AiMasks.instance.prepare();
       if (av.tasks & AiTask.person == 0) return false;
       final r = await AiMasks.instance.runToEnd(s, tasks: AiTask.person);
+      onPlanes?.call(r.planes.map((pl) => pl.id));
       final ok = r.personFound;
       if (ok) landed.value++;
       return ok;

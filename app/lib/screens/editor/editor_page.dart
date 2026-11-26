@@ -31,6 +31,7 @@ import '../publish/publish_page.dart';
 import 'fold_panels.dart';
 import 'pad_dock.dart';
 import 'pad_panel.dart';
+import '../home/library_controls.dart';
 import 'editor_controller.dart';
 import 'editor_overlays.dart';
 import 'gesture_surface.dart';
@@ -1155,7 +1156,10 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
       b = btn.localToGlobal(Offset.zero, ancestor: root) & btn.size;
     }
     // its height (the rows below: 48 each, 8 + 8 padding, the divider after the extra categories) keeps it on the screen
-    final menuH = 16.0 + 48.0 * (5 + moreGroups.length) + (moreGroups.isEmpty ? 0 : 9);
+    final desiredH = 16.0 + 48.0 * (7 + moreGroups.length) + (moreGroups.isEmpty ? 0 : 9);
+    final availableH = b == null || b.right - menuW < 12 ? size.height - 16
+        : (b.center.dy < size.height / 2 ? size.height - b.bottom - 16 : b.top - 16);
+    final menuH = math.min(desiredH, math.max(48.0, availableH));
     final double mTop, mLeft;
     if (b == null) {
       mTop = dock.top - 8 - menuH;
@@ -1175,6 +1179,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
           left: math.max(12.0, mLeft),
           width: menuW,
           child: Container(
+            constraints: BoxConstraints(maxHeight: menuH),
             decoration: BoxDecoration(
               color: c.surfaceHi,
               borderRadius: BorderRadius.circular(12),
@@ -1183,7 +1188,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
             ),
             child: Padding(
               padding: const EdgeInsets.symmetric(vertical: 8),
-              child: Column(mainAxisSize: MainAxisSize.min, children: [
+              child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
                 // categories that do not fit the phone dock
                 for (final g in moreGroups)
                   item(groupLabels[g]!, ValueKey('menu-${g.name}'), () {
@@ -1209,11 +1214,18 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
                   close();
                   showSyncDialog(context, app, ph);
                 }),
+                item(ph.favourite ? '取消收藏' : '收藏', const ValueKey('menu-favourite'), () {
+                  close(); app.favouritePhotos([ph]);
+                }),
+                item('删除这张', const ValueKey('menu-trash'), () async {
+                  close();
+                  if (await confirmPhotoTrash(context, app, [ph]) && mounted && context.mounted) Navigator.of(context).pop();
+                }, danger: true),
                 item('还原为自动结果', const ValueKey('menu-restore'), () {
                   close();
                   _confirmRestore();
                 }, danger: true),
-              ]),
+              ])),
             ),
           ),
         ),

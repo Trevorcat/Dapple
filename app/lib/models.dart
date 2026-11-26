@@ -44,6 +44,8 @@ class Photo {
     this.correctionV,
     this.error,
     this.exported = false,
+    this.favourite = false,
+    this.aiCacheKeys = const {},
     this.progress = 0,
     this.flag = false,
     this.ratio,
@@ -87,6 +89,8 @@ class Photo {
   int? correctionV;
   String? error;
   bool exported;
+  bool favourite;
+  Set<String> aiCacheKeys;
 
   /// 0..1 while [PhotoStatus.arriving].
   double progress;
@@ -195,6 +199,8 @@ class Photo {
         'correctionV': correctionV,
         'error': error,
         'exported': exported,
+        'favourite': favourite,
+        if (aiCacheKeys.isNotEmpty) 'aiCacheKeys': aiCacheKeys.toList(),
         'flag': flag,
         'ratio': ratio,
         'pxW': pxW,
@@ -204,7 +210,7 @@ class Photo {
         'takenMs': takenMs,
         'pairedJpeg': pairedJpeg,
         if (kind == PhotoKind.live) ...{'liveSrc': liveSrc, 'liveStartMs': liveStartMs, 'liveCoverMs': liveCoverMs, 'liveMute': liveMute, 'liveGen': liveGen, 'liveSource': liveSource, 'liveInfo': liveInfo},
-        if (kind == PhotoKind.hdr || kind == PhotoKind.pano || kind == PhotoKind.live) ...{'kind': kind.name, 'badge': badge},
+        if (kind != PhotoKind.photo) ...{'kind': kind.name, 'badge': badge},
       };
 
   factory Photo.fromJson(Map<String, dynamic> j) => Photo(
@@ -221,6 +227,8 @@ class Photo {
         correctionV: (j['correctionV'] as num?)?.toInt(),
         error: j['error'] as String?,
         exported: (j['exported'] as bool?) ?? false,
+        favourite: j['favourite'] == true,
+        aiCacheKeys: (j['aiCacheKeys'] as List? ?? []).whereType<String>().toSet(),
         flag: (j['flag'] as bool?) ?? false,
         ratio: (j['ratio'] as num?)?.toDouble(),
         pxW: (j['pxW'] as num?)?.toInt(),

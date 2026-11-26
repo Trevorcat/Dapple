@@ -11,6 +11,7 @@ import '../../services/tool_models.dart';
 import '../publish/publish_page.dart';
 import '../tools/launcher.dart';
 import 'home_page.dart';
+import 'library_controls.dart';
 import '../../services/perf_probe.dart';
 
 /// Window width at which the layout switches to rail + full-width grid (requirements 2.2).
@@ -182,16 +183,17 @@ class _SelectBar extends StatelessWidget {
     );
   }
 
-  static const double _selW = 84;
 
   @override
   Widget build(BuildContext context) {
     final on = app.selectedIds.isNotEmpty;
+    final width = ((MediaQuery.sizeOf(context).width - 2 * Sp.l - 8) / (app.engine.available ? 5 : 4)).clamp(40.0,84.0).toDouble();
+    final unstar = on && app.selectedPhotos.every((ph) => ph.favourite);
     return FloatBar(
       capsuleKey: const ValueKey('select-bar'),
       children: [
         // three items of one width, one icon-over-word layout; 发布 is the filled one
-        FloatBarItem(key: const ValueKey('sel-save'), label: '存相册', icon: DI.save, width: _selW, onTap: on ? () => _save(context) : null),
+        FloatBarItem(key: const ValueKey('sel-save'), label: '存相册', icon: DI.save, width: width, onTap: on ? () => _save(context) : null),
         // HDR / panorama need the engine's merge build (not on iOS yet): no entry rather than a tool that can only fail.
         // always there (the row does not change with the count); with fewer than two photos it is drawn off and the tap says why
         if (app.engine.available)
@@ -199,11 +201,15 @@ class _SelectBar extends StatelessWidget {
               key: const ValueKey('sel-compose'),
               label: '合成',
               icon: DI.merge,
-              width: _selW,
+              width: width,
               dimmed: app.selectedIds.length < 2,
               semantics: app.selectedIds.length < 2 ? '合成，至少选 2 张' : '合成',
               onTap: () => _compose(context)),
-        FloatBarItem(key: const ValueKey('sel-publish'), label: '发布', icon: DI.publish, width: _selW, primary: true, onTap: on ? () => _publish(context) : null),
+        FloatBarItem(key: const ValueKey('sel-favourite'), label: unstar ? '取消收藏' : '收藏', icon: DI.heart,
+          selected: unstar, width: width, onTap: on ? () => app.favouritePhotos(app.selectedPhotos) : null),
+        FloatBarItem(key: const ValueKey('sel-trash'), label: on ? '删除 ${app.selectedIds.length}' : '删除', icon: DI.trash,
+          width: width, onTap: on ? () => confirmPhotoTrash(context,app,app.selectedPhotos) : null),
+        FloatBarItem(key: const ValueKey('sel-publish'), label: '发布', icon: DI.publish, width: width, primary: true, onTap: on ? () => _publish(context) : null),
       ],
     );
   }

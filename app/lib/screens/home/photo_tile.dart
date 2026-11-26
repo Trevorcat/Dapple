@@ -1,4 +1,5 @@
 import 'package:flutter/gestures.dart';
+import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 import 'package:flutter/material.dart';
 
 import '../../model/catalog.dart';
@@ -43,6 +44,7 @@ class PhotoTile extends StatelessWidget {
         break;
     }
     if (photo.edit.isAdjusted) b.write('，已调整');
+    if (photo.favourite) b.write('，已收藏');
     if (photo.flag) b.write('，建议检查');
     if (n > 0) b.write('，已选第 $n 张');
     return b.toString();
@@ -95,6 +97,9 @@ class PhotoTile extends StatelessWidget {
       label: _label(n),
       button: true,
       selected: sel,
+      customSemanticsActions: !app.selectMode && selectable ? {
+        CustomSemanticsAction(label: photo.favourite ? '取消收藏' : '收藏'): () => app.favouritePhotos([photo])
+      } : null,
       excludeSemantics: true,
       child: Listener(
         behavior: HitTestBehavior.translucent,
@@ -187,6 +192,12 @@ class PhotoTile extends StatelessWidget {
                 child: const Spinner(size: 16),
               ),
             ),
+          if (!app.selectMode && selectable)
+            Positioned(right: 0, top: 0, child: IconButton(
+              key: ValueKey('heart-${photo.id}'), tooltip: photo.favourite ? '取消收藏' : '收藏',
+              onPressed: () => app.favouritePhotos([photo]),
+              icon: DecoratedBox(decoration: const BoxDecoration(shape: BoxShape.circle, color: Fx.overlay55),
+                child: Padding(padding: const EdgeInsets.all(4), child: DIcon(DI.heart, size: 16, filled: photo.favourite, color: Fx.onPhoto))))),
           if (app.selectMode && selectable) Positioned(right: 6, top: 6, child: SelectDot(number: n)),
         ]),
       ),

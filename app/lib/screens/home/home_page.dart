@@ -14,6 +14,7 @@ import 'conn_card.dart';
 import 'import_flow.dart';
 import '../tools/launcher.dart';
 import 'photo_tile.dart';
+import 'library_controls.dart';
 
 /// 照片 tab: top bar, connection card, day groups, "新到 N 张" pill, empty state.
 class HomePage extends StatefulWidget {
@@ -95,8 +96,15 @@ class _HomePageState extends State<HomePage> {
         if (!widget.wide || app.connState != ConnState.connected || app.usbCardActive) SliverToBoxAdapter(child: ConnCard(app: app, compact: app.selectMode)),
         if (app.hasBackgroundJob) SliverToBoxAdapter(child: _TaskBar(job: app.job!)),
         if (app.importing) const SliverToBoxAdapter(child: _ImportBar()),
-        if (!app.isEmpty && !app.selectMode) SliverToBoxAdapter(child: _EntryCards(app: app)),
-        if (app.isEmpty)
+        if (!app.isEmpty && !app.selectMode && !app.filtered) SliverToBoxAdapter(child: _EntryCards(app: app)),
+        if (!app.isEmpty || app.filtered) SliverToBoxAdapter(child: LibraryFilters(app)),
+        if (app.recentlyDeleted.isNotEmpty) SliverToBoxAdapter(child: Material(type: MaterialType.transparency, child: ListTile(
+          title: Text('最近删除 · ${app.recentlyDeleted.length}'), trailing: const Icon(Icons.chevron_right),
+          onTap: () => Navigator.push(context, MaterialPageRoute<void>(builder: (_) => RecentlyDeletedPage(app)))))),
+        if (groups.isEmpty && app.filtered)
+          SliverToBoxAdapter(child: Column(children: [const SizedBox(height: 24), const Text('没有符合筛选条件的照片'),
+            TextButton(onPressed: () => app.selectFilter(null), child: const Text('清除筛选'))]))
+        else if (app.isEmpty)
           SliverFillRemaining(hasScrollBody: false, child: _Empty(app: app))
         else
           for (final g in groups) ...[

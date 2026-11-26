@@ -119,7 +119,7 @@ void main() {
   });
 
   for (final size in const [Size(412, 915), Size(360, 780), Size(915, 700)]) {
-    testWidgets('selection capsule at ${size.width.toInt()} wide: three items of one width, icons and words on common lines, inside the screen', (t) async {
+    testWidgets('selection capsule at ${size.width.toInt()} wide: five items of one width, icons and words on common lines, inside the screen', (t) async {
       final app = await _open(t, size: size);
       final done = app.photos.firstWhere((p) => p.status.name == 'done' && p.kind.name == 'photo');
       await t.longPress(key('tile-${done.id}'));
@@ -127,7 +127,7 @@ void main() {
       final bar = t.getRect(key('select-bar'));
       expect(bar.left, greaterThanOrEqualTo(16 - 0.5));
       expect(bar.right, lessThanOrEqualTo(size.width - 16 + 0.5));
-      final keys = ['sel-save', 'sel-compose', 'sel-publish'];
+      final keys = ['sel-save', 'sel-compose', 'sel-favourite', 'sel-trash', 'sel-publish'];
       final widths = {for (final k in keys) t.getSize(key(k)).width};
       expect(widths.length, 1, reason: 'equal widths: $widths');
       final icons = <double>{}, words = <double>{};

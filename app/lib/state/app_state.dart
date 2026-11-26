@@ -40,6 +40,8 @@ import '../services/skin_planes.dart';
 import '../services/memory_policy.dart';
 import '../services/tool_models.dart';
 
+part 'library_actions.dart';
+
 /// A transient message (Snackbar on Android). Single instance, newest replaces older
 /// (requirements 3.3). [actionLabel] toasts stay 8 s, plain ones 2.4 s.
 class Toast {
@@ -104,6 +106,12 @@ class AppState extends ChangeNotifier {
 
 
   final Map<String, Photo> _photos = {};
+  final Map<String, _TrashRecord> _trash = {};
+  final Set<LibraryFilter> filters = {};
+  String? cameraFilter;
+  bool _libraryBusy = false;
+  int _libraryRevision = 0;
+  String? _ftpRoot;
   AppSettings settings = AppSettings();
 
   final MediaStoreIngestSource mediaSource = MediaStoreIngestSource();
@@ -254,7 +262,7 @@ class AppState extends ChangeNotifier {
   /// A camera transfer that broke (a photo that could not be developed has its own wording on its tile and no effect on the camera status).
   static bool _transferBroken(Photo e) => e.status == PhotoStatus.interrupted || (e.status == PhotoStatus.failed && !e.developFailed);
 
-  Photo? photoById(String id) => _photos[id];
+  Photo? photoById(String id) => _photos[id] ?? _trash[id]?.photo;
   List<Photo> get allPhotos => _photos.values.toList();
   bool get isEmpty => _photos.isEmpty;
 
@@ -269,7 +277,7 @@ class AppState extends ChangeNotifier {
     final yest = n.subtract(const Duration(days: 1));
     final by = <String, List<Photo>>{};
     final order = <String>[];
-    for (final ph in photos) {
+    for (final ph in photos.where(matchesLibraryFilters)) {
       final t = DateTime.fromMillisecondsSinceEpoch(ph.addedMs);
       final k = _sameDay(t, n) ? 't' : _sameDay(t, yest) ? 'y' : '${t.year}-${t.month}-${t.day}';
       (by[k] ??= []).add(ph);
@@ -544,6 +552,7 @@ class AppState extends ChangeNotifier {
     final prev = ph == null ? null : _stack(id).undo(ph.edit);
     if (ph == null || prev == null) return;
     ph.edit = prev;
+    ph.exported = false;
     editRevision++;
     changed();
     editTick.value++;
@@ -554,6 +563,7 @@ class AppState extends ChangeNotifier {
     final nxt = ph == null ? null : _stack(id).redo(ph.edit);
     if (ph == null || nxt == null) return;
     ph.edit = nxt;
+    ph.exported = false;
     editRevision++;
     changed();
     editTick.value++;
@@ -696,6 +706,9 @@ class AppState extends ChangeNotifier {
     if (nativeOk) unawaited(MemoryPolicy.start(this)); // device memory class -> engine, onTrimMemory, image cache bound (42.9)
     await _loadFilm();
     await _loadLibrary();
+    filters.addAll(LibraryFilter.values.where((v) => (_prefs.getStringList('libraryFilters') ?? []).contains(v.name)));
+    cameraFilter = _prefs.getString('libraryCamera');
+    await recoverLibraryTrash();
     await pruneMissingSources(); // before the repair: a missing thumbnail of a dead entry would queue it for development
     _repairPaths();
     await _loadDetection();
@@ -723,7 +736,11 @@ class AppState extends ChangeNotifier {
       if (await _libFile.exists()) {
         for (final j in (jsonDecode(await _libFile.readAsString()) as List)) {
           final ph = Photo.fromJson((j as Map).cast<String, dynamic>());
-          _photos[ph.id] = ph;
+          if (j['trash'] is Map) {
+            _trash[ph.id] = _TrashRecord.fromJson(ph, (j['trash'] as Map).cast<String, dynamic>());
+          } else {
+            _photos[ph.id] = ph;
+          }
         }
       }
     } catch (e) {
@@ -773,9 +790,7 @@ class AppState extends ChangeNotifier {
   void _saveSoon() {
     if (isDemo) return;
     _saveTimer?.cancel();
-    _saveTimer = Timer(const Duration(milliseconds: 500), () async {
-      await _libFile.writeAsString(jsonEncode(_photos.values.where((e) => !e.id.startsWith('ftp:arr:') && !e.id.startsWith('usb:arr:')).map((e) => e.toJson()).toList()));
-    });
+    _saveTimer = Timer(const Duration(milliseconds: 500), _saveLibraryNow);
   }
 
   void changed({bool save = true}) {
@@ -903,6 +918,7 @@ class AppState extends ChangeNotifier {
       await _prefs.setInt('ingestSince', since);
       scanDone = true;
       notifyListeners();
+      if (Platform.isAndroid) await reconcileGallery();
       unawaited(pruneMissingSources());
     } catch (e) {
       debugPrint('scan failed: $e');
@@ -918,7 +934,7 @@ class AppState extends ChangeNotifier {
   void _addIncoming(List<IncomingFile> files) {
     var added = false;
     for (final f in files) {
-      if (_photos.containsKey(f.id)) continue;
+      if (_photos.containsKey(f.id) || _trash.containsKey(f.id)) continue;
       _photos[f.id] = _withDefaultBase(Photo(id: f.id, name: f.name, addedMs: f.addedMs, uri: f.uri, path: f.path));
       if (frozen) _held.add(f.id);
       added = true;
@@ -1034,6 +1050,7 @@ class AppState extends ChangeNotifier {
     try {
       bool candidate(Photo ph) =>
           (ph.status == PhotoStatus.done || ph.status == PhotoStatus.failed) &&
+          !(Platform.isAndroid && ph.uri != null) &&
           ph.kind == PhotoKind.photo &&
           ph.path != null &&
           !ph.id.startsWith('ftp:arr:') &&
@@ -1049,8 +1066,7 @@ class AppState extends ChangeNotifier {
         final ph = _photos[id];
         if (ph == null || !candidate(ph) || sessions.current == id) continue; // changed while the batch ran / open in the editor right now
         _photos.remove(id);
-        _tryDelete(ph.previewPath);
-        unawaited(sessions.close(id));
+        _forget(ph);
         n++;
       }
       if (n > 0) {
@@ -1067,7 +1083,6 @@ class AppState extends ChangeNotifier {
   }
 
   /// Debug builds only (DebugOpen `{"purgeCaptures":true}`): removes every in-app capture (`cap:` ids) and its private files from the library.
-  /// The library has no delete action; this is how test shots are cleaned up on a device.
   int purgeCaptures() {
     final ids = _photos.keys.where((k) => k.startsWith('cap:')).toList();
     for (final id in ids) {
@@ -1118,7 +1133,7 @@ class AppState extends ChangeNotifier {
     importing = true;
     notifyListeners();
     try {
-      final known = _photos.keys.toList();
+      final known = [..._photos.keys, ..._trash.keys];
       final items = await (pickBackend?.call(source, known) ?? pickerSource.pickItems(source: source, known: known));
       if (items.isEmpty) return null;
       final fresh = <IncomingFile>[];
@@ -1126,6 +1141,11 @@ class AppState extends ChangeNotifier {
       String? only;
       for (final it in items) {
         ingestLog('picked ${it.name}: ${it.dup ? 'already in library' : it.error ?? 'copied'}');
+        if (_trash.containsKey(it.key)) {
+          _discard(it.file?.path);
+          showToast('这张照片在最近删除中，请先恢复');
+          continue;
+        }
         final existing = _existingFor(it.key);
         if (existing != null) {
           dups++;
@@ -1167,8 +1187,15 @@ class AppState extends ChangeNotifier {
   @visibleForTesting
   void useFoldersForTest(Directory docs) {
     _docs = docs;
+    _cache = Directory(p.join(docs.path, 'cache'));
+    previews = Directory(p.join(docs.path, 'previews'));
+    merged = Directory(p.join(docs.path, 'merged'));
+    liveDir = Directory(p.join(docs.path, 'live'));
     inbox = Directory(p.join(docs.path, 'inbox'));
   }
+
+  @visibleForTesting
+  Future<void> loadLibraryForTest() => _loadLibrary();
 
   void simulatePhotoForTest(Object idOrPhoto) {
     final ph = idOrPhoto is Photo ? idOrPhoto : Photo(id: idOrPhoto as String, name: idOrPhoto, addedMs: 1, status: PhotoStatus.done);
@@ -1408,7 +1435,7 @@ class AppState extends ChangeNotifier {
   Future<void> whenCommitsDone() => Future.wait(_commitsInFlight.toList());
 
   Future<void> _commitEdit(Photo ph) async {
-    ph.exported = false;
+    if (!identical(_photos[ph.id], ph)) return;
     changed();
     if (isDemo || !nativeOk || ph.previewPath == null) return;
     try {
@@ -1726,7 +1753,7 @@ class AppState extends ChangeNotifier {
 
   /// Groups shown as cards on the home screen, newest first.
   List<DetectedGroup> get detectedCards =>
-      (detected.where((g) => !_dismissed.contains(g.key)).toList()..sort((a, b) => b.startMs.compareTo(a.startMs)))
+      (detected.where((g) => !_dismissed.contains(g.key) && g.photoIds.every(_photos.containsKey)).toList()..sort((a, b) => b.startMs.compareTo(a.startMs)))
           .take(4)
           .toList();
 
@@ -2257,6 +2284,7 @@ class AppState extends ChangeNotifier {
   Future<void> refreshFtpStatus() async {
     try {
       final st = await ftpBackend.status();
+      _ftpRoot = st.root;
       ftpRunning = st.running;
       ftpClients = st.clients;
       ftpError = st.error;
@@ -2365,6 +2393,7 @@ class AppState extends ChangeNotifier {
   void ingestFtpFiles(List<IncomingFile> files) {
     var added = false;
     for (final f in files) {
+      if (_trash.containsKey(f.id)) continue;
       if (_photos.values.any((e) => e.id == f.id || e.pairedJpeg == f.path)) continue;
       final stem = pairStem(f.name);
       if (isJpegName(f.name)) {
