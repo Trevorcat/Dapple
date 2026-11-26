@@ -65,6 +65,23 @@ float poisson(float lam, uint wa, int tb) {
     const float k = lam + sqrt(lam) * z + (z * z - 1.0) * (1.0 / 6.0);
     return k > 0.0 ? k : 0.0;
   }
+  if (wa >= 0xffc00000u) {
+    // Match poissonUpper in the CPU spatial kernel. The complement retains
+    // the half-bin even for a word whose rounded float CDF would equal one.
+    const float q = (float(0xffffffu - (wa >> 8)) + 0.5) / 16777216.0;
+    float mass[25], total = 1.0;
+    mass[0] = 1.0;
+    for (int k = 1; k <= 24; ++k) {
+      mass[k] = mass[k-1] * (lam / float(k));
+      total += mass[k];
+    }
+    float tail = 0.0;
+    for (int k = 24; k > 0; --k) {
+      tail += mass[k];
+      if (tail > q * total) return float(k);
+    }
+    return 0.0;
+  }
   const float uu = u01(wa);
   float p = expf_(-lam), cdf = p, k = 0.0;
   for (int i = 1; i < 24; ++i) {

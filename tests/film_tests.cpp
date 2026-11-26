@@ -1047,6 +1047,20 @@ void testGrainStatistics() {
       }
     }
   }
+  // The red layer at (974, 5293) on DSC00396.ARW has word 4294958681.
+  // Exact Poisson inversion gives 5 at both the CPU and half-density Metal lambda.
+  GrainChannelPlan tailPlan{};
+  tailPlan.tableN = 1;
+  tailPlan.layers = 1;
+  tailPlan.inv.resize(12, 0.f);
+  tailPlan.dminL[0] = 0.5f;
+  tailPlan.invDmaxL[0] = tailPlan.scaleL[0] = 1.f;
+  for (float lambda : {0.322773725f, 0.32258594f}) {
+    tailPlan.nL[0] = 2.f * lambda;
+    float density = 0.f, sampled = 0.f, unused1 = 0.f, unused2 = 0.f;
+    K.grainRow(tailPlan, &density, &sampled, &unused1, &unused2, 1, 974, 5293, 4159326400u, 0);
+    CHECK(sampled == 5.f);
+  }
   // stateless: same (seed, x, y, layer) -> same value, whatever the block alignment; other row -> different
   const GrainChannelPlan& gc = makeSpatialPlan(*film, sim.effectiveParams(), 4000, 2667, true, dummy, nullptr).grain.ch[1];
   std::vector<float> a(64, 0.6f), b(64), c(64), e(64);

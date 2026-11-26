@@ -156,6 +156,25 @@ static inline float tabNormal(const float* __restrict T, std::uint32_t w) {
 
 // Poisson(lambda) per lane from one word per lane: inversion (CDF walk) for lambda < 4, Cornish-Fisher normal approximation above (mean and
 // variance exact, skewness 1/sqrt(lambda) like the Poisson).
+// In the top 1/1024 of the distribution, adding probabilities to a CDF near
+// one loses the last particles. Sum unnormalised masses from the upper end.
+// For lambda < 4, P(X > 24) < 2e-12, below the smallest 24-bit half-bin.
+static inline float poissonUpper(float lam, std::uint32_t word) {
+  const float q = (float(0xffffffu - (word >> 8)) + 0.5f) * (1.f / 16777216.f);
+  float mass[25], total = 1.f;
+  mass[0] = 1.f;
+  for (int k = 1; k <= 24; ++k) {
+    mass[k] = mass[k-1] * (lam / float(k));
+    total += mass[k];
+  }
+  float tail = 0.f;
+  for (int k = 24; k > 0; --k) {
+    tail += mass[k];
+    if (tail > q * total) return float(k);
+  }
+  return 0.f;
+}
+
 static inline void poisson8(const float* __restrict lam, const std::uint32_t* __restrict w, const float* __restrict T, float* __restrict K) {
   constexpr float kSwitch = 4.f;
   bool anySmall = false, anyBig = false;
@@ -182,6 +201,8 @@ static inline void poisson8(const float* __restrict lam, const std::uint32_t* __
     if (!any) break;
   }
   L8(K[l_] = lam[l_] < kSwitch ? k[l_] : big[l_]);
+  for (int l = 0; l < 8; ++l)
+    if (lam[l] < kSwitch && w[l] >= 0xffc00000u) K[l] = poissonUpper(lam[l], w[l]);
 }
 
 static void grainRow(const GrainChannelPlan& gc, const float* d, float* g0, float* g1, float* g2, int n, int x0, int y,
