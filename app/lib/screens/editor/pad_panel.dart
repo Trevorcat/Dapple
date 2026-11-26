@@ -654,7 +654,7 @@ class _Header extends StatelessWidget {
                   HeaderButton(key: ValueKey('extra-${x.$1}'), label: x.$1, trailingChevron: true, onTap: () => ctl.openExtra(x.$2)),
                   const SizedBox(width: Sp.xs),
                 ],
-                if (skin) SkinCheck(ctl: ctl),
+                if (skin && ctl.app.supportsFilmSkin) SkinCheck(ctl: ctl),
               ]),
             );
       return PanelHeader(

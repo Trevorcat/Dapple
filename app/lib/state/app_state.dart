@@ -339,6 +339,7 @@ class AppState extends ChangeNotifier {
 
   /// The production app without the photo permission: not a lost link, just nothing to read yet.
   bool get usesDesktopFiles => !isDemo && defaultTargetPlatform == TargetPlatform.macOS && PlatformServices.current.media is MacFiles;
+  bool get supportsFilmSkin => !usesDesktopFiles || AiMasks.instance.availability.person;
 
   bool get needsMediaPermission => !isDemo && !mediaPermitted;
 
@@ -658,6 +659,7 @@ class AppState extends ChangeNotifier {
       }
     });
     out.addAll(override);
+    if (!supportsFilmSkin && out.containsKey('film_skin')) out['film_skin'] = 0;
     return out;
   }
 
