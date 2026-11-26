@@ -68,7 +68,11 @@ if(DAPPLE_AI_LITERT)
     set_target_properties(dapple_ai_litert PROPERTIES IMPORTED_LOCATION ${DAPPLE_AI_LITERT_LIB} INTERFACE_INCLUDE_DIRECTORIES "${DAPPLE_AI_LITERT_INCLUDE}")
   else()
   add_library(dapple_ai_litert SHARED IMPORTED)
-  set_target_properties(dapple_ai_litert PROPERTIES IMPORTED_LOCATION ${DAPPLE_AI_LITERT_ROOT}/jni/${_abi}/libtensorflowlite_jni.so
+  set(_litert_lib ${DAPPLE_AI_LITERT_ROOT}/jni/${_abi}/libtensorflowlite_jni.so)
+  if(ANDROID AND EXISTS "${_ai_rt}/jniLibs/${_abi}/libtensorflowlite_jni.so")
+    set(_litert_lib ${_ai_rt}/jniLibs/${_abi}/libtensorflowlite_jni.so)
+  endif()
+  set_target_properties(dapple_ai_litert PROPERTIES IMPORTED_LOCATION ${_litert_lib}
     INTERFACE_INCLUDE_DIRECTORIES "${DAPPLE_AI_LITERT_ROOT}/headers;${DAPPLE_AI_LITERT_ROOT}/headers/external/org_tensorflow")
   endif()
   if(WIN32)  # desktop tests: an import library (.lib) of the LiteRT C API DLL sits beside the .so name

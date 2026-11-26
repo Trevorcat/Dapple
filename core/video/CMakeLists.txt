@@ -2,7 +2,10 @@
 # FFmpeg 9.x stays separate .so files (LGPL: the user can replace them); Gradle packages them from tools/ffmpeg/jniLibs.
 # ABIs without an FFmpeg build get a stub library (the app then reports "no software decoder").
 set(DAPPLE_FFMPEG_DIR "${CMAKE_SOURCE_DIR}/tools/ffmpeg/install/${ANDROID_ABI}")
-if(EXISTS "${DAPPLE_FFMPEG_DIR}/lib/libavcodec.so")
+option(DAPPLE_ANDROID_VIDEO "Build the FFmpeg software decoder when staged" ON)
+file(GLOB _codec_staged CONFIGURE_DEPENDS "${DAPPLE_FFMPEG_DIR}/lib/libavcodec.so")
+if(DAPPLE_ANDROID_VIDEO AND _codec_staged)
+  message(STATUS "dapple_video: linking FFmpeg for ${ANDROID_ABI} (${DAPPLE_FFMPEG_DIR})")
   set(_ff_libs avutil avcodec avformat swscale swresample)
   foreach(l ${_ff_libs})
     add_library(ff_${l} SHARED IMPORTED)
