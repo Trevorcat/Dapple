@@ -29,7 +29,7 @@ namespace dapple::engine::filmnode {
 
 namespace {
 
-constexpr float kWarmthFilterUnits = 12.f;  // renderer.cpp: enlarger filtration at warmth / tint = +-100
+constexpr float kWarmthFilterUnits = 12.f;  // film_glue.cpp: enlarger filtration at warmth / tint = +-100
 constexpr int kCoarseLutN = 17;           // nodes per axis of the print table baked while a print-table slider moves (33 otherwise)
 
 std::uint32_t mix32(std::uint32_t h) {
@@ -41,14 +41,14 @@ std::uint32_t mix32(std::uint32_t h) {
   return h;
 }
 
-// Same construction as renderer.cpp makeFilmParams(); `quality`: 0 off, 1 interactive (preview mode), 2 full.
+// Same construction as film_glue.cpp makeFilmParams(); `quality`: 0 off, 1 interactive (preview mode), 2 full.
 dapple::film::FilmParams makeParams(const FilmResolved& r, int quality) {
   using namespace dapple::film;
   FilmParams fp;
   fp.film = r.stock->stock;
   fp.paper = r.scan ? std::string("none") : r.paper->stock;
   fp.camera.autoExposure = false;
-  dapple::applyFilmPaperMapping(fp, r.black);  // as renderer.cpp
+  dapple::applyFilmPaperMapping(fp, r.black);  // as film_glue.cpp
   fp.camera.filmFormatMm *= r.formatScale;
   fp.enlarger.yFilterShift = -r.warmth / 100.f * kWarmthFilterUnits;
   fp.enlarger.mFilterShift = -r.tint / 100.f * kWarmthFilterUnits;
@@ -59,7 +59,7 @@ dapple::film::FilmParams makeParams(const FilmResolved& r, int quality) {
     fp.filmRender.grain.particleAreaUm2 *= g * g;  // grain amplitude ~ sqrt(particle area)
   }
   const double h = std::clamp(r.halationPct / 100.f, 0.f, 2.f);
-  fp.filmRender.halation.halationAmount = h;  // as renderer.cpp
+  fp.filmRender.halation.halationAmount = h;  // as film_glue.cpp
   fp.filmRender.halation.scatterAmount = std::min(h, 1.0);
   fp.filmRender.halation.boostEv = r.fx.boostEv;
   fp.filmRender.halation.boostRange = r.fx.boostRange;
@@ -106,8 +106,8 @@ struct Caches {
   std::list<RawEntry> raws;
 };
 Caches& caches() {
-  static Caches c;
-  return c;
+  static auto* c = new Caches;  // leaked: background bakes may run while the process exits
+  return *c;
 }
 
 std::shared_ptr<fd::RawLut> rawLutFor(const dapple::film::FilmLibrary& lib, const dapple::film::FilmStock& film,
@@ -242,6 +242,7 @@ void resolveFilm(const ParamSet& ps, const FrameGeom& geom, FilmResolved& out) {
   out.seed = ctx.frameIndex ? filmSeed(ctx.frameIndex) : 0u;
   out.quality = std::uint8_t(ps.inputs().quality);
   out.keepGrain = ps.inputs().keepGrain ? 1 : 0;
+  out.displayRef = ctx.sceneReferred || !fd::displayInverseEnabled() ? 0 : 1;  // a display-referred source: the inverse camera rendering in front of the film
 }
 
 // ---- tables -------------------------------------------------------------------------------------------------------------------------
@@ -720,7 +721,7 @@ bool filmTableDiskRoundTrip(const fd::FilmTables& in, fd::FilmTables& out) {
   return deserializeTables(s.data(), s.size(), out);
 }
 
-// ---- process-wide table cache (Renderer-facing entry) ------------------------------------------------------------------------------------
+// ---- process-wide table cache (the film glue's entry) ------------------------------------------------------------------------------------
 namespace {
 template <class T>
 struct TableLru {
@@ -779,21 +780,23 @@ namespace {
 // values it wanted. The worker runs on the background pool (own threads, same capability-chosen cores) and keeps only the latest request.
 // The settled frame is not coarse and bakes / fetches the exact table on the frame thread exactly as before (DAPPLE_FILM_ASYNC_TABLES=0
 // restores the synchronous path, the engine tests use it).
+// Leaked like the workers that use them: a background bake (print worker, median seeding, match) may still run while the process exits, and a
+// destroyed table cache would abort it (FORTIFY: pthread_mutex_lock on a destroyed mutex, seen at the exit of the drag bench on the Redmi).
 TableLru<RawTable>& rawsLru() {
-  static TableLru<RawTable> t;
-  return t;
+  static auto* t = new TableLru<RawTable>;
+  return *t;
 }
 TableLru<CurvesTable>& curvesLru() {
-  static TableLru<CurvesTable> t;
-  return t;
+  static auto* t = new TableLru<CurvesTable>;
+  return *t;
 }
 TableLru<PrintTable>& printsExact() {
-  static TableLru<PrintTable> t;
-  return t;
+  static auto* t = new TableLru<PrintTable>;
+  return *t;
 }
 TableLru<PrintTable>& printsCoarseLru() {
-  static TableLru<PrintTable> t;
-  return t;
+  static auto* t = new TableLru<PrintTable>;
+  return *t;
 }
 struct LastPrint {
   std::mutex m;
@@ -801,8 +804,8 @@ struct LastPrint {
   std::shared_ptr<const PrintTable> t;
 };
 LastPrint& lastPrint() {
-  static LastPrint l;
-  return l;
+  static auto* l = new LastPrint;  // leaked (see rawsLru)
+  return *l;
 }
 void noteLastPrint(const Hash128& base, const std::shared_ptr<const PrintTable>& t) {
   LastPrint& l = lastPrint();
@@ -892,9 +895,95 @@ bool asyncTables() {
   }();
   return on;
 }
+
+// ---- eased coarse print table (docs/engine/pipeline-architecture.md section 60) ------------------------------------------------------------------
+// An interactive frame shows the table it wants (or the newest landed one) only through a first-order filter: eased += (1 - exp(-dt / 80 ms)) * (target - eased),
+// element by element, so a table that lands (or a stale one that is replaced) cross-fades instead of stepping. One state per process (interactive frames of
+// one live session); a change of stock / paper / mapping / table size or a pause > 0.5 s takes the target as it is.
+double (*g_tableClock)() = nullptr;
+constexpr double kPrintEaseSeconds = 0.08;
+constexpr float kPrintEaseSnap = 0.002f;  // max |target - eased| below this (half an 8-bit code of the encoded output): the target itself
+struct PrintEase {
+  std::mutex m;
+  Hash128 base{};
+  double t = 0;
+  bool valid = false, converging = false;
+  std::shared_ptr<const PrintTable> cur;
+};
+PrintEase& printEase() {
+  static auto* e = new PrintEase;  // leaked (see rawsLru)
+  return *e;
+}
+bool printEaseOff() {
+  static const bool off = [] {
+    const char* e = std::getenv("DAPPLE_FILM_EASE");
+    return e && e[0] == '0';
+  }();
+  return off;
+}
+double printEaseNow() {
+  if (g_tableClock) return g_tableClock();
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+bool sameLayout(const fd::FilmTables& a, const fd::FilmTables& b) {
+  return a.lutN == b.lutN && a.lut.size() == b.lut.size() && a.split == b.split && a.lut1.size() == b.lut1.size() && a.lut3.size() == b.lut3.size() &&
+         a.paperCurve.size() == b.paperCurve.size();
+}
+// `advance` false: a warm-up call (no frame renders from it) must not move the filter.
+std::shared_ptr<const PrintTable> easedPrint(const Hash128& base, const std::shared_ptr<const PrintTable>& target, bool advance, bool* converging) {
+  *converging = false;
+  if (printEaseOff() || !advance || !target) return target;
+  PrintEase& e = printEase();
+  std::lock_guard<std::mutex> lock(e.m);
+  const double now = printEaseNow();
+  const double dt = now - e.t;
+  if (!(e.valid && e.base == base && e.cur && sameLayout(e.cur->t, target->t) && dt <= 0.5)) {
+    e.valid = true, e.base = base, e.t = now, e.cur = target, e.converging = false;
+    return target;
+  }
+  if (dt < 0.001) {  // a second call of the same frame
+    *converging = e.converging;
+    return e.cur;
+  }
+  e.t = now;
+  const fd::FilmTables& T = target->t;
+  const fd::FilmTables& C = e.cur->t;
+  float worst = 0.f;
+  for (std::size_t i = 0; i < T.lut.size(); ++i) worst = std::max(worst, std::fabs(T.lut[i] - C.lut[i]));
+  if (worst < kPrintEaseSnap) {
+    e.cur = target;
+    e.converging = false;
+    return target;
+  }
+  const float a = float(1.0 - std::exp(-std::max(dt, 0.0) / kPrintEaseSeconds));
+  auto n = std::make_shared<PrintTable>(*target);
+  n->gen = ftrace::nextGen();
+  auto mix = [a](auto& dst, const auto& cur, const auto& tgt) {
+    for (std::size_t i = 0; i < tgt.size(); ++i) dst[i] = cur[i] + (tgt[i] - cur[i]) * a;
+  };
+  mix(n->t.lut, C.lut, T.lut);
+  if (T.split) {
+    mix(n->t.lut1, C.lut1, T.lut1);
+    mix(n->t.lut3, C.lut3, T.lut3);
+    mix(n->t.paperCurve, C.paperCurve, T.paperCurve);
+  }
+  for (int i = 0; i < 4; ++i) {
+    n->t.dmin[i] = C.dmin[i] + (T.dmin[i] - C.dmin[i]) * a;
+    n->t.dscale[i] = C.dscale[i] + (T.dscale[i] - C.dscale[i]) * a;
+    n->t.glareRgb[i] = C.glareRgb[i] + (T.glareRgb[i] - C.glareRgb[i]) * a;
+    n->t.dminS[i] = C.dminS[i] + (T.dminS[i] - C.dminS[i]) * a;
+    n->t.dscaleS[i] = C.dscaleS[i] + (T.dscaleS[i] - C.dscaleS[i]) * a;
+  }
+  e.cur = n;
+  e.converging = true;
+  *converging = true;
+  return n;
+}
 }  // namespace
 
-bool tablesFor(const FilmResolved& r, FilmTablesHandle& out) {
+void setFilmTableClockForTest(double (*fn)()) { g_tableClock = fn; }
+
+bool tablesFor(const FilmResolved& r, FilmTablesHandle& out, bool advance) {
   const bool traceHere = ftrace::on() && ThreadPool::tlUse() != &ThreadPool::background();
   double tablesMs = 0;
   ftrace::Timer traceTimer(traceHere ? &tablesMs : nullptr);
@@ -941,8 +1030,10 @@ bool tablesFor(const FilmResolved& r, FilmTablesHandle& out) {
   // One table size for a whole drag: a drag frame takes the coarse table of its own values when it is cached, even when the exact one is too (the exact
   // table is only the first choice when no coarse one exists, and then a coarse table of the same values is baked behind it); the settled frame queues the
   // coarse table of its values so that the next drag starts on the coarse tier (frame trace: 1 - 3 table size changes per drag before).
+  bool easeCoarse = false;
   if (r.coarse && !(cachedPeek(prints, kp) && !cachedPeek(printsCoarseLru(), kc))) {
     if (asyncTables()) {
+      easeCoarse = true;
       out.print = cachedFind(printsCoarseLru(), kc);
       traceKind = ftrace::kCoarse;
       if (!out.print) {
@@ -968,6 +1059,11 @@ bool tablesFor(const FilmResolved& r, FilmTablesHandle& out) {
     if (asyncTables() && !cachedPeek(printsCoarseLru(), kc)) printWorker().request(r, kc, base);  // the coarse twin of these values (next drag, or the rest of this one)
   }
   if (out.print && !usedStale) noteLastPrint(base, out.print);
+  if (easeCoarse && out.print) {  // the frame shows the target through the filter; the filter keeps converging after the finger stopped
+    bool converging = false;
+    out.print = easedPrint(base, out.print, advance, &converging);
+    if (converging) requestRepaintSoon();
+  }
   if (traceHere && out.print) {
     traceTimer.dst = nullptr;
     const std::uint64_t gen = out.print->gen;
@@ -988,7 +1084,7 @@ bool tablesFor(const FilmResolved& r, FilmTablesHandle& out) {
 }
 
 // ---- KView --------------------------------------------------------------------------------------------------------------------------
-fd::KView viewOf(const RawTable* raw, const CurvesTable* cur, const PrintTable* print, const float* gain, float mInStorage[12]) {
+fd::KView viewOf(const RawTable* raw, const CurvesTable* cur, const PrintTable* print, const float* gain, float mInStorage[12], bool displayRef) {
   fd::KView v{};
   if (raw) {
     const fd::FilmTables& t = raw->t;
@@ -996,6 +1092,7 @@ fd::KView viewOf(const RawTable* raw, const CurvesTable* cur, const PrintTable* 
     v.rawN = t.rawN;
     v.rawStride = t.rawN + 2;
     v.raw = t.raw.data();
+    if (displayRef) v.dr = &fd::displayInverse();
     if (gain) {
       for (int c = 0; c < 3; ++c)
         for (int i = 0; i < 4; ++i) mInStorage[c * 4 + i] = t.mIn[c * 4 + i] * std::max(0.f, gain[c]);
@@ -1062,8 +1159,8 @@ struct PlanCache {
   std::list<std::pair<Hash128, std::shared_ptr<const FilmPlanData>>> l;
 };
 PlanCache& planCache() {
-  static PlanCache c;
-  return c;
+  static auto* c = new PlanCache;  // leaked (see rawsLru)
+  return *c;
 }
 }  // namespace
 
@@ -1202,6 +1299,19 @@ std::atomic<bool> g_matchStale{false};
 void markMatchStale() { g_matchStale.store(true); }
 void notifyRepaintIfMatchStale() {
   if (g_matchStale.exchange(false)) notifyLanded();
+}
+void requestRepaintSoon() {
+  static std::atomic<bool> pending{false};
+  if (pending.exchange(true)) return;
+  try {
+    std::thread([] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(12));
+      pending.store(false);
+      notifyLanded();
+    }).detach();
+  } catch (...) {
+    pending.store(false);
+  }
 }
 }  // namespace dapple::engine::filmnode
 

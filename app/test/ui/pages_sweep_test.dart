@@ -159,7 +159,12 @@ Future<void> tapK(WidgetTester t, String k, {int n = 4}) async {
 }
 
 Future<void> dock(WidgetTester t, EGroup g) async {
-  // the fold layouts have no dock: the category grid of the column, the rail of the cluster
+  // 裁切 is the top bar's crop button; the fold layouts have no dock: the category row of the column, the rail of the cluster
+  if (g == EGroup.crop) {
+    await t.tap(find.byKey(const ValueKey('toolbar-crop')));
+    await settle(t, 8);
+    return;
+  }
   final d = find.byKey(ValueKey('dock-$g'));
   final f = d.evaluate().isNotEmpty ? d : (find.byKey(ValueKey('fold-cat-${g.name}')).evaluate().isNotEmpty ? find.byKey(ValueKey('fold-cat-${g.name}')) : find.byKey(ValueKey('cluster-cat-${g.name}')));
   await t.tap(f);
@@ -727,6 +732,7 @@ void main() {
 
   // ---------------------------------------------------------------------------------------------------- fold layouts (docs/design/foldables.md)
   const foldSizes = <Sz>[
+    Sz('book-inner-749x827', 749, 827, fold: Fold.vertical),
     Sz('book-inner-984x1092', 984, 1092, fold: Fold.vertical),
     Sz('book-inner-904x832', 904, 832, fold: Fold.vertical),
     Sz('wide-fold-inner-626x890', 626, 890, fold: Fold.horizontal),
@@ -764,7 +770,12 @@ void main() {
       await step(t, z, '成像', () async {
         await dock(t, EGroup.style);
         await settle(t, 8);
-        await snap(t, z, 'bench_film', '工作台 成像: the film map', suffix: sfx);
+        await snap(t, z, 'bench_film', '工作台 成像: the default layer, the stock chip, strength and the film pad', suffix: sfx);
+        await t.tap(key('stock-button'));
+        await settle(t, 8);
+        await snap(t, z, 'bench_film_map', '工作台 成像: the chip opened the film map in place of the pad', suffix: sfx);
+        await t.tap(key('header-back'));
+        await settle(t, 8);
       });
       await step(t, z, '质地', () async {
         await dock(t, EGroup.effects);
@@ -802,7 +813,12 @@ void main() {
       await step(t, z, '成像', () async {
         await dock(t, EGroup.style);
         await settle(t, 8);
-        await snap(t, z, 'column_film', '竖构图 成像: the film map', suffix: sfx);
+        await snap(t, z, 'column_film', '竖构图 成像: the default layer, the stock chip, strength and the film pad', suffix: sfx);
+        await t.tap(key('stock-button'));
+        await settle(t, 8);
+        await snap(t, z, 'column_film_map', '竖构图 成像: the chip opened the film map in place of the pad', suffix: sfx);
+        await t.tap(key('header-back'));
+        await settle(t, 8);
       });
       await step(t, z, '裁切', () async {
         await dock(t, EGroup.crop);
@@ -822,6 +838,93 @@ void main() {
       await drain(t);
     });
   }
+
+  // a book-style device standing half open (wide window, horizontal fold): the photo above, the workbench under the fold
+  testWidgets('fold half-opened book standing', (t) async {
+    const z = Sz('book-standing-904x832', 904, 832, fold: Fold.horizontal);
+    win(t, z, posture: ui.DisplayFeatureState.postureHalfOpened, marker: true);
+    const sfx = '-fold';
+    await step(t, z, 'standing', () async {
+      await openEd(t, z, group: EGroup.light, before: filmSetup);
+      await snap(t, z, 'half_bench_light', '半开 光线: the photo above the fold, the workbench halves below it', suffix: sfx);
+      await dock(t, EGroup.crop);
+      await snap(t, z, 'half_bench_crop', '半开 裁切', suffix: sfx);
+      await dock(t, EGroup.style);
+      await settle(t, 8);
+      await snap(t, z, 'half_bench_film', '半开 成像', suffix: sfx);
+    });
+    await drain(t);
+  });
+
+  testWidgets('fold dark bench and column', (t) async {
+    const z = Sz('book-inner-904x832', 904, 832, fold: Fold.vertical);
+    win(t, z);
+    const sfx = '-fold';
+    await openEd(t, z, group: EGroup.light, dark: true, before: filmSetup);
+    await snap(t, z, 'bench_light_dark', '工作台 光线, dark theme', suffix: sfx);
+    await dock(t, EGroup.crop);
+    await snap(t, z, 'bench_crop_dark', '工作台 裁切, dark theme: the cluster keeps off the photo corners', suffix: sfx);
+    await openEd(t, z, group: EGroup.light, dark: true, before: filmSetup, title: '街角咖啡');
+    await snap(t, z, 'column_light_dark', '竖构图 光线, dark theme', suffix: sfx);
+    await drain(t);
+  });
+
+  // cover-size windows: the photo to look at, previous / next, 发布; the editor says to open the device
+  for (final zd in ['flip-cover-360x380', 'wide-fold-cover-400x400']) {
+    testWidgets('cover viewer $zd', (t) async {
+      final z = sizes.firstWhere((s) => s.dir == zd);
+      win(t, z);
+      await openEd(t, z, group: EGroup.light, before: filmSetup);
+      await snap(t, z, 'cover_viewer', '封面窗口: the photo, previous / next, 发布 and the one line', suffix: '-cover');
+      await drain(t);
+    });
+  }
+
+  // ---------------------------------------------------------------------------------------------------- dock review (guidelines 15.2.2)
+  // The five-category dock and the crop button in the top bar on every form factor: one category open, one changed from its default
+  // (光线), 局部 with two areas, the photo straightened (the crop button's mark), and 裁切 open; light and dark, text scale 1.3.
+  Future<void> review(WidgetTester t, Sz z, String tag, {bool dark = false, double scale = 1, String title = '外滩夕阳', ui.DisplayFeatureState posture = ui.DisplayFeatureState.postureFlat}) async {
+    win(t, z, posture: posture);
+    if (scale != 1) {
+      t.platformDispatcher.textScaleFactorTestValue = scale;
+      addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
+    }
+    final fake = FakeLocalAi();
+    await step(t, z, 'review $tag', () async {
+      await openEd(t, z, group: EGroup.local, dark: dark, ai: fake, title: title, before: (app, id) {
+        filmSetup(app, id);
+        app.applyEdit(id, (e) => applyPadState(e, PadCat.light, const PadState(x: 0.4, y: 0.3, a: 0.7), const PadCtx(defaultTone: 60)));
+        app.applyEdit(id, (e) => e.copyWith(values: {...e.values, 'straighten': 2.0}));
+      });
+      await tapK(t, 'kind-radial');
+      await tapK(t, 'local-add');
+      await tapK(t, 'kind-linear');
+      await dock(t, EGroup.color);
+      await snap(t, z, 'dock_$tag', 'dock review $tag: 颜色 open, 光线 changed (dot), 局部 with 2 areas (count), photo straightened (dot on the crop button)', suffix: '-dock');
+      await dock(t, EGroup.crop);
+      await snap(t, z, 'dock_${tag}_crop', 'dock review $tag: 裁切 open from the top bar (crop button selected, no dock item selected)', suffix: '-dock');
+    });
+    await drain(t);
+  }
+
+  const slab = Sz('slab-393x852', 393, 852);
+  const slabL = Sz('slab-landscape-852x393', 852, 393, top: 0, bottom: 0);
+  const narrow = Sz('small-phone-360x780', 360, 780);
+  const owner = Sz('book-inner-749x827', 749, 827, fold: Fold.vertical);
+  const bench = Sz('book-inner-904x832', 904, 832, fold: Fold.vertical);
+  const flip = Sz('flip-open-412x1004', 412, 1004, fold: Fold.horizontal);
+  testWidgets('dock review slab', (t) async => review(t, slab, 'slab'));
+  testWidgets('dock review slab dark', (t) async => review(t, slab, 'slab_dark', dark: true));
+  testWidgets('dock review slab text 1.3', (t) async => review(t, slab, 'slab_text13', scale: 1.3));
+  testWidgets('dock review slab landscape', (t) async => review(t, slabL, 'slab_landscape'));
+  testWidgets('dock review 360', (t) async => review(t, narrow, 'narrow360', scale: 1.3));
+  testWidgets('dock review 749 portrait photo', (t) async => review(t, owner, 'fold749_portrait', title: '街角咖啡'));
+  testWidgets('dock review 749 portrait photo dark', (t) async => review(t, owner, 'fold749_portrait_dark', title: '街角咖啡', dark: true));
+  testWidgets('dock review 749 portrait photo text 1.3', (t) async => review(t, owner, 'fold749_portrait_text13', title: '街角咖啡', scale: 1.3));
+  testWidgets('dock review 749 landscape photo', (t) async => review(t, owner, 'fold749_landscape'));
+  testWidgets('dock review 749 landscape photo dark', (t) async => review(t, owner, 'fold749_landscape_dark', dark: true));
+  testWidgets('dock review bench', (t) async => review(t, bench, 'bench'));
+  testWidgets('dock review half-opened flip', (t) async => review(t, flip, 'flip_half', posture: ui.DisplayFeatureState.postureHalfOpened));
 
   // ---------------------------------------------------------------------------------------------------- dark, phone portrait
   testWidgets('editor dark default layer', (t) async {

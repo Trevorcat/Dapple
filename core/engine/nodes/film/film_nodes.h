@@ -72,16 +72,41 @@ struct FilmResolved {
   std::uint8_t coarse = 0;       // coarse print table allowed (interactive frame while a print-table slider moves)
   std::uint8_t clampOut = 0;     // GPU: the frame is followed by a pure clamp (strength 1, no display stages, no vignette): the last film pass may clamp itself
   std::uint8_t scan = 0;         // no paper: scan the developed film
+  std::uint8_t displayRef = 0;   // the source is display-referred (JPEG / PNG / HEIC): film_kernels.h DisplayInverse in front of the input matrix
   FilmFx fx;                     // highlight boost / enlarger diffusion filter (not part of the edit schema: tests, CLI, renderer entry)
 };
 static_assert(sizeof(FilmResolved) <= 256);
 
+// The frame a film resolve is made for (output size, radii scale; region unused).
+struct FrameGeom {
+  int w = 0, h = 0;
+  float scale = 1.f;
+};
 // Fills a FilmResolved from the ParamSet (the resolve function of every film node).
 void resolveFilm(const ParamSet& ps, const FrameGeom& geom, FilmResolved& out);
 
 const CpuImpl& cpuImpl(NodeType t);                 // run / bake of a film node type
 const NodeBehaviour& behaviour(NodeType t);         // resolve / isIdentity / halo of a film node type
+// Reach of the exposure mixtures a film window recomputes (which: 0 = camera diffusion + halation, 1 = the DIR inhibitor field, -1 = all), in pixels
+// of the frame. Computed by the GPU engine (the level plan of its mixtures); 0 where the GPU engine is not linked.
+using MixHaloFn = int (*)(const FilmResolved&, int which);
+void setMixHaloHook(MixHaloFn fn);
+int mixHaloOf(const FilmResolved& res, int which);
 bool isFilmNode(NodeType t);
+// descriptors, registered in engine/nodes/node_list.inc
+NodeDesc tableRawDesc();
+NodeDesc tableCurvesDesc();
+NodeDesc tablePrintScanDesc();
+NodeDesc exposureDesc();
+NodeDesc blurExposureDesc();
+NodeDesc dirFieldDesc();
+NodeDesc developDesc();
+NodeDesc grainDesc();
+NodeDesc printExposureDesc();
+NodeDesc enlargerBlurDesc();
+NodeDesc printScanDesc();
+NodeDesc glareDesc();
+NodeDesc scanDesc();
 
 // ---- halos and rects the planner (or a test driver) needs ----------------------------------------------------------------------
 struct FilmHalos {
@@ -112,7 +137,7 @@ bool bakeFilmTables(const FilmResolved& r, FilmTablesHandle& out, std::string* e
 bool runFilmFrame(const FilmResolved& r, const FilmTablesHandle& tables, const float* in, std::size_t inStrideFloats,
                   float* out, std::size_t outStrideFloats, int tileW = 0, int tileH = 0, FilmTimingsNodes* t = nullptr);
 
-// ---- Renderer-facing entry (FrameKernels::runFilm) --------------------------------------------------------------------------------
+// ---- CPU-frame entry (point::CpuFrame::runFilm, nodes/film/film_glue.cpp) --------------------------------------------------------------------------------
 // The film of one frame from the values the C layer / renderer already have; tables come from a process-wide cache with the
 // granularity of the table nodes (raw + curves per stock, print per stock / paper / warmth / tint), so a warmth drag re-bakes
 // only the print LUT. Returns false when the node chain cannot render this frame (unknown stock / paper, allocation failure): the
@@ -135,6 +160,7 @@ struct FilmFrameArgs {
   bool coarse = false;             // interactive tier while a print-table slider moves (FastOptions::coarseFilm)
   int fullLongEdge = 0;            // scale-aware grain: long edge of the full-resolution render (0 = none)
   std::uint32_t frameIndex = 0;
+  bool displayRef = false;         // display-referred source: the inverse camera rendering in front of the film (film_kernels.h)
 };
 bool filmFrameResolved(const FilmFrameArgs& a, FilmResolved& out);
 

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <vector>
 
 #include "engine/nodes/demosaic/demosaic_backend.h"
 #include "parallel.h"
@@ -97,13 +98,37 @@ ImageF demosaicOrientedRegionOn(const MosaicImage& m, int x0, int y0, int x1, in
   ImageF tmp(r.w(), r.h());
   bool done = false;
   if (gpu) {
-    std::string why;
-    if (GpuBackend* b = g_backend) done = b->run(d, r, tmp.data.data(), std::size_t(r.w()) * 3, why);
+    if (GpuBackend* b = g_backend) {
+      std::string why;
+      done = b->run(d, r, tmp.data.data(), std::size_t(r.w()) * 3, why);
+    }
     if (!done && fellBack) *fellBack = true;
   }
   if (!done) demosaic(d, r, tmp.data.data(), std::size_t(r.w()) * 3, threads);
   if (m.flip != 3 && m.flip != 5 && m.flip != 6) return tmp;  // upright: no copy (a band of a 60 MP picture is ~70 MB)
   return rotateFlipImg(tmp, m.flip);
+}
+
+bool demosaicOrientedRegionInto(const MosaicImage& m, int x0, int y0, int x1, int y1, bool gpu, float* out, std::size_t strideFloats, bool* fellBack, int threads) {
+  if (m.flip == 3 || m.flip == 5 || m.flip == 6) {  // turned pictures: the oriented rows are not mosaic rows; demosaic, orient, copy
+    const ImageF r = demosaicOrientedRegionOn(m, x0, y0, x1, y1, gpu, fellBack, threads);
+    if (r.width != x1 - x0 || r.height != y1 - y0) return false;
+    for (int y = 0; y < r.height; ++y) std::memcpy(out + std::size_t(y) * strideFloats, r.row(y), std::size_t(r.width) * 3 * sizeof(float));
+    return true;
+  }
+  Rect r;
+  if (!mosaicRectOf(m, x0, y0, x1, y1, &r) || r.w() != x1 - x0 || r.h() != y1 - y0) return false;
+  const Desc d = makeDesc(m);
+  bool done = false;
+  if (gpu) {
+    if (GpuBackend* b = g_backend) {
+      std::string why;
+      done = b->run(d, r, out, strideFloats, why);
+    }
+    if (!done && fellBack) *fellBack = true;
+  }
+  if (!done) demosaic(d, r, out, strideFloats, threads);
+  return true;
 }
 
 ImageF demosaicFull(const MosaicImage& m, int threads, std::string* corrections) {
@@ -160,19 +185,65 @@ ImageF halfOriented(const MosaicImage& m, int threads, bool* usedGpu) {
   return rotateFlipImg(tmp, m.flip);
 }
 
+namespace {
+// binnedOriented(m, step)'s crop and orientation in one parallel pass, no intermediate copies. `h` is binnedHalf(m, step / sub): with sub > 1 the picture
+// is its every sub-th pixel in x and y (a step-k binning is every k-th block of a finer one: the same values).
+ImageF cropOrientBinned(const MosaicImage& m, const ImageF& h, int step, int sub) {
+  const int bs = m.cfa == CfaKind::XTrans ? 3 : 2;
+  const int sw = (h.width + sub - 1) / sub, sh = (h.height + sub - 1) / sub;  // binnedHalf(m, step)'s size
+  int cx = 0, cy = 0, cw = sw, ch = sh;
+  if (m.hasCrop) {
+    const int ax = m.cropX / bs / step, ay = m.cropY / bs / step, aw = std::min(m.cropW / bs / step, sw - ax), ah = std::min(m.cropH / bs / step, sh - ay);
+    if (aw > 0 && ah > 0) cx = ax, cy = ay, cw = aw, ch = ah;
+  }
+  const int flip = m.flip == 3 || m.flip == 5 || m.flip == 6 ? m.flip : 0;
+  ImageF out = (flip == 5 || flip == 6) ? ImageF(ch, cw) : ImageF(cw, ch);
+  parallelRows(ch, [&](int y) {
+    const float* src = h.row((cy + y) * sub) + std::size_t(cx) * sub * 3;
+    if (flip == 0) {
+      float* o = out.row(y);
+      if (sub == 1) std::memcpy(o, src, std::size_t(cw) * 3 * sizeof(float));
+      else
+        for (int x = 0; x < cw; ++x) std::memcpy(o + 3 * x, src + std::size_t(x) * sub * 3, 3 * sizeof(float));
+      return;
+    }
+    for (int x = 0; x < cw; ++x) {  // as rotateFlipImg
+      int dx, dy;
+      if (flip == 3) dx = cw - 1 - x, dy = ch - 1 - y;
+      else if (flip == 6) dx = ch - 1 - y, dy = x;
+      else dx = y, dy = cw - 1 - x;
+      std::memcpy(out.row(dy) + std::size_t(dx) * 3, src + std::size_t(x) * sub * 3, 3 * sizeof(float));
+    }
+  });
+  return out;
+}
+}  // namespace
+
 ImageF binnedOriented(const MosaicImage& m, int step) {
   step = std::max(step, 1);
-  ImageF h = binnedHalf(m, step);
+  return cropOrientBinned(m, binnedHalf(m, step), step, 1);
+}
+
+void binnedOrientedPair(const MosaicImage& m, int anchorStep, ImageF* preview, ImageF* anchor) {
+  anchorStep = std::max(anchorStep, 1);
+  ImageF h = binnedHalf(m, 1);
+  if (anchor) *anchor = cropOrientBinned(m, h, anchorStep, anchorStep);
+  if (!preview) return;
+  if (m.flip == 3 || m.flip == 5 || m.flip == 6) {  // a turned picture needs its own buffer
+    *preview = cropOrientBinned(m, h, 1, 1);
+    return;
+  }
+  // upright: the crop in place (rows move up and left, never onto rows not yet moved), no second picture-sized buffer
   const int bs = m.cfa == CfaKind::XTrans ? 3 : 2;
   if (m.hasCrop) {
-    const int cx = m.cropX / bs / step, cy = m.cropY / bs / step, cw = std::min(m.cropW / bs / step, h.width - cx), ch = std::min(m.cropH / bs / step, h.height - cy);
+    const int cx = m.cropX / bs, cy = m.cropY / bs, cw = std::min(m.cropW / bs, h.width - cx), ch = std::min(m.cropH / bs, h.height - cy);
     if (cw > 0 && ch > 0) {
-      ImageF c(cw, ch);
-      for (int y = 0; y < ch; ++y) std::memcpy(c.row(y), h.row(cy + y) + std::size_t(cx) * 3, std::size_t(cw) * 3 * sizeof(float));
-      h = std::move(c);
+      for (int y = 0; y < ch; ++y) std::memmove(h.data.data() + std::size_t(y) * cw * 3, h.row(cy + y) + std::size_t(cx) * 3, std::size_t(cw) * 3 * sizeof(float));
+      h.width = cw, h.height = ch;
+      h.data.resize(std::size_t(cw) * ch * 3);
     }
   }
-  return rotateFlipImg(h, m.flip);
+  *preview = std::move(h);
 }
 
 // ---- cache ---------------------------------------------------------------------------------------------------------------------

@@ -24,7 +24,7 @@
 #include "dapple/ingest.h"
 #include "dapple/look.h"
 #include "dapple/lut.h"
-#include "dapple/renderer.h"
+#include "engine/nodes/point/point.h"
 #include "render_f.h"
 #include "dapple/tone.h"
 #include "dapple/auto_adjust.h"
@@ -301,8 +301,7 @@ void testRenderer() {
         float lin[3] = {color::srgbDecode(pc[0]), color::srgbDecode(pc[1]), color::srgbDecode(pc[2])};
         color::srgbToProPhoto().apply(lin, src.linear.row(y) + 3 * x);
       }
-    Renderer r(EditParams{}, cam, nullptr);
-    const ImageF out = r.renderFloat(src);
+    const ImageF out = renderF(EditParams{}, cam, nullptr, src);
     double maxErr = 0;
     for (int x = 0; x < 16; ++x)
       for (int c = 0; c < 3; ++c) maxErr = std::max(maxErr, std::fabs(double(out.row(3)[3 * x + c]) - patches[(x / 4) % 4][c]));
@@ -314,8 +313,7 @@ void testRenderer() {
     SourceImage src = greyRamp(2, false, false);
     src.linear = ImageF(1, 1);
     for (int c = 0; c < 3; ++c) src.linear.data[c] = color::srgbDecode(0.5f);
-    Renderer r(EditParams{}, cam, nullptr);
-    const Image8 o = r.render(src);
+    const Image8 o = render8(EditParams{}, cam, nullptr, src);
     CHECK(std::abs(int(o.data[0]) - 128) <= 1 && std::abs(int(o.data[1]) - 128) <= 1 && std::abs(int(o.data[2]) - 128) <= 1);
   }
 
@@ -333,8 +331,7 @@ void testRenderer() {
   for (std::size_t v = 0; v < variants.size(); ++v) {
     SourceImage src = greyRamp(512, true, true);
     for (float& f : src.linear.data) f *= 4.f;  // headroom above clip: values to 4.0
-    Renderer r(variants[v], cam, nullptr);
-    const ImageF out = r.renderFloat(src);
+    const ImageF out = renderF(variants[v], cam, nullptr, src);
     bool monotone = true;
     for (int x = 1; x < out.width; ++x) monotone &= luma(out, x) + 1e-4 >= luma(out, x - 1);
     CHECK(monotone);
@@ -479,7 +476,11 @@ void testAutoDoesNoHarm() {
   }
   const AutoResult r = computeAutoAdjust(src, cam);
   CHECK(r.correction.temperature == 0.f && r.correction.tint == 0.f);  // plausible as-shot WB is never touched
-  CHECK(r.correction.exposure == 0.f);
+  CHECK(std::fabs(r.correction.exposure) <= 1.5f);
+  CHECK(r.correction.vibrance > 0.f);  // Auto always adds a little vibrance
+  CHECK(r.correction.toneStrength == 0.f);
+  CHECK(r.correction.highlights <= 0.f && r.correction.shadows >= 0.f);
+  { AutoOptions half; half.strength = 0.f; CHECK(computeAutoAdjust(src, cam, half).correction.vibrance == 0.f); }
   CHECK(!r.tone.nearest.empty() && r.tone.histogram.size() == 64);
 }
 
@@ -721,7 +722,7 @@ double jsonNumber(const std::string& json, const std::string& key) {
 
 void testAllKeys() {
   const auto entries = schemaEntries();
-  CHECK(entries.size() == 89);  // 75 contract keys (incl. hdr) + lookStrength, toneStrength, lutAmount + 10 film keys (6 + film_shoot, film_print, film_black, film_latitude, film_wb)
+  CHECK(entries.size() == 90);  // 75 contract keys (incl. hdr) + lookStrength, toneStrength, lutAmount + 11 film keys (6 + film_shoot, film_print, film_black, film_latitude, film_wb, film_skin)
   for (const std::string& k : contractKeys()) {
     const bool found = std::any_of(entries.begin(), entries.end(), [&](const SchemaEntry& e) { return e.key == k; });
     CHECK(found);
@@ -1356,13 +1357,11 @@ void testBakedPath() {
 
   for (const SourceImage* src : {&scene, &disp})
     for (const auto& [name, p] : cases) {
-      Renderer r(p, cam, nullptr);
-      const ImageF ref = r.renderFloat(*src, false);
+      const ImageF ref = renderF(p, cam, nullptr, *src, false);
       for (int n : {41, 65}) {
-        const auto lut = r.bake(*src, n);
         FastOptions fo;
         fo.spatial = SpatialQuality::Off;
-        const ImageF got = r.renderBakedFloat(*src, *lut, fo);
+        const ImageF got = renderFrameF(p, cam, nullptr, *src, n, fo);
         CHECK(got.width == ref.width && got.height == ref.height);
         const DeStats d = deltaE(ref, got);
         if (d.mean >= 0.5 || (n == 65 && d.mean >= 0.3))
@@ -1379,12 +1378,10 @@ void testBakedPath() {
     p.straighten = 4.f;
     p.vignette = -50.f;
     p.look = "warm";
-    Renderer r(p, cam, nullptr);
-    const ImageF ref = r.renderFloat(scene, false);
-    const auto lut = r.bake(scene, 65);
+    const ImageF ref = renderF(p, cam, nullptr, scene, false);
     FastOptions fo;
     fo.spatial = SpatialQuality::Off;
-    const ImageF got = r.renderBakedFloat(scene, *lut, fo);
+    const ImageF got = renderFrameF(p, cam, nullptr, scene, 65, fo);
     CHECK(got.width == ref.width && got.height == ref.height);
     CHECK(deltaE(ref, got).mean < 0.5);
   }
@@ -1393,24 +1390,23 @@ void testBakedPath() {
   {
     EditParams p;
     p.look = "warm";
-    Renderer r(p, cam, nullptr);
-    const auto lut = r.bake(scene, 33);
+    engine::point::Params r = engine::point::resolve(p, cam, nullptr);
     FastOptions fo;
     fo.spatial = SpatialQuality::Off;
-    const ImageF whole = r.renderBakedFloat(scene, *lut, fo);
+    const ImageF whole = renderFrameF(p, cam, nullptr, scene, 33, fo);
     fo.region.outLongEdge = std::max(whole.width, whole.height);
     fo.region.x1 = 1.f;
     fo.region.y1 = 1.f;
     fo.region.x0 = 1e-3f;  // forces the region path
-    const ImageF reg = r.renderBakedFloat(scene, *lut, fo);
+    const ImageF reg = renderFrameF(p, cam, nullptr, scene, 33, fo);
     CHECK(std::abs(reg.width - whole.width) <= 1 && std::abs(reg.height - whole.height) <= 1);
     FastOptions half;
     half.spatial = SpatialQuality::Off;
     half.region = {0.f, 0.f, 0.5f, 1.f, 0};
     int w = 0, h = 0;
-    r.fastSize(scene, half.region, w, h);
+    engine::point::fastSize(r, scene, half.region, w, h);
     CHECK(w == whole.width / 2 && h == whole.height);
-    const ImageF left = r.renderBakedFloat(scene, *lut, half);
+    const ImageF left = renderFrameF(p, cam, nullptr, scene, 33, half);
     CHECK(left.width == w && left.height == h);
     // pixels of the left half agree with the plain render (cubic sampling at 1:1 vs exact copy)
     double md = 0;

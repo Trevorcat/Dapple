@@ -4,6 +4,7 @@
 // can wait (a tap runs the decoder, a synchronous ensure may recompute) run in a background isolate; the session is passed by its native address.
 // The calls exist in every build of the library; without the runtimes or the models the status says available:false and starting a job fails.
 import 'dart:convert';
+import 'dart:io' show sleep;
 import 'dart:ffi' as ffi;
 import 'dart:isolate';
 import 'dart:typed_data';
@@ -43,6 +44,7 @@ class AiTask {
   static const depth = 4;
   static const sky = 8; // classical prior, "天空 (粗略)"
   static const tapPrepare = 16; // run the tap encoder now
+  static const pose = 32; // body landmarks of up to 4 people, main person first (job result `pose_list`)
   static const all = person | faces | depth | sky;
 }
 
@@ -107,6 +109,7 @@ class AiAvailability {
     this.depth = false,
     this.tap = false,
     this.sky = false,
+    this.pose = false,
     this.tapEngine = '',
     this.backends = '',
     this.reason = '',
@@ -114,12 +117,12 @@ class AiAvailability {
   });
   static const none = AiAvailability(reason: 'native library without AI masks');
 
-  final bool compiled, available, person, faces, depth, tap, sky;
+  final bool compiled, available, person, faces, depth, tap, sky, pose;
   final String tapEngine, backends, reason;
   final int residentBytes;
 
   /// Bit mask of the AiTask values that can run.
-  int get tasks => (person ? AiTask.person : 0) | (faces ? AiTask.faces : 0) | (depth ? AiTask.depth : 0) | (sky ? AiTask.sky : 0) | (tap ? AiTask.tapPrepare : 0);
+  int get tasks => (person ? AiTask.person : 0) | (faces ? AiTask.faces : 0) | (depth ? AiTask.depth : 0) | (sky ? AiTask.sky : 0) | (tap ? AiTask.tapPrepare : 0) | (pose ? AiTask.pose : 0);
 
   factory AiAvailability.fromJson(Map<String, Object?> j) {
     final t = j['tasks'] is Map ? Map<String, Object?>.from(j['tasks']! as Map) : const <String, Object?>{};
@@ -132,6 +135,7 @@ class AiAvailability {
       depth: b(t['depth']),
       tap: b(t['tap']),
       sky: b(t['sky']),
+      pose: b(t['pose']),
       tapEngine: '${j['tap_engine'] ?? ''}',
       backends: '${j['backends'] ?? ''}',
       reason: '${j['reason'] ?? ''}',
@@ -170,7 +174,10 @@ class AiGroup {
 /// One face of a job's `face_list` (the engine's faces meta): 1-based index (largest first), box and centre (frame-normalised), yaw in
 /// degrees, frontal, how open the mouth is (0..1), whether teeth show, iod (fraction of the long edge) and the feature planes it has.
 class AiFace {
-  const AiFace({required this.index, this.box = const [], this.yaw = 0, this.frontal = false, this.mouthOpen = 0, this.teeth = false, this.iod = 0, this.center = const [], this.planes = const []});
+  const AiFace({required this.index, this.box = const [], this.yaw = 0, this.frontal = false, this.mouthOpen = 0, this.teeth = false, this.iod = 0, this.center = const [], this.planes = const [], this.shape = const []});
+
+  /// The reshaping anchors (54 points, photo-normalised x, y pairs; empty from an older engine or cache), docs section 45.
+  final List<double> shape;
   final int index;
   final List<double> box, center;
   final double yaw, mouthOpen, iod;
@@ -189,11 +196,30 @@ class AiFace {
         iod: (j['iod'] as num?)?.toDouble() ?? 0,
         center: _nums(j['center']),
         planes: [for (final p in (j['planes'] as List? ?? const [])) '$p'],
+        shape: _nums(j['shape']),
+      );
+}
+
+/// One person of a job's `pose_list`: 1-based index (main person first), the detector's score and the 33 BlazePose landmarks as photo-normalised
+/// (x, y, visibility) triples (99 numbers; the layout of `ReshapeBody.pts`).
+class AiPose {
+  const AiPose({required this.index, this.score = 0, this.pts = const []});
+  final int index;
+  final double score;
+  final List<double> pts;
+
+  factory AiPose.fromJson(Map<String, Object?> j) => AiPose(
+        index: (j['index'] as num?)?.toInt() ?? 0,
+        score: (j['score'] as num?)?.toDouble() ?? 0,
+        pts: AiFace._nums(j['pts']),
       );
 }
 
 class AiJobResult {
-  const AiJobResult({required this.state, required this.message, required this.planes, required this.groups, required this.personFound, required this.faces, required this.skyFound, required this.totalMs, this.faceList = const []});
+  const AiJobResult({required this.state, required this.message, required this.planes, required this.groups, required this.personFound, required this.faces, required this.skyFound, required this.totalMs, this.faceList = const [], this.poseList = const []});
+
+  /// The people of the pose analysis (`pose_list`), main person first; empty when it did not run or found nobody.
+  final List<AiPose> poseList;
 
   /// The faces of the analysis (`face_list`); empty from an engine / cache that does not write it (the app then estimates the scale).
   final List<AiFace> faceList;
@@ -231,6 +257,7 @@ class AiJobResult {
       skyFound: j['sky_found'] == true,
       totalMs: (j['total_ms'] as num?)?.toDouble() ?? 0,
       faceList: [for (final f in (j['face_list'] as List? ?? const [])) if (f is Map) AiFace.fromJson(Map<String, Object?>.from(f))],
+      poseList: [for (final f in (j['pose_list'] as List? ?? const [])) if (f is Map) AiPose.fromJson(Map<String, Object?>.from(f))],
     );
   }
 }
@@ -325,6 +352,25 @@ class AiNative {
     final b = AiBindings.instanceOrNull;
     if (b?.start == null || session == 0) return -1;
     return b!.start!(ffi.Pointer.fromAddress(session), tasks, force ? 1 : 0, maxFaces);
+  }
+
+  /// Runs a job to its end on the calling (isolate) thread: for the one-shot export, which has no event loop to wait on. False on any failure or
+  /// timeout; never throws.
+  static bool runBlocking(int session, {int tasks = AiTask.person, int timeoutMs = 60000}) {
+    try {
+      final job = start(session, tasks: tasks);
+      if (job <= 0) return false;
+      final sw = Stopwatch()..start();
+      while (sw.elapsedMilliseconds < timeoutMs) {
+        final p = poll(job);
+        if (p == null) return false;
+        if (p.finished) return p.result?.personFound ?? false;
+        if (p.state == 'unknown') return false;
+        sleep(const Duration(milliseconds: 25));
+      }
+      cancel(job);
+    } catch (_) {}
+    return false;
   }
 
   static String lastError() {

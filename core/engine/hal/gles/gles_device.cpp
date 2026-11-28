@@ -308,10 +308,10 @@ class GlesDev final : public Device {
   void invalidate(BufferH, std::uint64_t off, std::uint64_t n) override;
 
   std::unique_ptr<CommandList> begin() override;
-  void pinSlot(int s) override { pinned_ = s; }
   Status submit(CommandList&, FenceH*) override;
   Status wait(FenceH, std::uint64_t timeoutNs) override;
   bool poll(FenceH) override;
+  bool nextSlotBusy() override;
   Status waitAll() override;
   void waitIdle() override { waitAll(); }
   const std::vector<PassTime>& passTimes(FenceH) const override { return noTimes_; }
@@ -356,7 +356,7 @@ class GlesDev final : public Device {
   std::atomic<bool> lost_{false};
   std::atomic<std::uint64_t> uid_{1};
   Slot slots_[kSlots];
-  int nextSlot_ = 0, pinned_ = -1;
+  int nextSlot_ = 0;
   GLuint nearest_ = 0;
   std::unordered_map<std::string, std::unique_ptr<GPipe>> pipes_;
   std::mutex pipeMu_;
@@ -939,10 +939,6 @@ std::unique_ptr<CommandList> GlesDev::begin() {
   if (lost_) return nullptr;
   int idx = nextSlot_;
   nextSlot_ = (nextSlot_ + 1) % kSlots;
-  if (idx == pinned_) {
-    idx = nextSlot_;
-    nextSlot_ = (nextSlot_ + 1) % kSlots;
-  }
   Slot& s = slots_[idx];
   if (s.submitted.load() != s.done.load()) {
     FenceH f;
@@ -1020,6 +1016,16 @@ Status GlesDev::wait(FenceH f, std::uint64_t timeoutNs) {
   if (st == Status::DeviceLost) lost_ = true;
   return st;
 }
+bool GlesDev::nextSlotBusy() {
+  if (lost_) return false;
+  Slot& s = slots_[nextSlot_];
+  if (s.submitted.load() == s.done.load()) return false;
+  FenceH f;
+  f.slot = std::uint32_t(nextSlot_);
+  f.gen = s.submitted.load();
+  return !poll(f);
+}
+
 bool GlesDev::poll(FenceH f) {
   if (!f) return true;
   Slot& s = slots_[f.slot];

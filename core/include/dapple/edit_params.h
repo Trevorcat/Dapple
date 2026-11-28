@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "dapple/local_adjust.h"
+#include "dapple/reshape.h"
 #include "dapple/modern.h"
 #include "dapple/result.h"
 
@@ -136,12 +137,18 @@ struct EditParams {
   float filmPrintEv = 0.f;
   // Automatic film exposure overrides (docs/engine/pipeline-architecture.md section 18), normalised -1..1, 0 = automatic:
   // filmShoot moves the film EV between the under / over edge of the stock's usable range, filmPrint the print / scan exposure
-  // between a dark and a light median, filmBlack the paper black (-1 matte, 0 true Dmax, +1 display black), filmLatitude the
+  // between a dark and a light median, filmBlack the paper black (-1 matte, 0 a scanned negative black just above display black, +1 display black), filmLatitude the
   // in-range fraction the stock is rescued to (0.55 .. 0.80 .. 0.98).
   float filmShoot = 0.f, filmPrint = 0.f, filmBlack = 0.f, filmLatitude = 0.f;
-  // Film white balance (胶片白平衡), 0..1: 0 = the digital white balance (the scene white reaches the film as its own reference white), 1 =
-  // the stock's own balance sees the scene's real light (degree of adaptation D = 1 - filmWb).
+  // Film white balance (胶片白平衡), -1..1: -1 = the scene light fully neutralised (the scene white reaches the film as its own reference
+  // white), 0 = half of the difference kept (default), +1 = the stock's own balance sees the scene's real light (D = 0.5 - 0.5 * filmWb).
   float filmWb = 0.f;
+  // Skin protection (JSON key "film_skin", 0 or 1; 0 = off, the engine default): with a film stock, the film's chroma gain inside the skin regions of the photo
+  // (AI person-part planes faceskin / bodyskin) is limited to 1.25x the chroma of the film's input, hue and lightness the film's (core/src/film_skin.h).
+  // Needs the planes "<filmSkinPhoto>:faceskin" / ":bodyskin" in the raster store (the app computes them with the AI person task); without them it does nothing.
+  float filmSkin = 0.f;
+  // Internal, not serialised: "ai:<photo>" of the photo (the C layer sets it from the session's photo id when filmSkin > 0 and a film stock is set; "" = none).
+  std::string filmSkinPhoto;
   // Internal, not serialised: CIE xy of the scene's as-shot illuminant (the C layer sets it from the RAW's white balance; 0 = unknown).
   float filmSceneX = 0.f, filmSceneY = 0.f;
 
@@ -154,8 +161,11 @@ struct EditParams {
   float lutAmount = 100.f;  // 0..100
 
   // Local adjustments through masks (dapple/local_adjust.h, docs/engine/pipeline-architecture.md section 40): JSON key "local".
-  // Ignored by the old Renderer (DAPPLE_ENGINE=off).
   std::vector<LocalAdjustment> local;
+
+  // Portrait reshaping (dapple/reshape.h, docs/engine/pipeline-architecture.md section 45): JSON key "reshape". A geometric warp folded
+  // into the geometry fetch.
+  ReshapeParams reshape;
 
   // Brings every value into its legal range (NaN -> default, unknown crop -> "orig", rotate to a
   // multiple of 90, unknown look -> "std"). toJson/fromJson and the renderer call it.

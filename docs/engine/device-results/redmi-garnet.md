@@ -1,5 +1,254 @@
 # Xiaomi Redmi (2312DRA50C "garnet") device results, wave 8, 2026-11-12
 
+## 2026-11-16 (59, stage 4) The film's low planes from a quarter-scale run: A7RM4 61 MP 20.0 -> 12.0 - 12.5 s, A6700 26 MP 7.5 -> 6.3 - 7.0 s (native binaries, pipeline-architecture.md section 59)
+
+Native binaries under `/data/local/tmp/dc59` (removed afterwards): `before` = HEAD e0d385c (`git archive` into `build/dc-head-src`, built in `build/dc-head-arm64`), `after` = this change (`build/dc-after-arm64`); arm64-v8a, android-29, Release, `DAPPLE_GPU=ON DAPPLE_GLES=ON`, `DAPPLE_AI=OFF` for both. Adreno 710 (Vulkan), `dapple_open_bench <raw> export out.jpg`, `DAPPLE_GPU=1`, `{"film":"kodak_portra_400","film_grain":100,"film_halation":100}`, 3 reps alternating, stage log from `logcat -d -s dapple_engine`. Serial 268a8ef9 only.
+
+| file | total before (ms) | total after (ms) | peak RSS before -> after (MiB) | MP demosaiced in the render pass before -> after |
+|---|---|---|---|---|
+| A6700 26 MP | 7486, 9111, 7537 | 6329, 6511, 7050 | 590 -> 553 | 10.9 -> 3.6 (+26.3 analysis) |
+| A7RM4 61 MP | 20004, 19751, 21552 | 12509, 12442, 12039 | 683 -> 680 | 124.2 -> 41.4 (+64.1 analysis) |
+| X-S10 26 MP | 16756, 16876, 12201 | 9018, 9809, 9640 | 585 -> 613 | 0 (cached whole) |
+| X-T50 40 MP | 25741, 17938, 17803 | 14511, 14076, 13769 | 797 -> 833 | 0 (cached whole) |
+
+X-S10 / X-T50 totals move with the CPU X-Trans demosaic of the analysis pass (3.4 or 7.8 s in the same binary); the render pass is the comparable part: X-S10 5.7 -> 3.6 - 3.8 s, X-T50 9.8 - 10.5 -> 6.7 - 7.2 s, A6700 5.7 -> 4.4 - 4.8 s, A7RM4 17.2 - 18.3 -> 10.0 - 10.4 s. Stage split of a run (after, ms): A7RM4 source windows 808 - 1160 (demosaic 370 - 479), upload 534 - 607, low planes 417 - 434 (before: film walks 3900 - 4600), record 130, submit 410 - 595, wait for the previous tile 5742 - 6297, analysis pass 1010; A6700 source windows 860 - 940, upload 290, low planes 283 - 529, wait for the tile 1380 - 1460. The new low-plane graph costs 0.3 - 0.7 s (pipelines of its first use included). Largest remaining stage: the GPU time of the tiles (film on the Adreno 710).
+
+Tile size: forced tile 1024 on the first version (cache arithmetic unchanged): A7RM4 11.8 - 12.2 s but peak 864 MB (+85 MB), A6700 5.7 s, 712 MB (+72 MB); with the cache arithmetic updated (pool 96 MB, H / 8 rows, no retained blocks) and `filmTileFor(1.3)` (1024 px at 61 MP, ~700 at 26 MP) the peaks are 680 and 553 MiB. 26 MP is 0.2 - 0.9 s slower than at 640 px (encoder tail of a larger last band), 61 MP 2 s faster.
+
+JPEG difference before -> after (one pair each, outputs identical across the 3 reps of a binary): A6700 mean 0.53 / p99 5 / max 47 codes (dE2000 mean 0.35, p99 3.2); A7RM4 0.10 / 2 / 109 (0.09, 2.2); X-S10 0.29 / 4 / 39 (0.25, 3.5); X-T50 0.62 / 5 / 81 (0.47, 3.9). Tests on the phone: `dapple_gpu_tests` 0 failures, `dapple_film_gpu_tests` ok and `tiles` 0 differing values, `export_stream.filmstream` 12 / 12 byte-identical, box means vs the CPU stream A6700 0.219 / 0.221, X-S10 0.235 / 0.239.
+
+## 2026-11-16 (59) Film stocks stream on the GPU: 26 MP 9.7 -> 7.5 s, 61 MP 23.1 -> 21.6 s, X-S10 21 - 32 -> 10 - 12 s (native binaries, pipeline-architecture.md section 59)
+
+Native binaries only, under `/data/local/tmp/fs59` (removed afterwards): `before` = HEAD 47e7a96 (`git archive` into `build/zz_arm_before_src`, built in `build/zz_arm_before`; plus the bench's film-pack line below), `after` = this change (`build/zz_arm_after`). arm64-v8a, NDK 28.2, android-29, Release, `DAPPLE_GPU=ON DAPPLE_GLES=ON`. Adreno 710 (Vulkan), `DAPPLE_GPU=1`. `dapple_open_bench <raw> export out.jpg` with `DAPPLE_BENCH_PARAMS` = `{"film":"kodak_portra_400"}` (grain 100 + halation 100 are the defaults) and `DAPPLE_FILM_DATA` (the bench now loads `dapple.dfp` from that folder). Stage lines from `logcat -s dapple_engine` (read, not cleared). No app, no install, no setting changed, no reboot; alternating before / after, 3 reps; logcat of the `before` run also holds the lines of earlier runs (identical analysis lines).
+
+### Totals (open + render + encode, ms) and peak RSS (VmHWM), 3 reps
+| file | before (CPU film stream) | after (GPU film stream) | peak RSS before -> after |
+|---|---|---|---|
+| A6700 26 MP, Portra 400 | 9661, 9733, 17601 | **7490, 7573, 7496** | 698 - 700 -> **609** MB |
+| A6700 + one radial local adjustment (exposure + saturation) | 10918, 10787, 10752 | **8578, 7724, 7777** | 700 - 701 -> **610** MB |
+| A7RM4 61 MP | 34974, 22970, 23112 | **21757, 20540, 21644** | 896 -> **704** MB |
+| X-S10 26 MP X-Trans | 21142, 25615, 32034 | **11520, 10178, 12055** | 743 - 745 -> **603 - 604** MB |
+
+The `before` figures spread (17.6 s once for the A6700, 32 s for the X-S10: the analysis pass alone took 7.8 s in that run, 2.6 s after) because the CPU stream is the part that slows down when the phone warms; the `after` figures do not. The exports of one binary are byte-identical to each other (one md5 per file and binary in all 24 runs). Stage-log footprint (+ over the start): A6700 683 -> 595 MB (+494 -> +403), A7RM4 874 -> 688 (+610 -> +421), X-S10 727 -> 589 (+537 -> +398).
+
+### Executor per tile, fallbacks, megapixels demosaiced (after)
+Every run: GPU on every tile (A6700 117 tiles of 640, A7RM4 247, X-S10 117), no fallback, no declined export (before: CPU stream, 17 / 25 bands). Demosaiced: A6700 26.3 MP in the analysis pass + 10.9 in the render pass (cache 256 MB = 3584 of 4168 rows) = 37.2 MP; A7RM4 64.1 + 124.2 = 188.3 MP (cache 224 MB = 2048 of 6376 rows: each of the three walks / the tile pass demosaics the other 68 %); X-S10 26.0 + 0 (the 298 MB cache holds the whole X-Trans picture). Row cache copies are the second cost of a pass (A6700 1.45 s, A7RM4 1.7 s).
+
+### Stage split of one run each (ms; the terms add up to the total)
+| | A6700 before | A6700 after | A6700 + radial after | A7RM4 before | A7RM4 after | X-S10 before | X-S10 after |
+|---|---|---|---|---|---|---|---|
+| analysis pass | 524 | 539 | 534 | in the next row (not in the HEAD log) | 919 | 7809 | 2610 |
+| film match, tables, other before the render pass | 1137 | 1200 | 1234 | 2025 (with the analysis) | 1139 | 2810 | 2652 |
+| CPU film stream (bands) | 7798 | - | - | 20593 | - | 20903 | - |
+| GPU render pass | - | 5719 | 5906 | - | 16900 | - | 4991 |
+|   source windows (demosaic) | | 1607 (155) | 1608 (146) | | 2971 (1296) | | 1528 (0) |
+|   upload | | 324 | 317 | | 1059 | | 245 |
+|   film walks (the low planes) | | 1216 | 1299 | | 3944 | | 996 |
+|   record + submit | | 391 | 416 | | 757 | | 370 |
+|   wait for the previous tile (device time) | | 1307 | 1365 | | 6137 | | 1111 |
+|   sink (RGBA -> RGB pack, hand-off) | | 798 | 825 | | 1938 | | 652 |
+|   turn + other | | 75 | 75 | | 93 | | 89 |
+| encoder finish + file write + other | 101 | 31 | 33 | 160 | 103 | 256 | 42 |
+| **total (without the 50 - 60 ms session open)** | 9559 | **7489** | **7707** | 22778 | **19061** | 31777 | **10295** |
+
+### JPEG difference before (CPU film) -> after (GPU film), one run each
+| | mean / p99 / max abs code | 4 x 4 box mean (budget 0.3) | dE2000 mean / p99 / max (every second row) |
+|---|---|---|---|
+| A6700 | 0.95 / 6 / 54 | 0.215 | 0.58 / 3.65 / 17.8 |
+| A6700 + radial | 0.97 / 6 / 61 | 0.220 | 0.59 / 3.64 / 15.7 |
+| A7RM4 | 0.71 / 5 / 115 | 0.188 | 0.60 / 4.63 / 38.3 |
+| X-S10 | 1.04 / 6 / 39 | 0.235 | 0.86 / 4.83 / 17.0 |
+
+The difference is the film GPU / CPU parity (per-pixel grain, RGBA16F planes), as in section 42.6; no file is slower on the GPU stream than on the CPU stream.
+
+### Tests on the phone
+`dapple_gpu_tests`: PASSED (0 failures; Adreno 710, Vulkan). `dapple_film_gpu_tests`: ok (all cases); `dapple_film_gpu_tests tiles`: 0 differing values for every tile size (256 / 512 / 1024) of every case, including the 9504 x 611 DIR case. `dapple_export_stream_tests filmstream` (A6700 and X-S10; `DAPPLE_TEST_ROOT` = the pushed folder; the log checks are skipped on Android, the files are compared): passed (0 failures): streamed GPU film export == whole-frame GPU film export byte for byte in 12 of 12 cases (Portra + grain + halation, Vision 3, Display P3, long edge 2048, crop + straighten, radial local); against the CPU film stream the 4 x 4 box mean is 0.215 / 0.218 (A6700 Portra / Vision 3) and 0.235 / 0.239 (X-S10); film + local detail ops: the stream equals the CPU stream (mean 0.000, the GPU declines it: `FilmTiledLocal`); peak footprint above the start of the stream: GPU 298 / 302 MB (A6700), 238 / 291 MB (X-S10) against CPU 548 / 543 and 575 / 576 MB. `dapple_open_bench` got `DAPPLE_FILM_DATA` (loads `dapple.dfp`), `dapple_export_stream_tests` got `DAPPLE_TEST_ROOT`, for running them from a pushed folder.
+
+### Largest remaining stage (61 MP, 19.1 s)
+The GPU wait of the tiles (6.1 s: the film's own work on the Adreno 710), then the walks (3.9 s: three passes over 61 MP of source, each window its own turn), the source windows (3.0 s: 1.3 s demosaic, 1.7 s copies out of the cache), the sink pack (1.9 s) and the upload (1.1 s). Not measured: Adreno 640 (Note10+), GLES, the app, thermal state.
+
+## 2026-11-16 (58) 61 MP streamed export 4.6 - 4.9 s -> 2.9 - 3.0 s: stage split, vectorised Bayer demosaic (native binaries, pipeline-architecture.md section 58)
+
+Native binaries only, under `/data/local/tmp/strm` (removed afterwards): `before` = HEAD e936f88 (`build/stream-before-arm64`), `after` = this change (`build/stream-after-arm64`, built with the other engineer's working-tree edits to `core/engine/nodes/point` / `host_tables.cpp` / `engine_session.h`, which HEAD does not have). arm64-v8a, NDK 28.2, android-29, Release, `DAPPLE_GPU=ON DAPPLE_GLES=ON`; `DAPPLE_GPU=1`, GPU probe as the app (`DAPPLE_BENCH_PROBE`), the demosaic verdict is CPU on this phone in both (frame GPU 172 ms vs CPU 45 ms). `dapple_open_bench <raw> export out.jpg` (editor session, then `dapple_export_intent` + FULL session + `dapple_session_export_jpeg`, quality 92), `adb logcat -s dapple_engine` for the stage lines, peak RSS from `VmHWM`. Battery Saver off, no reboot, no app. Samples: `build/rawsamples/Sony/ILCE-7RM4/DSC00396.ARW` (61 MP, streams: whole-frame peak 1542 MB > budget 1536 MB), `ILCE-6700/DSC00002.ARW` (26 MP, whole frame). The first run after a push is slower (15.9 s once on the 61 MP file: probe and cold caches) and is not in the tables.
+
+### 61 MP, GPU stream path, ms (3 reps, alternating before / after)
+| | before | after |
+|---|---|---|
+| total (open + render + encode) | 4994, 4876, 4890 (two earlier batches 4625 - 5103) | **2934, 3030, 2933** (earlier batches, before the last changes: 2940 - 3217) |
+| peak RSS (VmHWM) / stage-log footprint | 597.7 - 598.0 MB / 584 MB | **581.5 - 581.6 MB** / **568 MB** |
+| export JPEG md5 | `36863d66c9fbdbaa7841199a74af6e94` in all 9 runs | the same, all 9 runs |
+
+Stage split of one run, before (HEAD + the timers only, single instrumented run, 5116 ms; the HEAD binary itself logs only the analysis pass (1401 - 1449, demosaic 782 - 819) and the cumulative demosaic (1395 - 1443)) and after (final binary, rep 1, 2890 ms in the export + 44 ms opening the session = 2934):
+| stage | before | after |
+|---|---|---|
+| analysis pass | 1606 | **885** |
+|   window reads: demosaic (61.0 / 64.1 MP) | 855 | 473 |
+|   window reads: band copies | 47 | 38 |
+|   row cache copies | 429 | 132 |
+|   shadow samples / reductions / other | 22 / 240 / 13 | 20 / 210 / 12 |
+| render pass (GPU, 247 tiles) | 3302 | **1857** |
+|   source windows: demosaic (41.4 MP, 4328 rows once) | 705 | 320 |
+|   source windows: copies out of the cache / rolling band | 348 | 306 |
+|   upload (host copy into staging, convert submit, device wait) | 1339 | 374 (326, 39, 0) |
+|   record + submit | 103 | 59 |
+|   wait for the previous tile (device time not hidden) | in the upload | 371 |
+|   sink: RGBA -> RGB pack / encoder hand-off | 442 / 317 | 300 / 81 |
+|   other (turn, bookkeeping) | 47 | 47 |
+| encoder finish (last strip + assembly) | 164 | 105 |
+| file write | 15 | 11 |
+| other | 9 | 8 |
+| **export total** | **5116** (HEAD binary 4575 - 4951) | **2890** |
+The stages add up to the totals (885 + 1857 + 22 = 2764 render; + 105 + 11 + 9 = 2890; within 1 %).
+
+### Demosaic alone (`dapple_demosaic_tests speed`, synthetic 24 MP Bayer, ms)
+| | before | after |
+|---|---|---|
+| 1 thread | 826 | **252** (scalar node with the new window scaling 623; `bayer_vec`: 254 vs 623) |
+| 6 threads | 180 | **107** (bound by writing the 288 MB output) |
+| 812 x 812 windows, 6 threads | 33.7 ns / px | **20.8 ns / px** |
+
+### 26 MP A6700 (whole-frame path), ms (3 reps)
+| | before | after |
+|---|---|---|
+| total | 2132, 2066, 2079 (earlier batches 1864 - 2086) | **1856, 1817, 1860** |
+| full open (decode + demosaic) | 407 - 413 | **331 - 352** |
+| render / encode+write (one log line) | 1133 / 343 | 1104 / 367 |
+| peak RSS | 691.2 - 692.8 MB | 691.4 - 693.4 MB (the same within the spread; the binary also carries the other engineer's working-tree edits) |
+| md5 | `0bcb265c1c42a5fe14c504eecaab1749` | the same |
+
+`dapple_demosaic_tests bayer_vec flat pair edges tiles threads` on the phone (two Bayer sample files in the working directory): pass, the vectorised node equals the scalar one bit for bit (also on arm64, where clang fuses multiply-adds within an expression). Not measured: GLES, the app, the Note10+ (the 6.1 s of the owner's phone), thermal state.
+
+## 2026-11-16 (55) X-Trans on one node, first drag frame, bounded cache (native binaries, pipeline-architecture.md section 55)
+
+Native binaries only, under `/data/local/tmp/xtp` (removed afterwards): `before` = HEAD b95e771, `after` = this change, arm64 release builds in `build/xtp-before-arm64` / `build/xtp-after-arm64`. Battery Saver off (`low_power` 0, unchanged), no reboot, no app. Files: public samples `Fujifilm-X-S10-lossless-compressed.RAF` (26 MP), X-T50 `DSCF0118.RAF` (40 MP), A6700 `DSC00002.ARW` (drags), pack `build/film/dapple_new.dfp`.
+
+### X-Trans export (`dapple_open_bench <raw> export`, editor session first, then the full open + export; ms)
+| | X-S10 before | X-S10 after | X-T50 before | X-T50 after |
+|---|---|---|---|---|
+| default (verdict cached) | 3500 (open 2181 + render/encode 1283), CPU/GPU row split | **2885** (open 1422, render/encode 1432; the same CPU node as the 2430 below) | 4951 (3094 + 1813) | **4061 - 4135** (2139 - 2145 + 1877 - 1945) |
+| CPU node forced | 4251 (2660 + 1561) | 2430 (1423 + 973) | 5663 (4126 + 1494) | 3690 (2141 + 1504) |
+| GPU node forced | 4211 (2862 + 1315) | 6135 (2862 + 3152) / 4962 | 5891 (4201 + 1646) | 6072 (4375 + 1662) |
+| first default export of a fresh cache (probe measured) | | 5324 | | |
+
+Demosaic alone (`dapple_demosaic_eval --no-ref --gpu 512 --no-readback`, all cores, ms): X-S10 CPU 2651 -> **1369** (1347 - 1451), GPU 2304 - 2323 -> 2408 - 2424 (the GPU of this phone is bimodal: single runs of 2.2 - 3.6 s for the same binary); X-T50 CPU 4038 -> **2065**. Verdict (fresh probe, after): frame GPU 300 vs CPU 185 ms: CPU. The encode spread on this phone (render + encode 973 - 3152 ms for the same file) is not new (section (b) below).
+Pixels: CPU-node export JPEG md5 before = after (`e87946e0...`, `9e076c4f...`), default after = CPU before, two default runs identical. `dapple_demosaic_tests gpu_parity gpu_tiles tiles threads` (Vulkan, Adreno 710): X-Trans GPU vs CPU fp32 max abs 5.4e-07, RGBA16F mean dE2000 0.016, tiles 0 differing values.
+
+### First frame of a drag, table time over a session (as on the Note10+)
+| | before | after |
+|---|---|---|
+| 60 drags, 0.3 s pauses: first frame median / max, other frames median | 57.3 / 67.8, 48.1 | **44.6 / 53.2, 46.2** |
+| same 1200 frames: table ms median per 12 drags | 13.1 12.8 13.3 13.8 14.1 | **11.9 12.3 12.0 12.5 12.3** |
+
+### Not measured
+The app (no install); GLES; the X-Trans stage lines (logcat not read); thermal state not logged (no change in the run-to-run spread).
+
+## 2026-11-16 (b) drag under export, film drag spikes, frame split (pipeline-architecture.md section 54)
+
+Native binaries only (arm64-v8a, NDK 28.2, android-29, Release, `DAPPLE_GPU=ON DAPPLE_GLES=ON`), `DAPPLE_GPU=1`, GPU probe as the app (`DAPPLE_BENCH_PROBE`), Vulkan (Adreno 710). "before" = HEAD d3b977b (`build/stall-before-arm64`, built before any engine edit, with the new bench modes), "after" = the working tree. Public samples: A7R IV `DSC00396.ARW` (61 MP), A6700 `DSC00002.ARW`. 27.6 - 28.9 C at the starts.
+
+**Drag during the 61 MP export** (`dapple_open_bench <raw> dragexport out.jpg 3`: editor session PREVIEW 2048, interactive 360 px light-pad frames with the analysis every 4 ms; per rep 150 idle frames, then the app's export (`dapple_export_intent` + FULL session + `dapple_session_export_jpeg`, streamed GPU tiles) on a thread with drag frames until it ends; wall ms of the C API call):
+| | frames under export | median | p95 | max | > 100 ms | export ms |
+|---|---|---|---|---|---|---|
+| before | 1641 (3 reps) | 6.8 - 7.4 | 27.0 - 30.0 | **138.2** | 17 (4 / 7 / 6), every ~0.6 s in the tile phase | 10399 / 9082 / 9560 |
+| after | 1758 (3 reps) | 6.6 - 7.4 | 22.9 - 23.9 | **37.9** | 0 | 8712 / 8635 / 8824 |
+After, with `DAPPLE_GPU_TURNLOG=40`: no export-tile turn over 40 ms (one background whole frame 308 ms and one interactive 91 ms, both the session's first frames before the drag). `dapple_gpu_engine_tests concurrency` on the phone: interactive frame alone 6.9 ms, tile 4.7 ms; under a tiled export max 15.8 ms; under a streamed export with 120 ms band reads max 16.9 ms; stress 0 differing results.
+
+**Film drag spikes** (`DAPPLE_BENCH_REPS=10 DAPPLE_BENCH_PAUSE_MS=1500 dapple_drag_bench DSC00002.ARW dapple.dfp 360 50 'pads (film)'`: kodak_portra_400, interaction flag set per swipe as the app does, 10 swipes out and back per pad with a 1.5 s pause, 5 pads = 2500 frames; frames over 100 ms wall):
+| | exposure | light pad x | tone | wb | colour pad | all | max |
+|---|---|---|---|---|---|---|---|
+| before | 6 | 22 | 11 | 3 | 1 | **43 / 2500 (1.7 %)** | 865 ms |
+| after | 0 | 0 | 0 | 0 | 0 | **0 / 2500** (two runs) | 42.6 ms |
+Where the time went (instrumented build, removed): the engine's frame (lock, match, tables, GPU) took 10 - 20 ms; the rest was the wait for the frame pool's submit lock in the frame's last parallel job (`applyFrameHistogram`): 100 - 2300 ms, on the first 1 - 6 frames after each pause, behind the median seeding renders.
+Exit of the drag bench: after the seeding fix the bench aborted at exit in 2 of 2 short runs (`FORTIFY: pthread_mutex_lock called on a destroyed mutex`, two background threads, addresses 64 bytes apart = the film table caches); with the caches leaked 0 of 3 (and 0 in the 2500-frame run).
+Not verified here: the Note10+ (Adreno 640) and the app; the frame split fields were read by the bench (2500 of 2500 frames reported `timing`), the app's controller only in unit tests.
+
+## 2026-11-16 open and export time (pipeline-architecture.md section 53)
+
+Native binaries only (arm64-v8a, NDK 28.2, android-29, Release, `DAPPLE_GPU=ON DAPPLE_GLES=ON`): "before" built from an exported copy of e26ef6b (`build/ofx-before-arm64`, unpatched LibRaw), "after" from the working tree (`build/ofx-arm64`); `dapple_open_bench` (the same source in both: preview open 2048 + first frame 1600 px, then the app's export: `dapple_export_intent` + FULL open + `dapple_session_export_jpeg` q92, VmHWM), `DAPPLE_GPU=1`, Vulkan, verdict cache dir, another RAF opened and rendered first (pipelines built, as in the app after the first photo). Pushed to `/data/local/tmp/ofx`, removed afterwards. Phone: screen off (no key sent), thermal status 0 (28 C), no settings changed, no taskset. The clock state of this phone changes between runs (the same unpack took 155 or 620 ms; libomp reported some of cores 4 - 7 as unavailable at times: parked, inferred): before and after runs interleaved file by file, medians [min - max] of 5 (open) / 3 (export) runs. Raw logs `build/ofx/logs/{before,after}_{cp,ce,pg}*`.
+
+### Open (ms; first frame = `render_frame` 1600 px after the open)
+| step | A6700 ARW 26 MP (ARW 2.3) | A7RM4 ARW 61 MP (ARW 2.3) | X-S10 RAF 26 MP (lossless compressed) |
+|---|---|---|---|
+| **tap to first frame** | 1682 [915 - 1740] -> **535** [528 - 605] | 3341 [1554 - 3378] -> **838** [817 - 1102] | 1994 [1221 - 2164] -> **1052** [1004 - 1061] |
+| session open | 1470 -> 337 | 3134 -> 626 | 1801 -> 878 |
+| of which unpack | 619 [155 - 623] -> 102 [98 - 194] | 1429 [345 - 1449] -> 182 [177 - 359] | 1198 [726 - 1346] -> 666 [655 - 698] |
+| mosaic copy | 75 -> 20 | 168 -> 43 | 73 -> 22 |
+| block reduction (after: one binning, preview + anchor picture) | 340 -> 91 | 790 -> 199 | 196 -> 72 |
+| anchor (after: overlapped, time waited for it) | 193 -> 24 | 369 -> 55 | 146 -> 24 |
+| first frame (tables / upload) | 216 (25 / 69) -> 197 (20 / 69) | 205 -> 203 | 198 -> 176 |
+| peak RSS (MB) | 375 -> 365 | 639 -> 560 | 287 -> 311 |
+
+### Export, no film (ms)
+| step | A6700 (whole frame, CPU node) | A7RM4 (streamed: 1542 MB predicted vs 1536 ceiling) | X-S10 (whole frame, GPU node) |
+|---|---|---|---|
+| **export total** | 2710 [2572 - 2746] -> **1848** [1810 - 1959] | 11019 [10932 - 11021] -> **4853** [4694 - 5061] | 4436 [4369 - 4682] -> **3663** [3468 - 3829] |
+| FULL open | 772 -> 416 (demosaic 457 -> 352) | 149 -> 49 | 3045 -> 2356 (demosaic 2805 -> 2279: GPU rows 742 of every 1024 + CPU node, 4 threads) |
+| render / encode | 1285 / 649 -> 1112 / 285 | analysis pass 2199 -> 1424; demosaic of the render's windows 6453 -> 616 | 922 / 437 -> 1072 / 220 |
+| peak RSS (MB) | 680 -> 681 (run-to-run 679 - 681) | 638 -> 579 | 661 -> 658 |
+
+The X-S10 whole-frame render is bimodal on this phone (about 1.0 s or 2.95 s; 2 of 3 runs at 2.95 s in one series, also with `DAPPLE_DEMOSAIC_SHARE=off`): not caused by these changes; the series above had none. The encode was lower in every after-run (437 - 671 -> 188 - 310 ms); its code did not change, the cause is not isolated.
+
+Equality on the phone: CPU executor (`DAPPLE_GPU=0`), first frame and export JPEG of all three files byte-identical before / after. `dapple_demosaic_tests pair tiles threads gpu_share gpu_tiles` (Vulkan, Adreno 710) and `dapple_export_stream_tests rowwalk`: pass. Not run here: GLES, the app, the Note10+ (Adreno 640).
+
+## 2026-11-15 baseline after the planner rewrite
+
+Native binaries only, built from a clean worktree of bb1cf0f (arm64-v8a, NDK 28.2, android-29, Release, `DAPPLE_GPU=ON DAPPLE_GLES=ON`, `dapple_stage_bench`, `dapple_drag_bench`, `dapple_gpu_tests`, `libdapple.so`), pushed to `/data/local/tmp/perf1115` and removed afterwards. Method:
+* `dapple_stage_bench <raw> out.jpg` with `DAPPLE_GPU=1 DAPPLE_BENCH_ORDER=warmup` (the app's decode stages through the C API; engine stage lines read from `logcat -s dapple_engine dapple_demosaic`), 3 reps each of the same three public CC0 files as the Note10+ (A6700 ARW 26 MP, A7RM4 ARW 61 MP, X-S10 RAF 26 MP X-Trans).
+* `dapple_drag_bench a6700.ARW dapple.dfp <le> <frames>` with `DAPPLE_GPU=1 DAPPLE_BENCH_SETTLE_MS=1500` (C API session path, host readback; 1080 px long edge = the app's top interactive tier, 480 px = the lower tier); `dapple_gpu_tests` (full) and `--film-timing 24mp` with `DAPPLE_FILM_DATA`. No `taskset`.
+* State: Android 16, Battery Saver off (`low_power` 0), 100 % on USB, thermal status 0 before and after, keyguard showing (screen locked, `KEYCODE_WAKEUP` sent once before the drag bench; nothing else touched), 120 Hz panel. No settings changed. Vulkan only (the GLES path was not run). Raw logs `build/perf-20261115/redmi_*`.
+
+### B1 Decode stages (ms, three reps, `dapple_stage_bench`)
+| step | X-S10 RAF (26 MP X-Trans) | A6700 ARW (26 MP) | A7RM4 ARW (61 MP) |
+|---|---|---|---|
+| open preview 2048 (total) | 983 / 877 / 872 | 507 / 510 / 463 | 1095 / 1026 / 1044 |
+| of which unpack / preview mosaic / block reduction / anchor | 630-685 / 688-775 / 69-119 / 44-55 | 152-155 / 207-223 / 144-161 / 69-78 | 320-331 / 426-454 / 353-373 / 146-165 |
+| detail (preview 4096) | 1312 / 1262 / 1847 (half-res reconstruction 1221-1737) | 244 / 249 / 232 | 526 / 495 / 458 |
+| warm-up region 256x256 | 2855 / 2880 / 5218 | 1189 / 1169 / 1165 | 1176 / 1165 / 1153 |
+| first 1:1 region 1604x3382 / pan | 682 / 671 (r1); 725 / 718 (r3) | 141 / 138; 123 / 114 | 133 / 135; 124 / 113 |
+| export: full open | 2636 / 2626 / 2946 | 580 / 580 / 599 | 835 / 822 / 837 |
+| export: render + encode (`export_jpeg` whole frame, bench has no stream budget) | 1737 / 1664 / **5211** (render 1459 / 1419 / 4715) | 1703 / 2218 / 1858 | 2652 / 2462 / 3225 |
+| `session_open` footprint peak at export | 622 MB | 640 MB | 1168 MB |
+
+Demosaic verdicts (the engine's own GPU-vs-CPU probe): Bayer frame CPU 50-53 ms vs GPU 160-171 ms, region CPU 12-21 vs GPU 40-47 (CPU wins, so Bayer demosaic and preview stay on CPU); X-Trans frame GPU 283-289 vs CPU 587-1776 ms, region GPU 63-67 vs CPU 189-353 (GPU). The X-Trans CPU numbers moved 3x between reps (587 / 645 / 1776): clock state of the phone (screen locked); the third X-S10 rep is slow everywhere (detail 1847, region 5218, render 4715).
+
+### B2 Interactive and film frames (`dapple_drag_bench`, A6700, film pack, median ms of 20 / 30 frames; first / max in brackets where large)
+| case | 1080 px | 480 px |
+|---|---|---|
+| still | 46.0 | 11.5 |
+| exposure (film on) | 65.4 | 18.6 |
+| film strength | 53.4 (max 128) | 15.9 (max 80) |
+| film shoot (exposure type) | 34.9 | 17.4 |
+| film print | 56.9 | 26.1 |
+| film black | 54.4 | 19.6 |
+| film latitude | 45.1 | 23.9 |
+| film wb | 57.1 | 32.8 |
+| film warmth | 81.0 | 24.6 |
+| film tint | 72.7 | 25.5 |
+| film exp | 79.2 | 22.5 |
+| film grain | 33.4 (first 176) | 18.8 (first 103) |
+
+Against a 120 Hz budget (8.3 ms) every 1080 px case misses, at 480 px the median is 11-33 ms; first grain frame is a cold pipeline (176 / 103 ms). Same ballpark as the 2026-11-12 wave 8 tables (480 px: strength 9.7, film_exp 15.9; here 15.9 and 22.5; the wave 8 frames were measured on a hot clock, these include the locked-screen low clock).
+
+### B3 `dapple_gpu_tests` (Vulkan, Adreno 710, `deviceKey 5143:7010000:80267063`, 65 s)
+* Self-test ok (`point+geometry mean dE 0.040 p99 0.75`, `spatial 0.076 / 0.86`), per-stage parity tables, tiled seam tests (tile 128..2048, 0 differing pixels, 4000x2667 streamed 537-1588 ms per case), steady state (frame 11: 17 passes, 72.1 ms wall, pool 496.6 MB), 24 MP film timing below.
+* **FAILED (6 failures), a regression:** `vkCreateComputePipelines film_src|0=2|4=0|16=16|17=16|18=256|19=256 failed (VkResult -13)` (also `0=1`) in "film + geometry + vignette", "film strength 30 + geometry + vignette + NR/sharpen" (640x448 and 1536x1024: `render failed`) and in the tiled film seam tests ("film strength 55 + curves + LUT + straighten/crop", "film strength 80 + rot90 + downscale 900": `whole != nullptr`). `--quick` fails 4 of the same. The pre-rewrite binary (`build/gles640-arm64/bin/dapple_gpu_tests`, 2026-11-14 17:09, pushed temporarily) on the same phone: **full run PASSED (0 failures), `--quick` PASSED**. On the Note10+ app the same pipeline fails (`film_src`, and `local_film_in` for 局部 + film), see note10plus.md: the engine falls back to CPU for those frames (`reason=transient GPU failure: recording failed: vkCreateComputePipelines ...`). Cause in code: not located (no source read); the specialization values 16/16/256/256 are the workgroup / reduce sizes the planner passes (`api vulkan workgroup 16x16 (reduce 256)`), so the new pipeline-key path for the film source gather is the suspect (inferred).
+* C API hook table (`render_frame interactive 1000 px mean 1.19 p99 9.2 max 30`) is identical in the old and the new binary (same digits), so not a regression of this change (the test compares different frame setups).
+
+### B4 24 MP film export, tiled GPU vs CPU (`--film-timing 24mp`, 6000x4000, ms)
+| case | CPU export | GPU tiled export (first) | pool kept |
+|---|---|---|---|
+| film strength 100 | 8623 | 4911 (7399) | 512 MB |
+| film strength 60 | 9312 | 5083 (5639) | 512 MB |
+| film + curves + look LUT | 3936 | 4722 (5297) | 512 MB |
+| film strength 60 + curves + LUT | 6502 | 4980 (5618) | 512 MB |
+
+1600 px final film frame: CPU 514-634 ms, GPU 204-207 ms (x2.5-3.1). The GPU film export is slower than the CPU for "film + curves + LUT" (x0.8). Non-film tiled 24 MP / 60 MP export bench and Vulkan vs GLES comparison: not run (no binary for it in this build set; GLES not exercised).
+
+### B5 Not measured / cleanup
+Not measured: GLES, 60 MP tiled export on a synthetic frame (stage bench exports the real A7RM4 whole-frame: 2.5-3.2 s render+encode plus 0.8 s open), per-pass GPU profile (`DAPPLE_GPU_PROFILE` not set). Cleanup: `/data/local/tmp/perf1115` (binaries, `old/`, `dapple.dfp`, three RAWs, `out.jpg`) removed with `rm -rf`; no props were set on this phone; the worktree `build/perf-wt` was removed (it had a real `tools/` folder, no junction); the arm64 build tree `build/perf-wt-arm64` is kept.
+
+---
+
 Native only. The app could not be installed: `adb install -r` fails with `INSTALL_FAILED_USER_RESTRICTED: Install canceled by user` (MIUI `AdbInstallActivity` of `com.miui.securitycenter` waits for a tap on the phone; the screenshot of the prompt is black, a secure window). No setting was changed and no input was injected. Nothing was installed, so **no in-app number (logcat `dapple_view`, cadence, first photo, rotation, background/return, 30 s app session) exists**. The APK built from this tree is `build/redmi/app-w8-arm64.apk` (not installed).
 
 ## 1. Device facts (getprop / dumpsys)
@@ -440,3 +689,30 @@ Paced like a 120 Hz display (`DAPPLE_BENCH_PERIOD_MS=8.33`, final defaults, 3 re
 **Not done.** A second, lower-priority queue (VK_EXT_global_priority, EGL_IMG_context_priority): not built; with units the remaining wait is at most one or two 1.5 ms units, while the dominant first-frame costs (wake-up, low clock) are not queueing, so no priority changes them. Ending the window early once the clock is up: not done (bounded by time). In-app measurement: not done; `app/` is unchanged (it already calls the hint on pointer-down with 80 ms and the prepare form once per photo). The screen was woken once with `input keyevent KEYCODE_WAKEUP` (no setting changed); results are given for both device states seen.
 
 Tests: `engine.gpu_keepwarm` (+ `_swiftshader`, `tests/engine/gpu/keep_warm_tests.cpp`): frames inside a window bit-identical to the reference, units queued behind real frames, hold window ~250 ms, nothing submitted while a real frame is pending, `DAPPLE_HINT_MODE=off`; passes on the desktop (RTX 4060 Ti, SwiftShader) and on the Redmi (Adreno 710). Desktop `build/hint-desk`: GPU / engine / exec / film / demosaic ctest (109, then 21 after the last change) passed, `dapple_golden selfcheck` OK (0 differences).
+
+# 2026-11-15 night: CPU table bake of the pad drags
+
+Native binaries only (arm64-v8a, NDK 28.2, android-29, Release, own tree `build/bake-arm64`), `/data/local/tmp/bakeperf`, removed afterwards; no props or settings changed. `dapple_drag_bench <a6700.ARW> dapple.dfp 360 24 pads` (new mode: the app's pad drags, `INTERACTIVE | ANALYSIS`, lattice 57, tone strength 60, `dapple_set_interaction(1)` during the drag as the app does, `DAPPLE_BENCH_ADPF=16`), Vulkan (`DAPPLE_GPU=1`), `DAPPLE_FRAME_PROFILE=1` (the `dapple_engine` line now carries `tables_ms lat / pre / tone / ov / an / asm`). Before = the same bench executable on the HEAD 02495b4 `libdapple.so`; medians of 22 frames (frame CPU = `cpu_ms`, the frame thread's whole frame; tables = its table stage).
+
+| drag (parameters per frame) | before frame / tables ms | after frame / tables ms | where the before table time went | after |
+|---|---|---|---|---|
+| exposure | 11.6 / 6.3 | 4.4 / 2.9 | analysis 4.9, tone 0.6, bake copy 0.9; exec 5.2 of which lattice re-upload 3.8 | analysis 2.5, tone 0.4, copy 0; exec 1.5, upload 0.5 |
+| light pad x (exposure, highlights, shadows) | 12.0 / 6.7 | 4.6 / 2.8 | analysis 5.0, tone 0.7, copy 0.9 | analysis 2.4, tone 0.4 |
+| tone (contrast) | 14.3 / 7.4 | 4.9 / 3.1 | analysis 5.6, tone 0.6, copy 1.1 | analysis 2.6, tone 0.4 |
+| white balance (temp) | 15.6 / 8.0 | 5.3 / 3.4 | analysis 6.0, tone 0.7, copy 1.2 | analysis 2.9, tone 0.4 |
+| colour pad (temp, vibrance, saturation) | 39.2 / 33.2 | 21.0 / 15.0 | lattice 57^3 22.7 (11-31 between runs), overflow 4.6, analysis 4.6 | lattice 11.0, overflow 2.3, analysis 1.4, tone 0.2; upload 4.0 |
+| exposure, film on | 19.8 / 14.8 | 12.1 / 7.4 | exact analysis render 12.9 | 6.9 |
+| light pad x, film | 24.8 / 18.0 | 13.3 / 8.2 | 15.2 | 7.8 |
+| tone, film | 21.9 / 15.7 | 14.2 / 8.8 | 14.6 | 7.4 |
+| white balance, film | 23.1 / 17.4 | 14.1 / 8.5 | 15.0 | 7.9 |
+| colour pad, film | 23.4 / 17.4 | 13.5 / 8.1 | 15.4 | 7.7 |
+
+What changed (all exact; golden corpus 163 frames unchanged): (1) the colour lattice is shared by every bake of its colour stage (`BakedLut::rgb` is a `shared_ptr` to the cached lattice, no 2.2 MB copy per tone change); (2) the GPU keeps the lattice + overflow lattice per colour stage (`DeviceLattice`, keyed by `BakedLut::latticeKey`) and uploads only the 30 KB tone table per bake (`kDeviceToneSlot`) instead of 3.6 MB + a fence wait on every tone / exposure / white-balance frame; (3) the fast tonal analysis counts its histogram in the same parallel pass that runs the proxy through the lattice (per-block integer counts, the same counts as before) instead of storing the proxy and encoding 44k pixels on one core; the exact analysis histogram is counted in four parallel blocks; the tone table is filled in parallel (entries are independent); (4) `ThreadPool::WarmScope` around a frame's table stage wakes the pool workers when the frame starts and keeps them spinning between the table jobs (at most 2 ms idle, yielding the cpu past the normal 60 us spin, so a ready thread is not kept off it): on this phone a worker woken from an idle core started milliseconds late and every short job waited for it (`DAPPLE_SPIN_US=1000` showed the same: analysis 7.2 -> 2.8 ms). Without the yield the desktop (28 threads, 27 spinning workers) lost 6 ms in film frames; with it the desktop is unchanged by the scope. Two runs each; the after column is the first run of the final build (the second: within 0.6 ms except its first case, exposure 7.4 / 5.6 warming up).
+
+Variance: the lattice bake alternated between ~11 and ~31 ms between runs of the same binary (both before and after; clock / core state, not the code). The exact analysis of film frames (a 256 px exact render through a new `EngineSession`) is 7-11 ms.
+
+Not changed, numbers for a decision (both change interactive frames; the golden corpus has interactive drag frames `drag_saturation/*`, `film/full_interactive`, `film/blend50_interactive` that would change):
+* a coarser lattice while a colour slider moves (`dapple_drag_bench <raw> dapple.dfp 480 1 coarse`, 8 colour-pad positions, interactive frames, desktop): against the 57 lattice, 33^3 mean dE2000 0.16-0.38, p99 1.5-4.1, max 4.4-6.5 on five public RAWs (A6700, R5, X-S10, Z8, Pixel 8 Pro); against the settled frame 33^3 gives mean 0.40-0.81 (57^3 today 0.32-0.62), 41^3 0.36-0.72. The lattice would cost ~2.2 ms (33^3) / ~4.1 ms (41^3) here instead of 11.
+* the fast (lattice) analysis for film frames: the film frame's tables would drop from ~10 ms to ~2 ms on exposure / white balance / tone drags.
+
+Not measured: GLES, the Note10+ (Adreno 640), the app itself.

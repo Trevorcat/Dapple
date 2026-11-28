@@ -129,10 +129,10 @@ DAPPLE_API char* dapple_film_swatch_bands_json(void);
  * plus "scene_cct" / "reference_cct" (K; 0 = unknown): the correlated colour temperature of the scene illuminant as assumed by the current
  * white balance (from the RAW's as-shot white balance) and of the stock's own reference illuminant, for labelling the film_wb axis, and
  * "effective_lo" / "effective_hi": {"film_shoot","film_print","film_black","film_wb","film_latitude"} booleans, true when that end of the axis
- * actually changes the render for this photo and film (a slide's film_print +1 does not; film_wb +1 does nothing when the scene light equals
+ * actually changes the render for this photo and film (a slide's film_print +1 does not; film_wb +-1 does nothing when the scene light equals
  * the stock's reference light or the scene illuminant is unknown). {"ok":false} without an active film or with a legacy
  * DAPPLE_FILM_MATCH_* mode. To preview a pad position render the 256 px proxy with params_json carrying the offsets
- * (film_shoot, film_print, film_black, film_latitude in -1..1, film_wb in 0..1): dapple_session_render with out_long_edge 256 (the match is cached
+ * (film_shoot, film_print, film_black, film_latitude in -1..1, film_wb in -1..1): dapple_session_render with out_long_edge 256 (the match is cached
  * per key, the print exposure of a moved film_print costs a few proxy renders). Free with dapple_free_string. */
 DAPPLE_API char* dapple_session_film_pad_json(DappleSession* session, const char* params_json);
 
@@ -168,7 +168,7 @@ DAPPLE_API void dapple_session_base_previews_cancel(DappleSession* session);
 
 /* ---- Local adjustments through masks (docs/engine/pipeline-architecture.md section 40). Additive. ----
  * The adjustments travel in the params JSON under "local" ({"v":1,"items":[...]}); every render / export call honours them
- * (DAPPLE_ENGINE=off ignores them). Mask coordinates are the photo's own normalised space (before crop / rotate / straighten / flip).
+ * Mask coordinates are the photo's own normalised space (before crop / rotate / straighten / flip).
  *
  * Raster masks (AI masks, depth): a single-channel 8-bit plane referenced by id from a "raster" component. The store is process-wide
  * (exports, other sessions and the batch previews see the same id), at most 64 planes / 96 MB (oldest dropped first); planes above 1024 px long edge are
@@ -204,7 +204,8 @@ enum {
   DAPPLE_AI_FACES = 2,        /* face features of up to max_faces faces (frontal faces get eyes / lips / teeth / brows) */
   DAPPLE_AI_DEPTH = 4,
   DAPPLE_AI_SKY = 8,          /* classical prior (+ depth far part when the depth model is present) */
-  DAPPLE_AI_TAP_PREPARE = 16  /* run the tap encoder now (about 0.7 s on a phone) so the first tap is fast */
+  DAPPLE_AI_TAP_PREPARE = 16, /* run the tap encoder now (about 0.7 s on a phone) so the first tap is fast */
+  DAPPLE_AI_POSE = 32         /* body landmarks of up to 4 people, main person first (job result "pose_list"; portrait reshaping body operators) */
 };
 /* model_dir: the files <id>.tflite|.ort|.onnx (person_parts, face_detector, face_landmarks, depth, tap_encoder, tap_decoder, sam_encoder,
  * sam_decoder); cache_dir: the app cache directory (the same as dapple_gpu_configure's; may be NULL = no disk cache). */
@@ -287,7 +288,7 @@ enum {
   DAPPLE_FRAME_INTERACTIVE = 1, /* drag quality: no grain; noise reduction only when its sliders moved */
   DAPPLE_FRAME_ANALYSIS = 2,    /* also return the tonal analysis JSON (same schema as analyze_json) */
   DAPPLE_FRAME_EXACT = 4,       /* reference pipeline (no lattice), for tests and export parity */
-  DAPPLE_FRAME_BACKGROUND = 8,  /* low priority: calling thread on efficiency cores, nice 10, never uses the pool */
+  DAPPLE_FRAME_BACKGROUND = 8,  /* low priority: never the shared pool (the background pool while no finger is down); calling thread on efficiency cores, nice 10, when a finger is down (dapple_set_interaction) at the frame's start */
 };
 
 /* Zero-readback display (docs/engine/present.md): an image on the GPU device the engine renders with (see the view API), into which
@@ -317,12 +318,15 @@ typedef struct DappleFrameRequest {
 } DappleFrameRequest;
 
 /* Fills *out (release with dapple_free_image). *analysis_json (may be NULL) receives a string to
- * release with dapple_free_string when DAPPLE_FRAME_ANALYSIS is set, else NULL. */
+ * release with dapple_free_string when DAPPLE_FRAME_ANALYSIS is set, else NULL. Besides the tonal analysis it carries the
+ * frame's own split, "timing": {"tablesMs", "execMs", "uploadMs", "waitMs", "mpx"} (ms; tables = host table work, size-independent;
+ * exec = the pixel execution on the GPU or CPU executor incl. readback; upload = device copies; wait = waiting for the GPU while another
+ * session's job held it; mpx = megapixels rendered). Readers must ignore keys they do not know. */
 DAPPLE_API int32_t dapple_session_render_frame(DappleSession* session, const char* params_json, const char* lut_path,
                                                const DappleFrameRequest* request, DappleImage* out,
                                                char** analysis_json);
 
-/* Latest-wins cancellation (DAPPLE_ENGINE=full): makes a render / export in flight on this session return early with
+/* Latest-wins cancellation: makes a render / export in flight on this session return early with
  * DAPPLE_ERROR and dapple_last_error() == "cancelled". Lock-free, callable from any thread; a no-op when nothing runs. */
 DAPPLE_API int32_t dapple_session_cancel(DappleSession* session);
 
@@ -358,7 +362,7 @@ DAPPLE_API int32_t dapple_set_repaint_callback(DappleRepaintFn fn, void* user);
  * Costs power only while a finger is down. No-op when no interactive frame was rendered yet. */
 DAPPLE_API int32_t dapple_session_touch_hint(DappleSession* session, int32_t burst_ms);
 
-/* Frame engine diagnostics (DAPPLE_ENGINE: default full; off = the old Renderer path, golden oracle / A/B): {"engine":"off|full","frames":N,
+/* Frame engine diagnostics: {"engine":"full","frames":N,
  * "fullHits":N,"latticeReuse":N,"latticeBake":N,...}; free with dapple_free_string. Additive. */
 DAPPLE_API char* dapple_engine_info_json(void);
 

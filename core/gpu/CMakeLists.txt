@@ -38,7 +38,7 @@ set(DAPPLE_GPU_SHADERS
   "point|point.comp||SBSSIIB"
   "point_local|point.comp|LOCAL=1|SBSSIIBBBII"
   "local_detail|local_detail.comp||SSSSSSII"
-  "local_film_in|local_film_in.comp||SIBBII"
+  "local_film_in|local_film_in.comp||SIBBIIB"
   "local_heal|local_heal.comp||SBII"
   "local_rt_down|local_rt_down.comp||SSSII"
   "local_retouch|local_retouch.comp||SSSSSSSII"
@@ -99,7 +99,7 @@ foreach(_entry ${DAPPLE_GPU_SHADERS})
             "${_SH}/${_src}" -o "${_spv}"
     COMMAND ${CMAKE_COMMAND} -DSPV=${_spv} -DOUT=${_h} -DNAME=g_${_name}_spv
             -P "${_SH}/cmake/embed_spv.cmake"
-    DEPENDS "${_SH}/${_src}" "${_SH}/common.glsl" "${_SH}/local.glsl"
+    DEPENDS "${_SH}/${_src}" "${_SH}/common.glsl" "${_SH}/local.glsl" "${_SH}/warp.glsl" "${_SH}/warp_lanczos.glsl"
             "${_SH}/cmake/embed_spv.cmake"
     COMMENT "glslc ${_name} (${_src})")
   list(APPEND _spv_headers "${_h}")
@@ -121,7 +121,8 @@ if(DAPPLE_GLES)
   dapple_add_gles_backend()
 endif()
 add_library(dapple_gpu STATIC
-  ${_E}/hal/hal.cpp ${_E}/hal/select.cpp ${_E}/hal/vk/vk_device.cpp ${_E}/exec/gpu_scheduler.cpp ${_E}/exec/gpu_executor.cpp ${_E}/exec/gpu_context.cpp
+  ${_E}/hal/hal.cpp ${_E}/hal/select.cpp ${_E}/hal/vk/vk_device.cpp ${_E}/exec/gpu_scheduler.cpp ${_E}/exec/gpu_core.cpp ${_E}/exec/gpu_executor.cpp
+  ${_E}/exec/gpu_device_copies.cpp ${_E}/exec/gpu_walk.cpp ${_E}/exec/gpu_context.cpp
   ${_E}/nodes/gpu_common.cpp ${_E}/nodes/point/gpu.cpp ${_E}/nodes/nr/gpu.cpp ${_E}/nodes/dehaze/gpu.cpp ${_E}/nodes/detail/gpu.cpp ${_E}/nodes/local/gpu.cpp
   ${_E}/nodes/resize/gpu.cpp ${_E}/nodes/gpu_nodes.cpp ${DAPPLE_FILM_GPU_SOURCES} ${DAPPLE_DEMOSAIC_GPU_SOURCES}
   src/parity.cpp src/gpu_bench.cpp ${_spv_headers})
@@ -151,6 +152,9 @@ if(Threads_FOUND)
 endif()
 if(NOT MSVC)
   target_compile_options(dapple_gpu PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
+  if(DAPPLE_WERROR)
+    target_compile_options(dapple_gpu PRIVATE -Werror)
+  endif()
 endif()
 
 # The C API library (libdapple.so / dapple.dll) carries the backend behind the runtime flag (default off), see

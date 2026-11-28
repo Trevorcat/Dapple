@@ -55,7 +55,8 @@ struct FilmPlanData {
 std::shared_ptr<const FilmPlanData> planOf(const FilmResolved& r);
 
 // KView over the table payloads; `gain` (optional) is folded into the input matrix like FilmSimulator::render does.
-fd::KView viewOf(const RawTable* raw, const CurvesTable* cur, const PrintTable* print, const float* gain, float mInStorage[12]);
+fd::KView viewOf(const RawTable* raw, const CurvesTable* cur, const PrintTable* print, const float* gain, float mInStorage[12],
+                bool displayRef = false);
 
 inline int reflectIdx(int i, int n) {
   if (n == 1) return 0;
@@ -122,7 +123,8 @@ Status bakeCurves(const void* resolved, std::span<const void* const> inputs, voi
 Status bakePrintScan(const void* resolved, std::span<const void* const> inputs, void** payloadOut);
 void freePayload(void*);
 // The three tables from the process-wide cache (per-table keys); false when a bake failed.
-bool tablesFor(const FilmResolved& r, FilmTablesHandle& out);
+// `advance` false: a warm-up call whose tables no frame renders from (the eased interactive print table does not move).
+bool tablesFor(const FilmResolved& r, FilmTablesHandle& out, bool advance = true);
 // Counters of the background print tables (wave 8): frames that used a stale table while the worker bakes, tables the worker finished, requests made.
 void filmAsyncTableStats(unsigned long long* staleUses, unsigned long long* baked, unsigned long long* requested);
 

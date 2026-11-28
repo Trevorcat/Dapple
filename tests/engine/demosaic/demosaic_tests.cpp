@@ -360,6 +360,24 @@ std::vector<std::filesystem::path> sampleFiles() {
   return v;
 }
 
+// LibRaw patch 2 (docs/legal/libraw.md): the Sony ARW 2.3 rows decoded in parallel give the samples of the unpatched serial decoder. The hash below is
+// the mosaic of the public A7R IV file (the unpatched LibRaw of e26ef6b gives the same samples: its full-resolution linear decode of this file is
+// byte-identical to the patched one, checked 2026-11-16); ctest runs it with all threads and with OMP_NUM_THREADS=1.
+int testWireArw2() {
+  const std::filesystem::path f = "build/rawsamples/Sony/ILCE-7RM4/DSC00396.ARW";
+  if (!std::filesystem::exists(f)) return 77;
+  clearMosaicCache();
+  const auto m = decodeRawMosaic(f, {});
+  CHECK(m && m->cfa == CfaKind::Bayer, "decode failed");
+  if (!m) return 1;
+  std::uint64_t h = 1469598103934665603ull;
+  for (std::uint16_t v : m->data) h = (h ^ v) * 1099511628211ull;
+  constexpr std::uint64_t kUnpatched = 0x6d6984fb5f6c69a7ull;
+  std::printf("  wire_arw2: %dx%d mosaic hash %016llx (unpatched serial decoder %016llx)\n", m->width, m->height, (unsigned long long)h, (unsigned long long)kUnpatched);
+  CHECK(h == kUnpatched, "the ARW 2.3 mosaic differs from the unpatched decoder");
+  return g_fail ? 1 : 0;
+}
+
 // Every file under build/rawsamples (the anchor tests run on all of them; files LibRaw cannot open are skipped inside the tests)
 std::vector<std::filesystem::path> allSampleFiles() {
   std::vector<std::filesystem::path> v;
@@ -369,8 +387,15 @@ std::vector<std::filesystem::path> allSampleFiles() {
   return v;
 }
 
-int testWireRegion() {
-  const auto files = sampleFiles();
+// The two smallest public files with a mosaic of each colour filter layout (a Bayer CR2 and an X-Trans RAF): the twins of the wire tests run on these alone
+std::vector<std::filesystem::path> smallSampleFiles() {
+  std::vector<std::filesystem::path> v;
+  for (const char* f : {"build/rawsamples/Canon/EOS-5D-Mark-IV/B13A0732.CR2", "build/rawsamples/Fujifilm/X-S10/Fujifilm-X-S10-compressed.RAF"})
+    if (std::filesystem::exists(f)) v.push_back(f);
+  return v;
+}
+
+int wireRegionImpl(const std::vector<std::filesystem::path>& files, int nRegions) {
   if (files.empty()) return 77;
   setEnvVar("DAPPLE_ANCHOR", "off");
   for (const auto& f : files) {
@@ -388,7 +413,7 @@ int testWireRegion() {
     long bad = 0, px = 0;
     unsigned seed = 11;
     auto rnd = [&](int n) { seed = seed * 1664525u + 1013904223u; return int((seed >> 8) % unsigned(std::max(1, n))); };
-    for (int k = 0; k < 6; ++k) {
+    for (int k = 0; k < nRegions; ++k) {
       const int w = 16 + rnd(900), h = 16 + rnd(700), x0 = k == 0 ? 0 : rnd(im.width - w), y0 = k == 1 ? im.height - h : rnd(im.height - h);
       auto reg = decodeRawRegion(f, x0, y0, x0 + w, y0 + h, {}, &why);
       CHECK(bool(reg), "region open failed: %s", why.c_str());
@@ -398,16 +423,18 @@ int testWireRegion() {
         for (int x = 0; x < w; ++x)
           for (int c = 0; c < 3; ++c) bad += reg->linear.row(y)[3 * x + c] != im.row(y0 + y)[3 * (x0 + x) + c], ++px;
     }
-    std::printf("  %s: 6 regions against the full open, %ld values, %ld differing\n", f.filename().string().c_str(), px, bad);
+    std::printf("  %s: %d regions against the full open, %ld values, %ld differing\n", f.filename().string().c_str(), nRegions, px, bad);
     CHECK(bad == 0, "a region differs from the same rectangle of the full open (%ld values)", bad);
   }
   return g_fail ? 1 : 0;
 }
+int testWireRegion() { return wireRegionImpl(sampleFiles(), 6); }
+// region opens against the full open on a Bayer and an X-Trans sample, first, last and random rectangles: in the default run
+int testWireRegionSmall() { return wireRegionImpl(smallSampleFiles(), 4); }
 
 // The half-resolution picture from the cached mosaic (block reduction) against LibRaw's half-size decode, both at 512 px: mean / p99 dE2000 at a viewing
 // exposure that puts the mean luminance at 0.18, over every public sample. Gate: mean <= 1.5 per file.
-int testWirePreview() {
-  const auto files = allSampleFiles();
+int wirePreviewImpl(const std::vector<std::filesystem::path>& files) {
   if (files.empty()) return 77;
   setEnvVar("DAPPLE_ANCHOR", "on");
   double worstMean = 0;
@@ -466,12 +493,13 @@ int testWirePreview() {
   std::printf("  worst mean dE2000 %.2f\n", worstMean);
   return g_fail ? 1 : 0;
 }
+int testWirePreview() { return wirePreviewImpl(allSampleFiles()); }
+int testWirePreviewSmall() { return wirePreviewImpl(smallSampleFiles()); }
 
 
 // The half-resolution X-Trans picture served for the 2x-view request against LibRaw's half-size decode, on every public X-Trans sample: gradient-energy sharpness
 // of the 3 x 3-blurred luminance >= 0.97 (X-T50) / 0.88 (X-S10 chart) and the low-frequency colour (4 x 4 block means, dE2000 at a viewing exposure) <= 2.0; exit 77 without sample files.
-int testHalfReal() {
-  const auto files = allSampleFiles();
+int halfRealImpl(const std::vector<std::filesystem::path>& files) {
   int ran = 0;
   setEnvVar("DAPPLE_ANCHOR", "off");
   for (const auto& f : files) {
@@ -527,13 +555,12 @@ int testHalfReal() {
   }
   return ran ? (g_fail ? 1 : 0) : 77;
 }
+int testHalfReal() { return halfRealImpl(allSampleFiles()); }
+// the half-resolution X-Trans picture against LibRaw's half-size decode on the one small X-Trans sample: in the default run
+int testHalfRealSmall() { return halfRealImpl(smallSampleFiles()); }
 
 // The anchor read from the embedded preview at 1/8 scale (DC coefficients) against the full decode of the preview: within 0.02 EV, same tier, on every sample
-int testWireAnchorFast() {
-  std::vector<std::filesystem::path> files;  // every public sample, at the half-size open (the anchor is the same code on every path)
-  if (std::filesystem::exists("build/rawsamples"))
-    for (const auto& e : std::filesystem::recursive_directory_iterator("build/rawsamples")) if (e.is_regular_file()) files.push_back(e.path());
-  std::sort(files.begin(), files.end());
+int wireAnchorFastImpl(std::vector<std::filesystem::path> files) {  // every public sample, at the half-size open (the anchor is the same code on every path)
   if (files.empty()) return 77;
   setEnvVar("DAPPLE_ANCHOR", "on");
   setEnvVar("DAPPLE_DEMOSAIC", "on");
@@ -569,9 +596,9 @@ int testWireAnchorFast() {
   std::printf("  worst difference %.4f EV\n", worst);
   return g_fail ? 1 : 0;
 }
+int testWireAnchorFast() { return wireAnchorFastImpl(allSampleFiles()); }
 
-int testWireAnchor() {
-  const auto files = allSampleFiles();
+int wireAnchorImpl(const std::vector<std::filesystem::path>& files) {
   if (files.empty()) return 77;
   setEnvVar("DAPPLE_ANCHOR", "on");
   double worst = 0;
@@ -605,6 +632,9 @@ int testWireAnchor() {
   std::printf("  worst difference %.4f EV\n", worst);
   return g_fail ? 1 : 0;
 }
+int testWireAnchor() { return wireAnchorImpl(allSampleFiles()); }
+// the anchor of the mosaic path against the RGB path on a small Bayer sample (the X-Trans RGB decode of LibRaw takes seconds: that stays in the heavy test): in the default run
+int testWireAnchorSmall() { const auto f = smallSampleFiles(); return wireAnchorImpl(std::vector<std::filesystem::path>(f.begin(), f.begin() + std::min<std::size_t>(1, f.size()))); }
 
 int testWireCache() {
   const auto files = sampleFiles();
@@ -652,9 +682,17 @@ int testWireCancel() {
   for (int attempt = 0; attempt < 3 && !(cancelledOnce && bestLatency < 800.0); ++attempt) {
     gen.store(1);
     std::atomic<std::int64_t> cancelAtNs{0};
+    unsigned long long hits0 = 0, miss0 = 0;
+    mosaicCacheCounters(&hits0, &miss0);
     const auto t0 = std::chrono::steady_clock::now();
     std::thread th([&] {
-      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      // wait for the open to have started (it looks the cached mosaic up first: the hit counter moves), not for a fixed time; give up after 2 s
+      for (const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(2); std::chrono::steady_clock::now() < dl;) {
+        unsigned long long h = 0, m = 0;
+        mosaicCacheCounters(&h, &m);
+        if (h > hits0) break;
+        std::this_thread::yield();
+      }
       cancelAtNs.store(std::chrono::steady_clock::now().time_since_epoch().count());
       gen.store(2);
     });
@@ -675,6 +713,84 @@ int testWireCancel() {
 }
 
 #ifdef DAPPLE_HAVE_GPU
+// The node verdict (pipeline-architecture.md 32.11, 56): a probe measured under load (here a finger on a control for the whole probe) is used but not cached
+// on disk; the next use measures again and caches that one. Before section 56 the first measurement was cached whatever it was measured under (the
+// Note10+ app cached a CPU time taken at nice 10 on the efficiency cores and exported X-Trans on the slower GPU node ever after).
+int testGpuVerdict() {
+  std::string why;
+  if (!makeDevice(why)) return 77;
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("dapple_verdict_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(dir);
+  engine::gpu::configure(dir.string(), "verdict-test", "verdict-fp");
+  setEnvVar("DAPPLE_DEMOSAIC_PROBE_SMALL", "1");
+  engine::gpu::setRuntimeEnabled(1);
+  demosaic::installGpuBackend();
+  GpuBackend* b = demosaic::gpuBackend();
+  CHECK(b != nullptr, "no backend");
+  if (!b) return 1;
+  if (!b->available(why)) {  // the backend's own device selection (no software device): skipped
+    std::printf("  backend unavailable: %s\n", why.c_str());
+    demosaic::setGpuBackend(nullptr);
+    return 77;
+  }
+  auto files = [&] {
+    int n = 0;
+    for (const auto& e : std::filesystem::directory_iterator(dir)) n += e.path().filename().string().rfind("demosaic_verdict_", 0) == 0 ? 1 : 0;
+    return n;
+  };
+  Synth s(96, 64, Cfa::Bayer, zoneScene(96, 64));
+  // the injected load: a finger on a control when the probe starts (it waits 0.2 s here, 3 s in the app, then measures anyway); lifted as soon as the probe
+  // has judged its start, so the node's per-tile waits for the finger do not make the test slow
+  demosaic::setInteraction(true);
+  demosaic::setProbeStartHookForTest([] { demosaic::setInteraction(false); });
+  const auto t0 = std::chrono::steady_clock::now();
+  b->prefer(s.d, {0, 0, s.w, s.h}, why);
+  demosaic::setProbeStartHookForTest(nullptr);
+  demosaic::setInteraction(false);
+  std::printf("  probe under load: %.1f s, verdict files %d\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), files());
+  CHECK(files() == 0, "a verdict measured under load was cached");
+  b->prefer(s.d, {0, 0, s.w, s.h}, why);
+  std::printf("  probe at idle: verdict files %d\n", files());
+  CHECK(files() == 1, "the verdict measured at idle was not cached (%d files)", files());
+  demosaic::setGpuBackend(nullptr);
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  return g_fail ? 1 : 0;
+}
+
+// hal::Device::nextSlotBusy (section 56): false on an idle device and after waitAll; whenever it says false, the next begin() finds its slot finished
+// (the keep-warm units queued behind a frame ask it instead of blocking the frame's thread in begin()). Runs on whichever back end the selection takes.
+int testGpuSlots() {
+  std::string why;
+  auto dev = makeDevice(why);
+  if (!dev) return 77;
+  CHECK(!dev->nextSlotBusy(), "idle device reports a busy slot");
+  hal::BufferDesc bd;
+  bd.kind = hal::MemKind::DeviceLocal;
+  bd.storage = true;
+  bd.bytes = 32ull << 20;
+  hal::BufferH a, b;
+  CHECK(dev->createBuffer(bd, &a) == hal::Status::Ok && dev->createBuffer(bd, &b) == hal::Status::Ok, "buffers");
+  if (!a || !b) return 1;
+  int busySeen = 0, freeSeen = 0;
+  for (int i = 0; i < 12; ++i) {
+    const bool busy = dev->nextSlotBusy();
+    (busy ? busySeen : freeSeen)++;
+    auto cl = dev->begin();
+    CHECK(cl != nullptr, "begin");
+    if (!cl) break;
+    cl->copyBufferToBuffer(a, b, bd.bytes, 0);
+    hal::FenceH f;
+    CHECK(dev->submit(*cl, &f) == hal::Status::Ok, "submit");
+  }
+  CHECK(dev->waitAll() == hal::Status::Ok, "waitAll");
+  CHECK(!dev->nextSlotBusy(), "busy after waitAll");
+  std::printf("  %s: next slot busy before %d of 12 begins (32 MB copies back to back), free %d\n", dev->caps().name.c_str(), busySeen, freeSeen);
+  dev->destroy(a);
+  dev->destroy(b);
+  return g_fail ? 1 : 0;
+}
+
 // the decoder's GPU path: backend installed (own device), runtime switch on; a region and the full picture against the CPU node
 int testWireGpu() {
   const auto files = sampleFiles();
@@ -894,6 +1010,193 @@ void testTiles() {
   }
 }
 
+// A MosaicImage over a synthetic sensor (the decoder's output for it): the orientation and the default crop are the parameters.
+std::shared_ptr<MosaicImage> mosaicOf(const Synth& s, int flip, bool crop) {
+  auto m = std::make_shared<MosaicImage>();
+  m->width = s.w, m->height = s.h, m->cfa = s.cfa == Cfa::XTrans ? CfaKind::XTrans : CfaKind::Bayer, m->period = s.d.period;
+  m->data.assign(s.raw.begin(), s.raw.end());
+  for (int i = 0; i < s.d.period * s.d.period; ++i) m->cfaIdx[i] = s.d.cfa4[i];
+  m->blackRows = m->blackCols = 1, m->black = {512.f}, m->white = 16383.f, m->blackMin = 512.f;
+  m->wb[0] = 1.9f, m->wb[1] = 1.f, m->wb[2] = 1.6f, m->wb[3] = 1.f;
+  const float M[9] = {1.2f, -0.15f, -0.05f, -0.1f, 1.15f, -0.05f, 0.02f, -0.2f, 1.18f};
+  std::memcpy(m->camToWork, M, sizeof M);
+  m->flip = flip;
+  if (crop) m->hasCrop = true, m->cropX = 13, m->cropY = 7, m->cropW = s.w - 40, m->cropH = s.h - 29;
+  return m;
+}
+
+// The editor's open: the preview and the anchor's picture from one binning (binnedOrientedPair) against binnedOriented as it was before (2026-11-16:
+// binnedHalf(m, step), crop copy, then the orientation), every orientation, with and without a default crop, both CFAs: bit-identical.
+void testPair() {
+  auto oracle = [](const MosaicImage& m, int step) {
+    ImageF h = binnedHalf(m, step);
+    const int bs = m.cfa == CfaKind::XTrans ? 3 : 2;
+    if (m.hasCrop) {
+      const int cx = m.cropX / bs / step, cy = m.cropY / bs / step, cw = std::min(m.cropW / bs / step, h.width - cx), ch = std::min(m.cropH / bs / step, h.height - cy);
+      if (cw > 0 && ch > 0) {
+        ImageF c(cw, ch);
+        for (int y = 0; y < ch; ++y) std::memcpy(c.row(y), h.row(cy + y) + std::size_t(cx) * 3, std::size_t(cw) * 3 * sizeof(float));
+        h = std::move(c);
+      }
+    }
+    if (m.flip != 3 && m.flip != 5 && m.flip != 6) return h;
+    const int W = h.width, H = h.height;
+    ImageF o = m.flip == 3 ? ImageF(W, H) : ImageF(H, W);
+    for (int y = 0; y < H; ++y)
+      for (int x = 0; x < W; ++x) {
+        int dx, dy;
+        if (m.flip == 3) dx = W - 1 - x, dy = H - 1 - y;
+        else if (m.flip == 6) dx = H - 1 - y, dy = x;
+        else dx = y, dy = W - 1 - x;
+        std::memcpy(o.row(dy) + std::size_t(dx) * 3, h.row(y) + std::size_t(x) * 3, 3 * sizeof(float));
+      }
+    return o;
+  };
+  auto same = [](const ImageF& a, const ImageF& b) { return a.width == b.width && a.height == b.height && std::memcmp(a.data.data(), b.data.data(), a.data.size() * sizeof(float)) == 0; };
+  int cases = 0, bad = 0;
+  for (Cfa c : {Cfa::Bayer, Cfa::XTrans}) {
+    Synth s(611, 437, c, zoneScene(611, 437));
+    for (int flip : {0, 3, 5, 6})
+      for (bool crop : {false, true}) {
+        const auto m = mosaicOf(s, flip, crop);
+        for (int step : {1, 2, 3}) {
+          ImageF pv, an;
+          binnedOrientedPair(*m, step, &pv, &an);
+          bad += !same(pv, oracle(*m, 1)) + !same(an, oracle(*m, step)) + !same(binnedOriented(*m, step), oracle(*m, step));
+          cases += 3;
+        }
+      }
+  }
+  std::printf("  pair: %d pictures (preview + anchor from one binning, binnedOriented) against the old crop / orientation, %d differ\n", cases, bad);
+  CHECK(bad == 0, "%d pictures differ", bad);
+}
+
+
+// Timing aid (not a ctest): 24 MP synthetic frames through the CPU node, 1 thread and all threads. `dapple_demosaic_tests speed`
+void testSpeed() {
+  for (Cfa c : {Cfa::Bayer, Cfa::XTrans}) {
+    const int w = 6000, h = 4000;
+    Synth s(w, h, c, zoneScene(w, h));
+    std::vector<float> out(std::size_t(w) * h * 3);
+    for (int threads : {1, 0}) {
+      double best = 1e30;
+      for (int rep = 0; rep < (threads == 1 ? 1 : 3); ++rep) {
+        const auto t0 = std::chrono::steady_clock::now();
+        dapple::demosaic::demosaic(s.d, {0, 0, w, h}, out.data(), std::size_t(w) * 3, threads);
+        best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+      }
+      std::printf("  speed %s 24 MP, %s: %.0f ms\n", c == Cfa::Bayer ? "bayer " : "xtrans", threads == 1 ? "1 thread  " : "all threads", best);
+    }
+    {  // the streamed export's pattern: 812 x 812 windows, each into a fresh buffer
+      const auto t0 = std::chrono::steady_clock::now();
+      double px = 0;
+      for (int k = 0; k < 36; ++k) {
+        const Rect r{(k % 6) * 812, (k / 6) * 600, (k % 6) * 812 + 812, (k / 6) * 600 + 812 > h ? h : (k / 6) * 600 + 812};
+        std::vector<float> win(std::size_t(r.w()) * r.h() * 3);
+        dapple::demosaic::demosaic(s.d, r, win.data(), std::size_t(r.w()) * 3, 0);
+        px += double(r.w()) * r.h();
+      }
+      const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      std::printf("  speed %s windows 812 x 812, all threads: %.1f ns per pixel\n", c == Cfa::Bayer ? "bayer " : "xtrans", ms * 1e6 / px);
+    }
+  }
+}
+
+// The vectorised Bayer node (phase planes, a row of one phase at a time) against its scalar reference: bit for bit, on the four CFA phases, odd sizes and
+// odd region origins, a noise mosaic (clipped samples, extremes), non-trivial white balance and matrix, with and without the output clamp, and on the
+// public Bayer sample files. Also prints the speed of both on one thread.
+bool sameBits(const std::vector<float>& a, const std::vector<float>& b, std::size_t* at = nullptr) {
+  if (a.size() != b.size()) return false;
+  for (std::size_t i = 0; i < a.size(); ++i)
+    if (std::memcmp(&a[i], &b[i], sizeof(float)) != 0) {
+      if (at) *at = i;
+      return false;
+    }
+  return true;
+}
+void testBayerVec() {
+  static const char* kPat[4] = {"RGGB", "GRBG", "GBRG", "BGGR"};
+  std::uint32_t rng = 12345u;
+  auto next = [&]() { return rng = rng * 1664525u + 1013904223u; };
+  int cases = 0;
+  for (int pat = 0; pat < 4; ++pat)
+    for (const auto& sz : {std::pair<int, int>{257, 131}, {9, 9}, {1, 7}, {600, 3}, {64, 64}, {333, 250}}) {
+      const int w = sz.first, h = sz.second;
+      Synth s(w, h, Cfa::Bayer, zoneScene(w, h));
+      for (int y = 0; y < 2; ++y)
+        for (int x = 0; x < 2; ++x) {
+          const int col = kPat[pat][y * 2 + x] == 'R' ? 0 : kPat[pat][y * 2 + x] == 'G' ? 1 : 2;
+          s.d.cfa3[y * 2 + x] = std::uint8_t(col);
+          s.d.cfa4[y * 2 + x] = std::uint8_t(col);
+        }
+      for (std::size_t i = 0; i < s.raw.size(); ++i) {  // zone plate under noise, some saturated and some black samples
+        const std::uint32_t r = next() >> 8;
+        if (r % 23 == 0) s.raw[i] = std::uint16_t(r & 1 ? 16383 : 0);
+        else if (r % 5 == 0) s.raw[i] = std::uint16_t(std::clamp<int>(int(s.raw[i]) + int(r % 4001) - 2000, 0, 16383));
+      }
+      const float mtx[9] = {1.3f, -0.2f, -0.1f, -0.1f, 1.2f, -0.1f, 0.0f, -0.3f, 1.3f};
+      std::memcpy(s.d.m, mtx, sizeof mtx);
+      s.d.wb[0] = 1.8f, s.d.wb[2] = 1.4f;
+      for (int clampOut = 0; clampOut < 2; ++clampOut) {
+        s.d.clampOut = clampOut != 0;
+        const Rect rois[3] = {{0, 0, w, h}, {w > 4 ? 3 : 0, h > 4 ? 1 : 0, w, h}, {w > 8 ? 2 : 0, h > 8 ? 5 : 0, w > 8 ? w - 1 : w, h > 8 ? h - 2 : h}};
+        for (const Rect& roi : rois) {
+          std::vector<float> a(std::size_t(roi.w()) * roi.h() * 3), b(a.size());
+          dapple::demosaic::demosaic(s.d, roi, a.data(), std::size_t(roi.w()) * 3, 3);
+          dapple::demosaic::demosaicReference(s.d, roi, b.data(), std::size_t(roi.w()) * 3, 3);
+          std::size_t at = 0;
+          CHECK(sameBits(a, b, &at), "%s %dx%d roi (%d,%d)-(%d,%d) clamp %d: first difference at float %zu", kPat[pat], w, h, roi.x0, roi.y0, roi.x1, roi.y1, clampOut, at);
+          ++cases;
+        }
+      }
+    }
+  std::printf("  bayer_vec: %d synthetic cases (4 CFA phases, odd sizes / origins, noise + clipped samples) bit-identical to the scalar node\n", cases);
+  {  // the public samples
+    int files = 0;
+    std::error_code ec;
+    for (const auto& e : std::filesystem::recursive_directory_iterator("build/rawsamples", ec)) {
+      if (!e.is_regular_file() || files >= 12) continue;
+      std::string ext = e.path().extension().string();
+      for (char& c : ext) c = char(std::tolower(static_cast<unsigned char>(c)));
+      if (ext != ".arw" && ext != ".cr2" && ext != ".cr3" && ext != ".nef" && ext != ".raf" && ext != ".dng" && ext != ".orf" && ext != ".rw2") continue;
+      auto mr = decodeRawMosaic(e.path(), {});
+      if (!mr || mr->cfa != CfaKind::Bayer) continue;
+      const Desc d = makeDesc(*mr);
+      const int w = std::min(mr->width - 8, 1501), h = std::min(mr->height - 8, 901);
+      const Rect roi{(mr->width / 3) | 1, (mr->height / 3) | 1, std::min(mr->width, ((mr->width / 3) | 1) + w), std::min(mr->height, ((mr->height / 3) | 1) + h)};
+      std::vector<float> a(std::size_t(roi.w()) * roi.h() * 3), b(a.size());
+      dapple::demosaic::demosaic(d, roi, a.data(), std::size_t(roi.w()) * 3, 0);
+      dapple::demosaic::demosaicReference(d, roi, b.data(), std::size_t(roi.w()) * 3, 0);
+      std::size_t at = 0;
+      CHECK(sameBits(a, b, &at), "%s: first difference at float %zu", e.path().filename().string().c_str(), at);
+      // and the picture's own corner (the mirrored border of the window)
+      const Rect c0{0, 0, std::min(mr->width, 777), std::min(mr->height, 555)};
+      std::vector<float> a2(std::size_t(c0.w()) * c0.h() * 3), b2(a2.size());
+      dapple::demosaic::demosaic(d, c0, a2.data(), std::size_t(c0.w()) * 3, 0);
+      dapple::demosaic::demosaicReference(d, c0, b2.data(), std::size_t(c0.w()) * 3, 0);
+      CHECK(sameBits(a2, b2, &at), "%s corner: first difference at float %zu", e.path().filename().string().c_str(), at);
+      ++files;
+    }
+    std::printf("  bayer_vec: %d public Bayer sample files bit-identical to the scalar node\n", files);
+    if (!files) std::printf("  (no Bayer sample files under build/rawsamples)\n");
+  }
+  {  // speed, one thread, 24 MP
+    const int w = 6000, h = 4000;
+    Synth s(w, h, Cfa::Bayer, zoneScene(w, h));
+    std::vector<float> a(std::size_t(w) * h * 3);
+    double v = 1e30, r = 1e30;
+    for (int rep = 0; rep < 2; ++rep) {
+      auto t0 = std::chrono::steady_clock::now();
+      dapple::demosaic::demosaic(s.d, {0, 0, w, h}, a.data(), std::size_t(w) * 3, 1);
+      v = std::min(v, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+      t0 = std::chrono::steady_clock::now();
+      dapple::demosaic::demosaicReference(s.d, {0, 0, w, h}, a.data(), std::size_t(w) * 3, 1);
+      r = std::min(r, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    }
+    std::printf("  bayer_vec: 24 MP on one thread: vectorised %.0f ms, scalar %.0f ms (%.2fx)\n", v, r, r / v);
+  }
+}
+
 void testThreads() {
   for (Cfa c : {Cfa::Bayer, Cfa::XTrans}) {
     Synth s(400, 300, c, zoneScene(400, 300));
@@ -908,7 +1211,7 @@ void testCache() {
   Synth s(128, 96, Cfa::XTrans, zoneScene(128, 96));
   auto mos = std::make_shared<MosaicImage>();
   mos->width = s.w, mos->height = s.h, mos->cfa = CfaKind::XTrans, mos->period = 6;
-  mos->data = s.raw;
+  mos->data.assign(s.raw.begin(), s.raw.end());
   for (int i = 0; i < 36; ++i) mos->cfaIdx[i] = s.d.cfa4[i];
   mos->blackRows = mos->blackCols = 1, mos->black = {512.f}, mos->white = 16383.f, mos->blackMin = 512.f;
   mos->key[0] = 0x1234, mos->key[1] = 0x5678;
@@ -1132,10 +1435,13 @@ int testHalfGpu() {
   return g_fail ? 1 : 0;
 }
 #endif
+#ifdef DAPPLE_HAVE_GPU
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  const std::vector<std::string> all = {"flat", "edges", "zoneplate", "blockzone", "hotpixel", "hotfilter", "clip", "tiles", "threads", "cache", "wire_region", "wire_anchor", "wire_anchor_fast", "wire_preview", "wire_cache", "wire_cancel", "gpu_parity", "gpu_tiles", "gpu_real", "wire_gpu", "half_zone", "half_tiles", "half_flatclip", "half_real", "half_gpu"};
+  const std::vector<std::string> all = {"flat", "pair", "edges", "zoneplate", "blockzone", "hotpixel", "hotfilter", "clip", "tiles", "threads", "bayer_vec", "cache", "wire_region", "wire_anchor", "wire_anchor_fast", "wire_preview", "wire_cache", "wire_cancel", "wire_arw2", "gpu_parity", "gpu_tiles", "gpu_real", "wire_gpu", "gpu_verdict", "gpu_slots", "half_zone", "half_tiles", "half_flatclip", "half_real", "half_gpu"};
   std::vector<std::string> ids;
   for (int i = 1; i < argc; ++i) {
     if (std::string(argv[i]) == "--list") {
@@ -1144,7 +1450,7 @@ int main(int argc, char** argv) {
     }
     ids.push_back(argv[i]);
   }
-  if (ids.empty()) ids = {"flat", "edges", "zoneplate", "blockzone", "hotpixel", "hotfilter", "clip", "tiles", "threads", "cache"};
+  if (ids.empty()) ids = {"flat", "pair", "edges", "zoneplate", "blockzone", "hotpixel", "hotfilter", "clip", "tiles", "threads", "bayer_vec", "cache"};
   int rc = 0;
   for (const auto& id : ids) {
     std::printf("[%s]\n", id.c_str());
@@ -1162,19 +1468,29 @@ int main(int argc, char** argv) {
     else if (id == "half_tiles") testHalfTiles();
     else if (id == "half_flatclip") testHalfFlatClip();
     else if (id == "threads") testThreads();
+    else if (id == "bayer_vec") testBayerVec();
+    else if (id == "pair") testPair();
+    else if (id == "speed") testSpeed();
     else if (id == "cache") testCache();
+    else if (id == "wire_region_small") { const int r = testWireRegionSmall(); if (r == 77 && g_fail == before) return 77; }
+    else if (id == "wire_preview_small") { const int r = testWirePreviewSmall(); if (r == 77 && g_fail == before) return 77; }
+    else if (id == "wire_anchor_small") { const int r = testWireAnchorSmall(); if (r == 77 && g_fail == before) return 77; }
+    else if (id == "half_real_small") { const int r = testHalfRealSmall(); if (r == 77 && g_fail == before) return 77; }
     else if (id == "wire_region") { const int r = testWireRegion(); if (r == 77 && g_fail == before) return 77; }
     else if (id == "wire_preview") { const int r = testWirePreview(); if (r == 77 && g_fail == before) return 77; }
     else if (id == "wire_anchor_fast") { const int r = testWireAnchorFast(); if (r == 77 && g_fail == before) return 77; }
     else if (id == "wire_anchor") { const int r = testWireAnchor(); if (r == 77 && g_fail == before) return 77; }
     else if (id == "wire_cache") { const int r = testWireCache(); if (r == 77 && g_fail == before) return 77; }
     else if (id == "wire_cancel") { const int r = testWireCancel(); if (r == 77 && g_fail == before) return 77; }
+    else if (id == "wire_arw2") { const int r = testWireArw2(); if (r == 77 && g_fail == before) return 77; }
 #ifdef DAPPLE_HAVE_GPU
     else if (id == "gpu_parity") { const int r = testGpuParity(); if (r == 77 && g_fail == before) return 77; }
     else if (id == "gpu_tiles") { const int r = testGpuTiles(); if (r == 77 && g_fail == before) return 77; }
     else if (id == "gpu_real") { const int r = testGpuReal(); if (r == 77 && g_fail == before) return 77; }
     else if (id == "half_gpu") { const int r = testHalfGpu(); if (r == 77 && g_fail == before) return 77; }
     else if (id == "wire_gpu") { const int r = testWireGpu(); if (r == 77 && g_fail == before) return 77; }
+    else if (id == "gpu_verdict") { const int r = testGpuVerdict(); if (r == 77 && g_fail == before) return 77; }
+    else if (id == "gpu_slots") { const int r = testGpuSlots(); if (r == 77 && g_fail == before) return 77; }
 #else
     else if (id.rfind("gpu_", 0) == 0) return 77;
 #endif

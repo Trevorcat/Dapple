@@ -15,14 +15,16 @@
 #include <vector>
 
 #include "../../../tests/deterministic.h"
+#include "../../../tests/render_f.h"
 #include "dapple/camera.h"
 #include "dapple/dapple_c.h"
 #include "dapple/encode.h"
 #include "dapple/film.h"
 #include "dapple/edit_params.h"
 #include "dapple/lut.h"
-#include "dapple/renderer.h"
+#include "engine/nodes/point/point.h"
 #include "engine/exec/gpu_executor.h"
+#include "engine/exec/result_cache.h"
 #include "engine/exec/gpu_scheduler.h"
 #include "gpu_rig.h"
 #include "parity.h"
@@ -175,11 +177,10 @@ bool runStage(Env& env, Rig& rig, const SourceImage& src, const Stage& st, Row& 
   EditParams p = baseParams();
   st.set(p);
   const CameraProfile& cam = env.cams.resolve("", "");
-  Renderer r(p, cam, st.lut ? &testLut() : nullptr);
+  engine::point::Params r = engine::point::resolve(p, cam, st.lut ? &testLut() : nullptr);
   FastOptions fo;
   fo.spatial = SpatialQuality::Full;
   if (st.opt) st.opt(fo);
-  const auto lut = r.bake(src, 41);
   int w = 0, h = 0, gw = 0, gh = 0;
   SourceImage halfSrc;
   const SourceImage* refSrc = &src;
@@ -192,7 +193,7 @@ bool runStage(Env& env, Rig& rig, const SourceImage& src, const Stage& st, Row& 
     }
     refSrc = &halfSrc;
   }
-  std::uint8_t* cpu = r.renderBakedRgba(*refSrc, *lut, fo, w, h);
+  std::uint8_t* cpu = renderFrame8(p, cam, st.lut ? &testLut() : nullptr, *refSrc, 41, fo, w, h);  // the CPU executor of the same engine
   std::string err;
   std::uint8_t* gpu = rig.render(p, r, src, fo, 41, gw, gh, nullptr, err, 0, 0.f, st.lut ? &testLut() : nullptr);
   if (!cpu || !gpu || w != gw || h != gh) {
@@ -257,13 +258,12 @@ void testHalfBudget(Env& env) {
     f = std::ldexp(std::nearbyint(m * 2048.f) / 2048.f, e);
   }
   EditParams p = baseParams();
-  Renderer r(p, env.cams.resolve("", ""), nullptr);
-  const auto lut = r.bake(src, 41);
+  const CameraProfile& hcam = env.cams.resolve("", "");
   FastOptions fo;
   fo.spatial = SpatialQuality::Off;
   int w, h;
-  std::uint8_t* a = r.renderBakedRgba(src, *lut, fo, w, h);
-  std::uint8_t* b = r.renderBakedRgba(half, *lut, fo, w, h);
+  std::uint8_t* a = renderFrame8(p, hcam, nullptr, src, 41, fo, w, h);
+  std::uint8_t* b = renderFrame8(p, hcam, nullptr, half, 41, fo, w, h);
   const DeStats s = compareRgba8(a, b, std::size_t(w) * h);
   std::printf("  mean %.4f  p99 %.3f  max %.2f  (differing %.1f%%)\n", s.mean, s.p99, s.max, s.differing * 100);
   std::free(a);
@@ -277,7 +277,7 @@ void testDownscale(Env& env) {
   p.sharpen = 30;
   p.straighten = 2.f;
   const CameraProfile& cam = env.cams.resolve("", "");
-  Renderer r(p, cam, nullptr);
+  engine::point::Params r = engine::point::resolve(p, cam, nullptr);
   for (int longEdge : {1200, 640, 300}) {
     SourceImage small;
     small.sceneReferred = true;
@@ -288,10 +288,9 @@ void testDownscale(Env& env) {
       rh = int(std::lround(1200 * s));
     }
     small.linear = cpuLanczos(src.linear, rw, rh);
-    const auto lut = r.bake(small, 41);
     FastOptions fo;
     int w = 0, h = 0, gw = 0, gh = 0;
-    std::uint8_t* cpu = r.renderBakedRgba(small, *lut, fo, w, h);
+    std::uint8_t* cpu = renderFrame8(p, cam, nullptr, small, 41, fo, w, h);
     Rig rig(env.be, src, cam);
     std::string err;
     std::uint8_t* gpu = rig.render(p, r, small, fo, 41, gw, gh, nullptr, err);  // tables and frame size from the CPU Lanczos copy; the GPU resizes the full source itself
@@ -325,7 +324,7 @@ void testTiling(Env& env, bool stream, int pw = 1500, int ph = 1000, std::vector
   for (const Case& c : cases) {
     EditParams p = baseParams();
     c.set(p);
-    Renderer r(p, cam, nullptr);
+    engine::point::Params r = engine::point::resolve(p, cam, nullptr);
     FastOptions fo;
     Rig rig(env.be, src, cam);
     std::string err;
@@ -391,7 +390,7 @@ void testFilmTiling(Env& env, int pw = 1500, int ph = 1000, std::vector<int> til
     EditParams p = baseParams();
     c.set(p);
     const Lut3D* lut = c.lut ? &testLut() : nullptr;
-    Renderer r(p, cam, lut);
+    engine::point::Params r = engine::point::resolve(p, cam, lut);
     FastOptions fo;
     Rig rig(env.be, src, cam);
     std::string err;
@@ -451,7 +450,7 @@ void testBandCurve(Env& env) {
     EditParams p = baseParams();
     p.filmStock = "kodak_portra_400";
     if (std::getenv("DAPPLE_BAND_GEO")) p.straighten = 3.f, p.rotate = 90;  // a geometry gather (film_src, RGBA32F frame-sized image) in front of the film
-    Renderer r(p, cam, nullptr);
+    engine::point::Params r = engine::point::resolve(p, cam, nullptr);
     FastOptions fo;
     fo.spatial = SpatialQuality::Interactive;
     Rig rig(env.be, src, cam);
@@ -492,7 +491,7 @@ void testBandCurve(Env& env) {
 // EngineSession::renderExact (the exact variant: ToneColourExact) on the GPU executor against the CPU reference renderer. The device evaluates the
 // exact colour stage through a 65^3 lattice baked with the exact analysis: the budget is the lattice's, not bit identity.
 void testExact(Env& env) {
-  std::printf("== renderExact on the GPU (ToneColourExact via the dense lattice) vs Renderer::render ==\n");
+  std::printf("== renderExact on the GPU (ToneColourExact via the dense lattice) vs the CPU exact variant ==\n");
   const SourceImage src = makeTestImage(900, 600);
   struct Case {
     const char* name;
@@ -517,7 +516,7 @@ void testExact(Env& env) {
     EditParams p = baseParams();
     c.set(p);
     const Lut3D* lut = c.lut ? &testLut() : nullptr;
-    Renderer r(p, cam, lut);
+    engine::point::Params r = engine::point::resolve(p, cam, lut);
     Rig rig(env.be, src, cam);
     Image8 gpu;
     std::string err;
@@ -525,7 +524,7 @@ void testExact(Env& env) {
     o.mode = c.tiled ? engine::ExecMode::TiledExport : engine::ExecMode::Whole;
     o.tile = c.tiled ? 256 : 0;
     const bool ok = rig.es.renderExact(p, r, src, o, gpu, &err);
-    const Image8 cpu = r.render(src);
+    const Image8 cpu = render8(p, cam, lut, src);
     CHECK(ok, "%s: %s", c.name, err.c_str());
     CHECK(rig.es.stats().gpuFrames == 1, "%s: not rendered by the GPU executor (gpuFrames %llu)", c.name, (unsigned long long)rig.es.stats().gpuFrames);
     if (!ok || gpu.data.size() != cpu.data.size()) {
@@ -579,7 +578,7 @@ void testNoFallback(Env& env) {
                 p.toneCurveGreen = {{0.f, 8.f}, {255.f, 250.f}};
               }
               const Lut3D* lut = lutOn ? &testLut() : nullptr;
-              Renderer r(p, cam, lut);
+              engine::point::Params r = engine::point::resolve(p, cam, lut);
               char name[160];
               std::snprintf(name, sizeof name, "strength %.0f lut %d curves %d tiled %d exact %d", st, lutOn, curvesOn, tiled, exact);
               std::string err;
@@ -622,7 +621,7 @@ void testNoFallback(Env& env) {
           p.filmStock = id;
           p.filmStrength = strength;
           p.straighten = 1.5f;
-          Renderer r(p, cam, nullptr);
+          engine::point::Params r = engine::point::resolve(p, cam, nullptr);
           FastOptions fo;
           fo.spatial = tier ? SpatialQuality::Full : SpatialQuality::Interactive;
           fo.noise = tier != 0;
@@ -672,7 +671,7 @@ void testFilmInteractive(Env& env, int longEdge) {
       {"film warmth drag", [](EditParams& p, int i) { p.filmWarmth = 4.f * float(i % 10); }, false},
   };
   std::printf("== film interactive frames through the session, long edge %d (source %dx%d): ms, medians of 12 ==\n", longEdge, sw, sh);
-  std::printf("  %-32s %7s %6s %7s %7s %7s %7s %7s %6s %s\n", "case", "wall", "gpu", "upload", "record", "submit", "wait", "copy", "passes", "(rebuild Renderer)");
+  std::printf("  %-32s %7s %6s %7s %7s %7s %7s %7s %6s %s\n", "case", "wall", "gpu", "upload", "record", "submit", "wait", "copy", "passes", "(rebuild params)");
   Rig rig(env.be, src, cam);
   for (const Case& c : cases) {
     std::vector<double> wall, gpu, up, rec, sub, wt, cp, rb;
@@ -682,7 +681,7 @@ void testFilmInteractive(Env& env, int longEdge) {
       p.filmStock = "kodak_portra_400";
       c.set(p, i);
       auto t0 = Clk::now();
-      Renderer r(p, cam, nullptr);
+      engine::point::Params r = engine::point::resolve(p, cam, nullptr);
       const double rbMs = ms(t0);
       FastOptions fo;
       fo.spatial = SpatialQuality::Interactive;
@@ -699,14 +698,15 @@ void testFilmInteractive(Env& env, int longEdge) {
       if (!px) break;
       std::free(px);
       if (i == 0 && c.keepGrain == false && std::string(c.name) == "still frame")
-        std::printf("  first film frame of the session: wall %.1f ms (upload %.1f = tables + plan + display, record %.1f incl. pipeline creation, wait %.1f)\n", wl, st.uploadMs, st.recordMs, st.waitMs);
+        std::printf("  first film frame of the session: wall %.1f ms (prep %.1f = tables + plan, upload %.1f incl. display, record %.1f incl. pipeline creation, wait %.1f)\n", wl,
+                    st.prepMs, st.uploadMs, st.recordMs, st.waitMs);
       if (i == 3 && std::getenv("DAPPLE_GPU_PASSLOG")) {  // the passes of the last frame (this case), in execution order
         std::printf("    passes of %s:", c.name);
         for (const auto& pl : engine::gpu::lastPassLog()) std::printf(" %s", pl.name.c_str());
         std::printf("\n");
       }
       if (i >= 2) {
-        wall.push_back(wl), gpu.push_back(st.gpuMs), up.push_back(st.uploadMs), rec.push_back(st.recordMs), sub.push_back(st.submitMs);
+        wall.push_back(wl), gpu.push_back(st.gpuMs), up.push_back(st.prepMs + st.uploadMs), rec.push_back(st.recordMs), sub.push_back(st.submitMs);
         wt.push_back(st.waitMs), cp.push_back(st.readbackMs), rb.push_back(rbMs);
         passes = st.passes;
       }
@@ -744,7 +744,7 @@ void testFilmTiming(Env& env, bool with24mp) {
       EditParams p = baseParams();
       c.set(p);
       const Lut3D* lut = c.lut ? &testLut() : nullptr;
-      Renderer r(p, cam, lut);
+      engine::point::Params r = engine::point::resolve(p, cam, lut);
       FastOptions fo;
       fo.spatial = SpatialQuality::Full;
       Rig rig(env.be, src, cam);
@@ -779,7 +779,7 @@ void testFilmTiming(Env& env, bool with24mp) {
     EditParams p = baseParams();
     c.set(p);
     const Lut3D* lut = c.lut ? &testLut() : nullptr;
-    Renderer r(p, cam, lut);
+    engine::point::Params r = engine::point::resolve(p, cam, lut);
     Rig rig(env.be, big, cam);
     std::string err;
     int w = 0, h = 0;
@@ -812,6 +812,46 @@ void testFilmTiming(Env& env, bool with24mp) {
 
 // The device keeps the frame-global solves: a frame that only changes parameters downstream of the dehaze (sharpen) is planned without the
 // accumulation sweep and the solve, and renders the same pixels as a session that has to solve.
+// The device copies of the colour tables (exec/gpu_device_copies.cpp): frames that move only the tone stage (exposure, white balance, tone
+// sliders) keep the uploaded lattice + overflow lattice and upload a new tone table; a colour change uploads a new lattice. The last frame of
+// such a drag is byte-identical to a fresh session's (no stale table bound).
+void testDeviceTables(Env& env) {
+  std::printf("== device tables: one lattice upload per colour stage ==\n");
+  const SourceImage src = makeTestImage(640, 427);
+  const CameraProfile& cam = env.cams.resolve("", "");
+  FastOptions fo;
+  Rig rig(env.be, src, cam);
+  const engine::CacheSlot lat = engine::slotOf(engine::NodeType::ColourLattice, true), tone = engine::kDeviceToneSlot;
+  auto render = [&](Rig& g, const EditParams& p) {
+    engine::point::Params r = engine::point::resolve(p, cam, nullptr);
+    int w = 0, h = 0;
+    std::string err;
+    std::uint8_t* px = g.render(p, r, src, fo, 41, w, h, nullptr, err);
+    CHECK(px != nullptr, "render: %s", err.c_str());
+    std::vector<std::uint8_t> v;
+    if (px) v.assign(px, px + std::size_t(w) * h * 4);
+    std::free(px);
+    return v;
+  };
+  EditParams p = baseParams();
+  p.toneStrength = 60.f;  // the tonal-class move on: every one of these drags makes a new tone table
+  render(rig, p);
+  void (*const drag[])(EditParams&) = {[](EditParams& q) { q.exposure += 0.4f; }, [](EditParams& q) { q.temperature += 12.f; },
+                                       [](EditParams& q) { q.contrast += 10.f; }};
+  std::vector<std::uint8_t> last;
+  for (auto f : drag) {
+    f(p);
+    last = render(rig, p);
+  }
+  CHECK(rig.es.cache().entries(lat).size() == 1, "tone-only frames uploaded %zu lattices", rig.es.cache().entries(lat).size());
+  CHECK(rig.es.cache().entries(tone).size() == 4, "%zu tone tables for 4 bakes", rig.es.cache().entries(tone).size());
+  Rig fresh(env.be, src, cam);
+  CHECK(render(fresh, p) == last, "the last frame of a tone drag differs from a fresh session's");
+  p.saturation += 15.f;
+  render(rig, p);
+  CHECK(rig.es.cache().entries(lat).size() == 2, "a colour change: %zu device lattices", rig.es.cache().entries(lat).size());
+}
+
 void testSolveCache(Env& env) {
   std::printf("== device solve cache: dehaze solve kept between frames ==\n");
   const SourceImage src = makeTestImage(900, 600);
@@ -822,7 +862,7 @@ void testSolveCache(Env& env) {
     EditParams p = baseParams();
     p.dehaze = 35;
     p.sharpen = float(sharpen);
-    Renderer r(p, cam, nullptr);
+    engine::point::Params r = engine::point::resolve(p, cam, nullptr);
     int w = 0, h = 0;
     std::string err;
     std::uint8_t* px = rig.render(p, r, src, fo, 41, w, h, st, err);
@@ -852,7 +892,7 @@ void testSolveCache(Env& env) {
     p.dehaze = 25;
     p.clarity = 35;
     p.sharpen = 30;
-    Renderer r(p, cam, nullptr);
+    engine::point::Params r = engine::point::resolve(p, cam, nullptr);
     int w = 0, h = 0;
     std::string err;
     std::uint8_t* x1 = rig.render(p, r, src, fo, 41, w, h, &f1, err);
@@ -880,7 +920,7 @@ void testSteadyState(Env& env) {
   std::size_t pooled = 0;
   for (int i = 0; i < 12; ++i) {
     p.exposure = 0.1f * float(i % 5);  // parameters change every frame: new bake, new lattice, same sizes
-    Renderer r(p, cam, nullptr);
+    engine::point::Params r = engine::point::resolve(p, cam, nullptr);
     int w, h;
     engine::GpuStats st;
     std::uint8_t* o = rig.render(p, r, src, FastOptions{}, 41, w, h, &st, err);
@@ -898,8 +938,7 @@ void testCApiHook(Env& env) {
   const SourceImage scene = makeTestImage(1400, 933);
   EditParams base = baseParams();
   const CameraProfile& cam = env.cams.resolve("", "");
-  Renderer r0(base, cam, nullptr);
-  const Image8 jpg = r0.render(scene);
+  const Image8 jpg = render8(base, cam, nullptr, scene);
   const std::string path = std::string(std::getenv("TEMP") ? std::getenv("TEMP") : ".") + "/dapple_gpu_hook_test.jpg";
   if (!writeJpeg(jpg, path)) {
     std::printf("  cannot write the test jpeg\n");
@@ -1070,6 +1109,7 @@ int main(int argc, char** argv) {
     return g_fail ? 1 : 0;
   }
   testStages(env);
+  testDeviceTables(env);
   if (!quick) {
     testHalfBudget(env);
     testDownscale(env);

@@ -8,19 +8,23 @@
 //
 // The C API is compiled into the executable (like dapple_film_tests): process singletons.
 #include "../deterministic.h"
-#include "../../core/src/c_api.cpp"
+#include "../../core/src/capi/session.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstring>
 #include <cstdio>
 #include <fstream>
 #include <map>
 #include <set>
 #include <sstream>
+#include <thread>
 
 #include "edit_params_fields.h"
 #include "engine/exec/engine_session.h"
 #include "engine/graph/graph.h"
+#include "parallel.h"
 
 namespace {
 
@@ -193,7 +197,10 @@ void testRegistry() {
     if (!used.bits.test(k) && P.info(ParamKey(k)).name != "ctx.activeParam") unused += P.info(ParamKey(k)).name + " ";
   std::printf("  %zu ParamKeys (%zu sliders), %d node types; keys no node declares: %s\n", P.size(), paramFields().size(),
               kNodeTypeCount, unused.empty() ? "(none)" : unused.c_str());
-  CHECK(unused.empty() || unused == "lutPath ");  // lutPath is covered by ctx.lutIdentity (the loaded LUT)
+  // Keys no node declares itself, each covered elsewhere: lutPath by ctx.lutIdentity (the loaded LUT); film_shoot / film_print / film_latitude
+  // by ctx.filmKeyEv / ctx.filmPrintEv (the C layer's film match resolves them); ctx.wantAnalysis / ctx.exact / ctx.wantOverflow select the
+  // wiring (which nodes exist), not what a node computes. (The deleted AssembledBake super-node declared every key.)
+  CHECK(unused == "film_shoot film_print film_latitude lutPath ctx.wantAnalysis ctx.exact ctx.wantOverflow ");
   // ParamSet hashing: equal inputs -> equal hashes, a change moves exactly that key
   const ParamSet a = ParamSet::make(inputs(edit0(), false, false));
   const ParamSet b = ParamSet::make(inputs(edit0(), false, false));
@@ -213,10 +220,14 @@ void testRegistry() {
 
 void testValidate() {
   const NodeRegistry& N = NodeRegistry::instance();
+  auto displayChain = [](Graph& g, NodeId src) {  // Source -> Resize -> Gain -> ToneColourExact: a display-referred image
+    const NodeId r = g.add(NodeType::Resize, {Edge{src}});
+    return g.add(NodeType::ToneColourExact, {Edge{g.add(NodeType::Gain, {Edge{r}})}});
+  };
   {
     Graph g;
     const NodeId s = g.add(NodeType::Source);
-    const NodeId r = g.add(NodeType::LegacyRender, {Edge{s}});
+    const NodeId r = g.add(NodeType::Pack8, {Edge{displayChain(g, s)}});
     g.markOutput(r, OutputRole::Frame);
     CHECK(g.validate(N).ok);
   }
@@ -224,24 +235,41 @@ void testValidate() {
     Graph g;
     const NodeId s = g.add(NodeType::Source);
     g.add(NodeType::ColourLattice);
-    const NodeId r = g.add(NodeType::LegacyRender, {Edge{s}});
+    const NodeId r = g.add(NodeType::Pack8, {Edge{displayChain(g, s)}});
     g.markOutput(r, OutputRole::Frame);
     const auto v = g.validate(N);
     CHECK(!v.ok && v.error.find("dead node") != std::string::npos);
   }
   {  // wrong input count
     Graph g;
-    const NodeId r = g.add(NodeType::LegacyRender);
+    const NodeId r = g.add(NodeType::Pack8);
     g.markOutput(r, OutputRole::Frame);
     CHECK(!g.validate(N).ok);
   }
   {  // domain: a Table where an Image is required
     Graph g;
     const NodeId l = g.add(NodeType::ColourLattice);
-    const NodeId r = g.add(NodeType::LegacyRender, {Edge{l}});
+    const NodeId r = g.add(NodeType::Pack8, {Edge{l}});
     g.markOutput(r, OutputRole::Frame);
     const auto v = g.validate(N);
     CHECK(!v.ok && v.error.find("domain") != std::string::npos);
+  }
+  {  // colour space: scene-linear pixels where display-encoded ones are required (Gain straight into the 8-bit pack)
+    Graph g;
+    const NodeId s = g.add(NodeType::Source);
+    const NodeId gain = g.add(NodeType::Gain, {Edge{g.add(NodeType::Resize, {Edge{s}})}});
+    const NodeId r = g.add(NodeType::Pack8, {Edge{gain}});
+    g.markOutput(r, OutputRole::Frame);
+    const auto v = g.validate(N);
+    CHECK(!v.ok && v.error.find("colour space") != std::string::npos);
+  }
+  {  // a pass-through node carries its input's space: Vignette after Gain is still scene-linear and the pack refuses it
+    Graph g;
+    const NodeId s = g.add(NodeType::Source);
+    const NodeId gain = g.add(NodeType::Gain, {Edge{g.add(NodeType::Resize, {Edge{s}})}});
+    const NodeId v0 = g.add(NodeType::Vignette, {Edge{gain}});
+    g.markOutput(g.add(NodeType::Pack8, {Edge{v0}}), OutputRole::Frame);
+    CHECK(!g.validate(N).ok);
   }
   {  // cycle / order
     Graph g;
@@ -261,11 +289,12 @@ void testValidate() {
   EditParams e2 = edit0();
   e2.exposure = 1.2f;
   const ParamSet b = ParamSet::make(inputs(e2, true, true, true));
-  CHECK(GraphBuilder::build(a).structureHash() == GraphBuilder::build(b).structureHash());
+  const FrameView none;
+  CHECK(GraphBuilder::build(a, none).structureHash() == GraphBuilder::build(b, none).structureHash());
   EditParams e3 = edit0();
   e3.toneStrength = 50.f;
   const ParamSet c = ParamSet::make(inputs(e3, true, true, true));
-  CHECK(GraphBuilder::build(a).structureHash() != GraphBuilder::build(c).structureHash());
+  CHECK(GraphBuilder::build(a, none).structureHash() != GraphBuilder::build(c, none).structureHash());
 }
 
 // ---- graph snapshots --------------------------------------------------------------------------------------------------------
@@ -339,10 +368,9 @@ std::vector<GScenario> graphScenarios() {
   return v;
 }
 
-// FramePlan for a scenario (what the renderer resolves: spatial after quality / region, geometry, vignette)
-FramePlan planFor(const ParamSet& ps) {
+// The point blocks of a scenario (what the renderer resolves: spatial after quality / region, geometry, vignette)
+FastOptions optsFor(const ParamSet& ps) {
   const FrameRequest& f = ps.frame();
-  Renderer r(ps.edit(), camA(), nullptr);
   FastOptions fo;
   fo.spatial = f.interactive ? SpatialQuality::Interactive : SpatialQuality::Full;
   fo.noise = f.noise;
@@ -350,7 +378,15 @@ FramePlan planFor(const ParamSet& ps) {
     fo.region.x0 = f.region[0]; fo.region.y0 = f.region[1]; fo.region.x1 = f.region[2]; fo.region.y1 = f.region[3];
     fo.region.outLongEdge = f.regionLongEdge;
   }
-  return r.framePlan(ps.ctx().srcW, ps.ctx().srcH, ps.ctx().sceneReferred, fo);
+  return fo;
+}
+point::Blocks planFor(const ParamSet& ps) {
+  engine::point::Params r = engine::point::resolve(ps.edit(), camA(), nullptr);
+  return engine::point::resolveFrame(r, ps.ctx().srcW, ps.ctx().srcH, ps.ctx().sceneReferred, optsFor(ps));
+}
+// the resolved blocks of the migrated node families for the same frame
+FrameBlocks blocksFor(const ParamSet& ps, const point::Blocks& plan) {
+  return resolveFrameBlocks(ps.edit(), point::facts(plan, optsFor(ps), ps.ctx().sceneReferred), {nullptr, plan.warp.field.get()});
 }
 
 std::string snapshotText(bool haveFilm) {
@@ -358,15 +394,16 @@ std::string snapshotText(bool haveFilm) {
   for (GScenario& s : graphScenarios()) {
     if (s.film && !haveFilm) continue;
     const ParamSet ps = ParamSet::make(s.in);
-    const FramePlan plan = planFor(ps);
-    for (GraphDetail d : {GraphDetail::Legacy, GraphDetail::Full}) {
-      Graph g = GraphBuilder::build(ps, d, &plan);
+    const point::Blocks plan = planFor(ps);
+    const FrameBlocks fb = blocksFor(ps, plan);
+    {
+      Graph g = GraphBuilder::build(ps, FrameView{&plan, &fb});
       const auto v = g.validate();
       if (!v.ok) {
-        std::printf("  scenario %s (%s) invalid: %s\n", s.name.c_str(), d == GraphDetail::Full ? "full" : "legacy", v.error.c_str());
+        std::printf("  scenario %s invalid: %s\n", s.name.c_str(), v.error.c_str());
         ++g_failures;
       }
-      out += "== " + s.name + (d == GraphDetail::Full ? " [full]\n" : " [legacy]\n") + g.dump(false);
+      out += "== " + s.name + "\n" + g.dump(false);
     }
   }
   return out;
@@ -451,16 +488,17 @@ void testKeys() {
   long checked = 0, declaredChecked = 0;
   for (GScenario& s : graphScenarios()) {
     const ParamSet base = ParamSet::make(s.in);
-    const FramePlan plan = planFor(base);
-    for (GraphDetail d : {GraphDetail::Legacy, GraphDetail::Full}) {
-      Graph g0 = GraphBuilder::build(base, d, &plan);
+    const point::Blocks plan = planFor(base);
+    const FrameBlocks fb = blocksFor(base, plan);
+    {
+      Graph g0 = GraphBuilder::build(base, FrameView{&plan, &fb});
       g0.computeKeys(base);
       for (std::size_t k = 0; k < P.size(); ++k)
         for (int variant = 0; variant < 2; ++variant) {
           ParamInputs in2 = s.in;
           if (!P.perturb(ParamKey(k), in2, variant)) continue;
           const ParamSet ps2 = ParamSet::make(in2);
-          Graph g1 = GraphBuilder::build(ps2, d, &plan);
+          Graph g1 = GraphBuilder::build(ps2, FrameView{&plan, &fb});
           g1.computeKeys(ps2);
           if (ps2.hash(ParamKey(k)) == base.hash(ParamKey(k))) continue;  // value did not actually change
           ParamMask moved;  // the key itself and every derived key that moved with it (film flags, quality)
@@ -502,7 +540,7 @@ std::vector<float> flat(const ToneAnalysis& a) {
   for (char c : a.key + "|" + a.range + "|" + a.nearest) v.push_back(float(c));
   return v;
 }
-std::vector<float> flat(const Renderer::TonePre& p) {
+std::vector<float> flat(const engine::point::TonePre& p) {
   std::vector<float> v = flat(p.analysis);
   v.push_back(p.has ? 1.f : 0.f);
   v.push_back(float(p.toneMove.size()));
@@ -533,7 +571,7 @@ TableRun runTables(const ParamInputs& in0, const NodeRegistry& reg, const Source
   in.ctx.lutIdentity = lut ? std::uintptr_t(lut->contentId()) : 0;
   in.ctx.cameraId = cam.id;
   const ParamSet ps = ParamSet::make(in);
-  Graph g = GraphBuilder::build(ps, GraphDetail::Legacy);
+  Graph g = GraphBuilder::build(ps, FrameView{});  // the table nodes do not depend on the frame's blocks
   g.computeKeys(ps, reg);
   const int n = std::clamp(ps.frame().bakeSize, 17, 65);
   const TableKeys tk = effectiveTableKeys(g, ps, n);
@@ -541,20 +579,18 @@ TableRun runTables(const ParamInputs& in0, const NodeRegistry& reg, const Source
   SourceImage proxy;
   proxy.sceneReferred = src.sceneReferred;
   proxy.linear = resizeToLongEdge(src.linear, 256);
-  Renderer r(ps.edit(), cam, lut);
-  r.setToneReach(ps.ctx().toneReach);
-  if (ps.ctx().hasProxy) r.setToneProxy(&proxy);
+  engine::point::Params r = engine::point::resolve(ps.edit(), cam, lut);
+  r.toneReach = ps.ctx().toneReach;
+  if (ps.ctx().hasProxy) engine::point::setToneProxy(r, &proxy);
   const TableEnv env{r, src};
   TableRun out;
   auto lattice = evalColourLattice(env, n);
   out.nodes[NodeType::ColourLattice] = {tk.lattice, *lattice};
-  Renderer::TonePre pre;
+  engine::point::TonePre pre;
   const bool move = ps.edit().toneStrength > 0.f;
   if (tk.hasPre) {
-    std::vector<float> lat = *lattice;
-    pre = evalToneAnalysisPre(env, &lat, n, ps.frame().fastAnalysis);
+    pre = evalToneAnalysisPre(env, lattice.get(), n, ps.frame().fastAnalysis);
     out.nodes[NodeType::ToneAnalysisPre] = {tk.pre, flat(pre)};
-    CHECK(lat == *lattice);  // the lattice is handed back unchanged
   }
   out.nodes[NodeType::ToneTable] = {tk.tone, flat(evalToneTable(env, (move && tk.hasPre) ? &pre : nullptr))};
   if (tk.hasAnalysis) out.nodes[NodeType::Analysis] = {tk.analysis, flat(evalAnalysis(env, tk.hasPre ? &pre : nullptr))};
@@ -567,7 +603,7 @@ struct ConformanceStats {
   std::vector<std::string> violations;
 };
 
-ConformanceStats runConformance(const std::vector<Baseline>& baselines, const NodeRegistry& reg, const Lut3D* lut) {
+ConformanceStats runConformance(const std::vector<Baseline>& baselines, const NodeRegistry& reg, const Lut3D* lut, int stride = 1, const char* onlyKey = nullptr) {
   const ParamRegistry& P = ParamRegistry::instance();
   const SourceImage scene = makeScene(96, 64, true), jpeg = makeScene(96, 64, false);
   ConformanceStats st;
@@ -590,7 +626,8 @@ ConformanceStats runConformance(const std::vector<Baseline>& baselines, const No
         }
       }
     };
-    for (std::size_t k = 0; k < P.size(); ++k)
+    for (std::size_t k = 0; k < P.size(); ++k) {
+      if ((onlyKey ? P.info(ParamKey(k)).name != onlyKey : int(k) % stride != 0)) continue;  // the small twin perturbs every fourth parameter, a control just the one it drops
       for (int variant = 0; variant < 2; ++variant) {
         ParamInputs in2 = b.in;
         if (!P.perturb(ParamKey(k), in2, variant)) {
@@ -602,6 +639,7 @@ ConformanceStats runConformance(const std::vector<Baseline>& baselines, const No
         ++st.runs;
         compare(other, P.info(ParamKey(k)).name);
       }
+    }
     {  // the camera cannot be varied through the registry: use a second real profile
       const TableRun other = runTables(b.in, reg, scene, jpeg, bl, camB());
       ++st.runs;
@@ -657,14 +695,20 @@ std::vector<Baseline> conformanceBaselines() {
   return v;
 }
 
-void testConformance() {
+void conformanceImpl(const std::vector<std::string>& only) {
   const NodeRegistry& N = NodeRegistry::instance();
   const std::string cube = writeCube();
   const auto lut = loadLut(cube);
   CHECK(lut != nullptr);
-  const auto baselines = conformanceBaselines();
+  std::vector<Baseline> baselines = conformanceBaselines();
+  if (!only.empty()) {  // a subset (the first, "plain_final", always stays: the negative controls run on it)
+    std::vector<Baseline> keep;
+    for (const Baseline& b : baselines)
+      if (keep.empty() || std::find(only.begin(), only.end(), b.name) != only.end()) keep.push_back(b);
+    baselines = keep;
+  }
   const auto t0 = Clock::now();
-  const ConformanceStats st = runConformance(baselines, N, lut.get());
+  const ConformanceStats st = runConformance(baselines, N, lut.get(), only.empty() ? 1 : 4);
   // Known deviations (docs/engine/pipeline-architecture.md 10.2, a3 notes). The harness is exact about them: the set of
   // (key, node) pairs must be inside this list, so a new undeclared dependency fails.
   //  - (fixed in a4b) crop / straighten / vignette: the tonal analysis (Renderer::bake -> analyzeTone) renders the proxy WITH
@@ -690,7 +734,7 @@ void testConformance() {
   std::printf("  known legacy deviations observed: %d evaluations over %zu (key, node) pairs\n", knownCount, seenKnown.size());
   std::printf("  table-node conformance: %zu baselines, %ld node evaluations, %ld equal-key checks (outputs bit-identical), %ld key-changed, %ld keys not perturbable alone (%.1f s)\n",
               baselines.size(), st.runs, st.equalKeyChecks, st.changedKeyChecks, st.skippedKeys, msSince(t0) / 1000.0);
-  CHECK(st.equalKeyChecks > 1000);
+  CHECK(st.equalKeyChecks > (only.empty() ? 1000 : 150));
 
   // negative control: a wrong declaration must be caught
   const ParamRegistry& P = ParamRegistry::instance();
@@ -698,7 +742,7 @@ void testConformance() {
   wrong.bits.reset(P.mustFind("contrast"));
   const NodeRegistry broken = N.withDeps(NodeType::ToneTable, wrong);
   std::vector<Baseline> one{baselines[0]};
-  const ConformanceStats bad = runConformance(one, broken, lut.get());
+  const ConformanceStats bad = runConformance(one, broken, lut.get(), 1, only.empty() ? nullptr : "contrast");
   bool caught = false;
   for (const auto& v : bad.violations) caught |= v.find("contrast") != std::string::npos && v.find("ToneTable") != std::string::npos;
   CHECK(caught);
@@ -706,45 +750,75 @@ void testConformance() {
   ParamMask wrong2 = N.desc(NodeType::ColourLattice).deps;
   wrong2.bits.reset(P.mustFind("saturation"));
   const NodeRegistry broken2 = N.withDeps(NodeType::ColourLattice, wrong2);
-  const ConformanceStats bad2 = runConformance(one, broken2, lut.get());
+  const ConformanceStats bad2 = runConformance(one, broken2, lut.get(), 1, only.empty() ? nullptr : "saturation");
   bool caught2 = false;
   for (const auto& v : bad2.violations) caught2 |= v.find("saturation") != std::string::npos;
   CHECK(caught2);
   std::printf("  negative control: ColourLattice declared without 'saturation' -> caught=%d\n", int(caught2));
 }
+void testConformance() { conformanceImpl({}); }
+// every parameter perturbed against the keys of the table nodes on three of the eight baselines (final, exact with overflow, modern fast), and both negative
+// controls: in the default run
+void testConformanceSmall() { conformanceImpl({"tone_move_exact", "modern_fast"}); }
 
-// ---- ResultCache ---------------------------------------------------------------------------------------------------------------
+// ---- ResultCache: byte budget, LRU weighted by cost, slots, device bytes -------------------------------------------------------------
 void testCache() {
-  ResultCache c;
-  c.setLimit(NodeType::ToneTable, 2);
-  auto put = [&](NodeType t, std::uint64_t key, std::uint64_t fam, int order) {
+  ResultCache c(ResultCache::Limits{3000, 2000});
+  auto put = [&](CacheSlot slot, std::uint64_t key, std::uint64_t fam, int order, std::size_t host, std::size_t device = 0, double costMs = 0) {
     ResultCache::Entry e;
+    e.slot = slot;
     e.key = {key, 1};
     e.family = {fam, 2};
     e.order = order;
     e.payload = std::make_shared<int>(int(key));
-    e.bytes = 4;
-    c.put(t, std::move(e));
+    e.hostBytes = host;
+    e.deviceBytes = device;
+    e.costMs = costMs;
+    c.put(std::move(e));
   };
-  put(NodeType::ToneTable, 1, 1, 0);
-  put(NodeType::ToneTable, 2, 2, 0);
-  put(NodeType::ToneTable, 3, 3, 0);  // evicts 1 (FIFO)
-  CHECK(!c.find(NodeType::ToneTable, {1, 1}));
-  CHECK(c.find(NodeType::ToneTable, {2, 1}));
-  CHECK(c.find(NodeType::ToneTable, {3, 1}));
-  put(NodeType::ColourLattice, 10, 7, 41);
-  put(NodeType::ColourLattice, 11, 7, 57);
-  put(NodeType::ColourLattice, 12, 8, 65);
+  const CacheSlot tone = slotOf(NodeType::ToneTable), lat = slotOf(NodeType::ColourLattice);
+  put(tone, 1, 1, 0, 1000);
+  put(tone, 2, 2, 0, 1000);
+  CHECK(c.find(tone, {1, 1}));       // 1 is now the most recently used
+  put(tone, 3, 3, 0, 1000);           // 3000 bytes: at the budget
+  put(tone, 4, 4, 0, 1000);           // over it: the least recently used (2) goes
+  CHECK(!c.contains(tone, {2, 1}));
+  CHECK(c.contains(tone, {1, 1}) && c.contains(tone, {3, 1}) && c.contains(tone, {4, 1}));
+  CHECK(c.hostBytes() == 3000);
+  CHECK(c.stats(tone).evictions == 1);
+  // cost weighs against recency: an expensive entry outlives cheaper, more recent ones
+  c.clear();
+  put(tone, 10, 10, 0, 1000, 0, 500.0);  // 500 ms to make
+  put(tone, 11, 11, 0, 1000);
+  put(tone, 12, 12, 0, 1000);
+  put(tone, 13, 13, 0, 1000);
+  CHECK(c.contains(tone, {10, 1}) && !c.contains(tone, {11, 1}));
+  // device bytes have their own budget; host entries are not evicted for them
+  c.clear();
+  put(slotOf(NodeType::Dehaze, true), 20, 20, 0, 0, 1500);
+  put(tone, 21, 21, 0, 1000);
+  put(slotOf(NodeType::Detail, true), 22, 22, 0, 0, 1500);  // over the device budget: the older device entry goes
+  CHECK(!c.contains(slotOf(NodeType::Dehaze, true), {20, 1}) && c.contains(slotOf(NodeType::Detail, true), {22, 1}) && c.contains(tone, {21, 1}));
+  CHECK(c.deviceBytes() == 1500 && c.hostBytes() == 1000);
+  // an entry larger than the budget stays (never the one being inserted), alone
+  put(tone, 30, 30, 0, 5000);
+  CHECK(c.contains(tone, {30, 1}) && !c.contains(tone, {21, 1}));
+  // family lookups (a finer lattice serves a coarser request), payloads outlive eviction
+  c.setLimits(ResultCache::Limits{0, 0});
+  put(lat, 40, 7, 41, 10);
+  put(lat, 41, 7, 57, 10);
+  put(lat, 42, 8, 65, 10);
   const Hash128 fam7{7, 2};
-  auto* e = c.findBest(NodeType::ColourLattice, fam7, 41);
-  CHECK(e && e->order == 57);                                      // the finest at least as fine as asked
-  CHECK(c.findBest(NodeType::ColourLattice, fam7, 49)->order == 57);
-  CHECK(!c.findBest(NodeType::ColourLattice, fam7, 58));           // none fine enough
-  CHECK(!c.findBest(NodeType::ColourLattice, {9, 2}, 17));         // other family
-  c.eraseIf(NodeType::ColourLattice, [](const ResultCache::Entry& x) { return x.family.a == 7; });
-  CHECK(c.entries(NodeType::ColourLattice).size() == 1);
-  CHECK(c.stats(NodeType::ToneTable).evictions == 1);
-  std::printf("  cache ok\n");
+  const ResultCache::Hit h = c.findBest(lat, fam7, 41);
+  CHECK(h && h.order == 57);  // the finest at least as fine as asked
+  CHECK(c.findBest(lat, fam7, 49).order == 57);
+  CHECK(!c.findBest(lat, fam7, 58));        // none fine enough
+  CHECK(!c.findBest(lat, {9, 2}, 17));      // other family
+  CHECK(c.containsFamily(lat, fam7));
+  c.eraseIf([&](const ResultCache::Entry& x) { return x.slot == lat && x.family.a == 7; });
+  CHECK(c.entries(lat).size() == 1);
+  CHECK(h.as<int>() && *h.as<int>() == 41);  // the hit still holds its payload
+  std::printf("  cache ok (byte budget, cost-weighted LRU, device budget, families)\n");
 }
 
 // ---- lattice reuse on the edit-bench drag sequences (gate of step a3) --------------------------------------------------------------------
@@ -756,7 +830,7 @@ struct SeqFrame {
 };
 
 // the frame() lists of cli/edit_bench.cpp (two scenarios, one session each, warm-up + repeat calls per list)
-std::vector<SeqFrame> benchSequence() {
+std::vector<SeqFrame> benchSequence(bool smallRun = false) {
   std::vector<SeqFrame> out;
   EditParams autoP = edit0();
   autoP.toneStrength = 60.f;
@@ -765,7 +839,8 @@ std::vector<SeqFrame> benchSequence() {
   heavy.hsl[kOrange].saturation = 15;
   heavy.gradeShadows = {220, 30, 0};
   heavy.gradeHighlights = {40, 25, 0};
-  const int repeat = 8;
+  const int repeat = smallRun ? 3 : 8;
+  const int le1 = smallRun ? 360 : 1080, le2 = smallRun ? 640 : 1600;  // the interactive and the final long edges (the small run: a 640 px source)
   for (const EditParams& base : {autoP, heavy}) {
     auto list = [&](const char* name, auto&& vary, int flags, int le) {
       for (int k = 0; k <= repeat; ++k) {
@@ -778,13 +853,13 @@ std::vector<SeqFrame> benchSequence() {
     auto sat = [](EditParams& q, int k) { q.saturation += 0.1f * float(k % 100); };
     auto clar = [](EditParams& q, int k) { q.clarity = float(k % 60); };
     auto none = [](EditParams&, int) {};
-    list("i1080_exposure", expo, DAPPLE_FRAME_INTERACTIVE, 1080);
-    list("i1080_saturation", sat, DAPPLE_FRAME_INTERACTIVE, 1080);
-    list("i1080_clarity", clar, DAPPLE_FRAME_INTERACTIVE, 1080);
-    list("i1600_exposure", expo, DAPPLE_FRAME_INTERACTIVE, 1600);
-    list("final1600_unchanged", none, 0, 1600);
-    list("final1600_exposure", expo, 0, 1600);
-    list("exact1600", none, DAPPLE_FRAME_EXACT, 1600);
+    list("i1080_exposure", expo, DAPPLE_FRAME_INTERACTIVE, le1);
+    list("i1080_saturation", sat, DAPPLE_FRAME_INTERACTIVE, le1);
+    list("i1080_clarity", clar, DAPPLE_FRAME_INTERACTIVE, le1);
+    list("i1600_exposure", expo, DAPPLE_FRAME_INTERACTIVE, le2);
+    list("final1600_unchanged", none, 0, le2);
+    list("final1600_exposure", expo, 0, le2);
+    list("exact1600", none, DAPPLE_FRAME_EXACT, le2);
   }
   return out;
 }
@@ -795,10 +870,9 @@ struct SeqResult {
   std::vector<double> ms;
 };
 
-SeqResult runSequence(int mode, const std::vector<SeqFrame>& seq) {
-  setModeOverride(mode);
+SeqResult runSequence(const std::vector<SeqFrame>& seq, int srcW = 1600, int srcH = 1067) {
   auto* s = new DappleSession;
-  s->source = makeScene(1600, 1067, true, 3);
+  s->source = makeScene(srcW, srcH, true, 3);
   s->camera = &camA();
   SeqResult r;
   for (const SeqFrame& f : seq) {
@@ -816,41 +890,245 @@ SeqResult runSequence(int mode, const std::vector<SeqFrame>& seq) {
     r.kinds += bakeCounters().latticeEvaluated.load() > ev0 ? 'B' : (bakeCounters().latticeReused.load() > re0 ? 'R' : 'H');
     std::uint64_t h = 1469598103934665603ull;
     for (std::size_t i = 0; i < std::size_t(im.width) * im.height * 4; ++i) h = (h ^ im.rgba[i]) * 1099511628211ull;
-    if (an)
-      for (const char* c = an; *c; ++c) h = (h ^ std::uint8_t(*c)) * 1099511628211ull;
+    if (an)  // the analysis without the frame's measured "timing" (wall times, not content)
+      for (const char *c = an, *end = std::strstr(an, ",\"timing\""); *c && c != end; ++c) h = (h ^ std::uint8_t(*c)) * 1099511628211ull;
     r.hashes.push_back(std::to_string(h));
     dapple_free_image(&im);
     dapple_free_string(an);
   }
   delete s;
-  setModeOverride(-1);
   return r;
 }
 
-void testReuse() {
-  const auto seq = benchSequence();
-  const SeqResult off = runSequence(0, seq), tables = runSequence(1, seq);  // 0 = the old Renderer path (oracle), 1 = the engine
+void reuseImpl(bool smallRun) {
+  const auto seq = benchSequence(smallRun);
+  const int W = smallRun ? 640 : 1600, H = smallRun ? 427 : 1067;
+  const SeqResult a = runSequence(seq, W, H), b = runSequence(seq, W, H);  // two fresh sessions
   auto count = [](const std::string& k, char c) { return int(std::count(k.begin(), k.end(), c)); };
-  std::printf("  edit-bench drag sequences (%zu frames, two scenarios): old bakes[3]: bake %d, lattice-reuse %d, full-hit %d | engine: bake %d, reuse %d, hit %d\n",
-              seq.size(), count(off.kinds, 'B'), count(off.kinds, 'R'), count(off.kinds, 'H'), count(tables.kinds, 'B'),
-              count(tables.kinds, 'R'), count(tables.kinds, 'H'));
-  CHECK(off.kinds.size() == tables.kinds.size());
-  CHECK(off.kinds == tables.kinds);  // identical reuse decisions frame by frame
-  CHECK(off.hashes == tables.hashes);  // and identical pixels + analysis
-  {  // per frame-type medians (ms), 1600x1067 synthetic source; informational, the gate-P numbers come from edit-bench on a RAW
-    std::map<std::string, std::vector<double>> g[2];
-    const SeqResult* rs[2] = {&off, &tables};
-    for (int m = 0; m < 2; ++m)
-      for (std::size_t i = 0; i < seq.size(); ++i)
-        if (i % 9 != 0) g[m][seq[i].label.substr(0, seq[i].label.find('/'))].push_back(rs[m]->ms[i]);  // skip each list's warm-up frame
-    auto med = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
-    for (const auto& [name, v] : g[0])
-      std::printf("    %-22s off %7.2f  engine %7.2f ms\n", name.c_str(), med(v), med(g[1][name]));
+  std::printf("  edit-bench drag sequences (%zu frames, two scenarios): bake %d, lattice-reuse %d, full-hit %d\n", seq.size(), count(a.kinds, 'B'), count(a.kinds, 'R'),
+              count(a.kinds, 'H'));
+  CHECK(a.kinds.size() == seq.size());
+  CHECK(a.kinds == b.kinds);    // the reuse decisions are deterministic frame by frame
+  CHECK(a.hashes == b.hashes);  // and so are the pixels + analysis
+  // the reuse rules of a drag, after the first frame of each list: a spatial-only drag (clarity) and an unchanged final frame hit the cached bake, a tone drag
+  // (exposure) reuses the colour lattice and rebuilds the tone table only, a colour drag (saturation) bakes the lattice again, the reference render bakes nothing
+  for (std::size_t i = 0; i < seq.size(); ++i) {
+    const std::string name = seq[i].label.substr(0, seq[i].label.find('/'));
+    if (seq[i].label.substr(seq[i].label.find('/') + 1) == "0") continue;
+    const char k = a.kinds[i];
+    if (name.find("clarity") != std::string::npos || name.find("unchanged") != std::string::npos || name.find("exact") != std::string::npos) CHECK(k == 'H');
+    // the first exposure drag rebuilds the tone table; a later one over the same values finds those bakes still cached (byte budget, not three slots)
+    else if (name.find("i1080_exposure") != std::string::npos) CHECK(k == 'R');
+    else if (name.find("exposure") != std::string::npos) CHECK(k == 'R' || k == 'H');
+    else if (name.find("saturation") != std::string::npos) CHECK(k == 'B');
+    const bool hitOk = k == 'H' && name.find("exposure") != std::string::npos;
+    if (!hitOk && k != (name.find("clarity") != std::string::npos || name.find("unchanged") != std::string::npos || name.find("exact") != std::string::npos ? 'H' : name.find("exposure") != std::string::npos ? 'R' : 'B'))
+      std::printf("  frame %s: kind %c\n", seq[i].label.c_str(), k);
   }
-  if (off.kinds != tables.kinds) {
-    std::printf("  old   %s\n  new   %s\n", off.kinds.c_str(), tables.kinds.c_str());
+  {  // per frame-type medians (ms), 1600x1067 synthetic source; informational, the gate-P numbers come from edit-bench on a RAW
+    std::map<std::string, std::vector<double>> g;
+    for (std::size_t i = 0; i < seq.size(); ++i)
+      if (i % 9 != 0) g[seq[i].label.substr(0, seq[i].label.find('/'))].push_back(a.ms[i]);  // skip each list's warm-up frame
+    auto med = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
+    for (const auto& [name, v] : g) std::printf("    %-22s %7.2f ms\n", name.c_str(), med(v));
   }
 }
+void testReuse() { reuseImpl(false); }
+
+// ---- which tables a pad drag re-bakes -------------------------------------------------------------------------------------------
+// The minimal-key contract of the table nodes for the parameters of the app's pads (exposure / white balance / tone / colour): the
+// colour lattice and the overflow lattice are functions of the colour stage alone, so exposure, white balance and the tone sliders keep
+// them (only the tonal analysis and the tone table follow); a colour slider re-bakes them. Then the same on real frames: the bake of
+// a tone-only change shares the cached lattice (no copy), and its pixels + analysis equal a fresh session's.
+void testTables() {
+  const NodeRegistry& reg = NodeRegistry::instance();
+  struct Change {
+    const char* name;
+    void (*apply)(EditParams&);
+    bool colour;  // the colour stage moves
+    bool tone;    // the tone table moves without the tonal-class move (the move makes it follow everything the analysis sees)
+  };
+  const Change changes[] = {
+      {"exposure", [](EditParams& q) { q.exposure += 0.5f; }, false, false},
+      {"temp", [](EditParams& q) { q.temperature += 15.f; }, false, true},
+      {"tint", [](EditParams& q) { q.tint += 10.f; }, false, true},
+      {"contrast", [](EditParams& q) { q.contrast += 20.f; }, false, true},
+      {"highlights", [](EditParams& q) { q.highlights -= 30.f; }, false, true},
+      {"vibrance", [](EditParams& q) { q.vibrance += 30.f; }, true, false},
+      {"saturation", [](EditParams& q) { q.saturation += 15.f; }, true, false},
+  };
+  for (const float strength : {60.f, 0.f}) {
+    for (const Change& c : changes) {
+      EditParams a = edit0(), b = edit0();
+      a.toneStrength = b.toneStrength = strength;
+      c.apply(b);
+      auto keysOf = [&](const EditParams& e) {
+        ParamInputs in = inputs(e, true, true, true);  // an interactive frame with the fast analysis, as in a drag
+        in.frame.wantOverflow = true;                  // a GPU frame
+        const ParamSet ps = ParamSet::make(in);
+        Graph g = GraphBuilder::build(ps, FrameView{});
+        g.computeKeys(ps, reg);
+        return effectiveTableKeys(g, ps, 57);
+      };
+      const TableKeys ka = keysOf(a), kb = keysOf(b);
+      CHECK((ka.lattice != kb.lattice) == c.colour);
+      CHECK(ka.hasOverflow && kb.hasOverflow && (ka.overflow != kb.overflow) == c.colour);
+      CHECK(ka.hasPre && ka.pre != kb.pre);  // the fast tonal analysis sees every one of them
+      CHECK((ka.tone != kb.tone) == (strength > 0.f || c.tone));
+      std::printf("  %-10s move %-3s: lattice %s, overflow %s, analysis re-baked, tone table %s\n", c.name, strength > 0.f ? "on" : "off",
+                  ka.lattice != kb.lattice ? "re-baked" : "kept", ka.overflow != kb.overflow ? "re-baked" : "kept", ka.tone != kb.tone ? "re-baked" : "kept");
+    }
+  }
+
+  // real frames: the lattice is evaluated once for a tone-only drag and shared by every bake that uses it
+  const SourceImage src = makeScene(640, 427, true, 3);
+  SourceImage proxy;
+  proxy.sceneReferred = true;
+  proxy.linear = resizeToLongEdge(src.linear, 256);
+  auto render = [&](EngineSession& es, const EditParams& p, FrameResult& res) {
+    engine::point::Params r = engine::point::resolve(p, camA(), nullptr);
+    engine::point::setToneProxy(r, &proxy);
+    FrameJob job{p, r, src, &proxy, camA(), nullptr, {}, {}, {}};
+    job.request.bakeSize = 57;
+    job.request.wantAnalysis = true;
+    job.request.fastAnalysis = true;
+    job.fastOptions.spatial = SpatialQuality::Interactive;
+    CHECK(es.renderFrame(job, res));
+  };
+  auto analysisKey = [](const ToneAnalysis& a) {
+    std::string k = a.nearest + "/" + a.key + "/" + a.range;
+    for (float v : a.histogram) k += " " + std::to_string(v);
+    return k + " " + std::to_string(a.p5) + " " + std::to_string(a.p50) + " " + std::to_string(a.p95);
+  };
+  EngineSession es;
+  EditParams p = edit0();
+  p.toneStrength = 60.f;
+  std::vector<std::pair<std::vector<std::uint8_t>, std::string>> last;
+  const auto ev0 = bakeCounters().latticeEvaluated.load();
+  for (const Change& c : changes) {
+    if (c.colour) continue;
+    c.apply(p);
+    FrameResult res;
+    render(es, p, res);
+    CHECK(res.rgba != nullptr);
+    last.push_back({std::vector<std::uint8_t>(res.rgba, res.rgba + std::size_t(res.w) * res.h * 4), analysisKey(res.analysis)});
+    std::free(res.rgba);
+  }
+  CHECK(bakeCounters().latticeEvaluated.load() == ev0 + 1);  // one lattice for exposure, white balance and tone
+  const std::vector<ResultCache::Entry> bakes = es.cache().entries(kBakeSlot);
+  CHECK(bakes.size() >= 2);
+  for (const ResultCache::Entry& b : bakes) CHECK(static_cast<const BakedLut*>(b.payload.get())->rgb == static_cast<const BakedLut*>(bakes[0].payload.get())->rgb);
+  CHECK(es.cache().entries(slotOf(NodeType::ColourLattice)).size() == 1);
+  {  // the last frame of the drag equals a fresh session's (the shared lattice carries nothing of the frames before)
+    EngineSession fresh;
+    FrameResult res;
+    render(fresh, p, res);
+    CHECK(res.rgba && std::equal(last.back().first.begin(), last.back().first.end(), res.rgba));
+    CHECK(analysisKey(res.analysis) == last.back().second);
+    std::free(res.rgba);
+  }
+  // a colour change bakes a second lattice; the first stays shared by the bakes that hold it
+  p.saturation += 15.f;
+  FrameResult res;
+  render(es, p, res);
+  std::free(res.rgba);
+  CHECK(bakeCounters().latticeEvaluated.load() == ev0 + 3);  // + the fresh session's
+
+  // ---- the interactive lattice (section 57): an interactive frame that must bake the colour lattice bakes the smaller one -------------------------------
+  // the app asks for 57 on every interactive frame and for the default size (65) on the settled frame
+  const int nI = interactiveLatticeN();
+  CHECK(nI > 0 && nI < 57);
+  auto renderI = [&](EngineSession& es2, const EditParams& e, bool interactive, FrameResult& r) {
+    engine::point::Params pr = engine::point::resolve(e, camA(), nullptr);
+    engine::point::setToneProxy(pr, &proxy);
+    FrameJob job{e, pr, src, &proxy, camA(), nullptr, {}, {}, {}};
+    job.request.bakeSize = interactive ? 57 : 65;
+    job.request.interactive = interactive;
+    job.request.wantAnalysis = true;
+    job.request.fastAnalysis = interactive;
+    job.fastOptions.spatial = interactive ? SpatialQuality::Interactive : SpatialQuality::Full;
+    CHECK(es2.renderFrame(job, r));
+  };
+  auto hashOf = [](const FrameResult& r) {
+    std::uint64_t h = 1469598103934665603ull;
+    for (std::size_t i = 0; i < std::size_t(r.w) * r.h * 4; ++i) h = (h ^ r.rgba[i]) * 1099511628211ull;
+    return h;
+  };
+  auto latOrders = [](EngineSession& es2) {
+    std::vector<int> o;
+    for (const ResultCache::Entry& le : es2.cache().entries(slotOf(NodeType::ColourLattice))) o.push_back(le.order);
+    std::sort(o.begin(), o.end());
+    return o;
+  };
+  {
+    EngineSession es2;
+    EditParams q = edit0();
+    q.toneStrength = 60.f;
+    auto count = [] { return bakeCounters().latticeEvaluated.load(); };
+    // a colour drag bakes the small lattice on every frame
+    std::uint64_t c0 = count();
+    for (int i = 0; i < 6; ++i) {
+      q.saturation = float(10 + 6 * i);
+      FrameResult r;
+      renderI(es2, q, true, r);
+      CHECK(r.bake == FrameResult::Bake::LatticeBake && r.rgba);
+      CHECK(r.bakeN == nI);
+      std::free(r.rgba);
+    }
+    CHECK(count() == c0 + 6);
+    for (const int o : latOrders(es2)) CHECK(o == nI);
+    // exposure, white balance and tone drags keep the lattice they have: no bake at all
+    c0 = count();
+    for (const Change& c : changes) {
+      if (c.colour) continue;
+      c.apply(q);
+      FrameResult r;
+      renderI(es2, q, true, r);
+      CHECK(r.bake != FrameResult::Bake::LatticeBake && r.bakeN == nI && r.rgba);
+      std::free(r.rgba);
+    }
+    CHECK(count() == c0);
+    // the settled frame bakes the full lattice once and equals the settled frame of a session that never dragged
+    FrameResult settled;
+    renderI(es2, q, false, settled);
+    CHECK(settled.bake == FrameResult::Bake::LatticeBake && settled.bakeN == 65 && count() == c0 + 1);
+    {
+      EngineSession fresh2;
+      FrameResult f;
+      renderI(fresh2, q, false, f);
+      CHECK(f.bakeN == 65 && hashOf(f) == hashOf(settled));
+      std::free(f.rgba);
+    }
+    // the next drag: the same colour stage reuses the settled lattice (nothing is baked at 57), a new colour value bakes the small one
+    c0 = count();
+    for (int i = 0; i < 3; ++i) {
+      q.exposure += 0.1f;
+      FrameResult r;
+      renderI(es2, q, true, r);
+      CHECK(r.bake != FrameResult::Bake::LatticeBake && r.bakeN == 65);
+      std::free(r.rgba);
+    }
+    CHECK(count() == c0);
+    for (int i = 0; i < 3; ++i) {
+      q.saturation += 5.f;
+      FrameResult r;
+      renderI(es2, q, true, r);
+      CHECK(r.bake == FrameResult::Bake::LatticeBake && r.bakeN == nI);
+      std::free(r.rgba);
+    }
+    CHECK(count() == c0 + 3);
+    // settle again, then a second drag over the first colour values: every lattice is still one of the two sizes
+    FrameResult settled2;
+    renderI(es2, q, false, settled2);
+    CHECK(settled2.bakeN == 65 && count() == c0 + 4);
+    std::free(settled2.rgba);
+    for (const int o : latOrders(es2)) CHECK(o == nI || o == 65);
+    std::free(settled.rgba);
+    std::printf("  interactive lattice %d: colour drag bakes %d, tone/exposure/wb reuse, settle bakes 65 once and equals a fresh settled frame\n", nI, nI);
+  }
+}
+// the same drag sequences on a 640 px source (shorter lists): the reuse rules and determinism of the engine: in the default run
+void testReuseSmall() { reuseImpl(true); }
 
 // ---- planner / graph overhead --------------------------------------------------------------------------------------------------------
 void testOverhead() {
@@ -869,23 +1147,28 @@ void testOverhead() {
     le.key = {std::uint64_t(i + 1), 9};
     le.family = {std::uint64_t(i + 1), 8};
     le.order = 57;
-    cache.put(NodeType::ColourLattice, le);
-    cache.put(NodeType::LegacyRender, le);
+    le.slot = slotOf(NodeType::ColourLattice);
+    cache.put(le);
+    le.slot = kBakeSlot;
+    cache.put(le);
   }
   volatile std::uint64_t sink = 0;
-  auto frame = [&](GraphDetail detail) {
+  const ParamSet psv = ParamSet::make(in);
+  const point::Blocks plan = planFor(psv);
+  const FrameBlocks fb = blocksFor(psv, plan);
+  auto frame = [&](bool withBlocks) {
     const ParamSet ps = ParamSet::make(in);
-    Graph g = GraphBuilder::build(ps, detail);
+    Graph g = GraphBuilder::build(ps, withBlocks ? FrameView{&plan, &fb} : FrameView{});
     const ValidationResult v = g.validate();
     g.computeKeys(ps);
     const TableKeys tk = effectiveTableKeys(g, ps, 57);
     const NodeInstance* lat = g.find(NodeType::ColourLattice);
-    cache.findBest(NodeType::ColourLattice, lat->family, 57);
-    cache.find(NodeType::LegacyRender, tk.tone);
-    cache.find(NodeType::Analysis, tk.analysis);
+    cache.findBest(slotOf(NodeType::ColourLattice), lat->family, 57);
+    cache.find(kBakeSlot, tk.tone);
+    cache.find(slotOf(NodeType::Analysis), tk.analysis);
     sink = sink + (v.ok ? 1 : 0) + tk.tone.a;
   };
-  auto measure = [&](GraphDetail d) {
+  auto measure = [&](bool d) {
     double best = 1e9;
     for (int round = 0; round < 7; ++round) {
       const int N = 4000;
@@ -895,17 +1178,17 @@ void testOverhead() {
     }
     return best;
   };
-  const double legacyUs = measure(GraphDetail::Legacy);
-  const double fullUs = measure(GraphDetail::Full);
+  const double legacyUs = measure(false);  // the frame graph without blocks (no optional node wired)
+  const double fullUs = measure(true);     // with the frame's blocks (every optional node of this edit wired)
   // the old keys
   SourceImage proxy = makeScene(64, 43, true);
-  Renderer r(e, camA(), nullptr);
-  r.setToneProxy(&proxy);
+  engine::point::Params r = engine::point::resolve(e, camA(), nullptr);
+  engine::point::setToneProxy(r, &proxy);
   double oldUs = 1e9;
   for (int round = 0; round < 7; ++round) {
     const int N = 4000;
     const auto t0 = Clock::now();
-    for (int i = 0; i < N; ++i) sink = sink + r.pointKey().size() + r.colourKey().size();
+    for (int i = 0; i < N; ++i) sink = sink + engine::point::pointKey(r).size() + engine::point::colourKey(r).size();
     oldUs = std::min(oldUs, msSince(t0) * 1000.0 / N);
   }
   // stage costs
@@ -921,13 +1204,13 @@ void testOverhead() {
   };
   const double makeUs = stage([&] { sink = sink + ParamSet::make(in).hash(0).a; });
   const ParamSet ps0 = ParamSet::make(in);
-  const double buildUs = stage([&] { sink = sink + GraphBuilder::build(ps0, GraphDetail::Legacy).nodes().size(); });
-  Graph g0 = GraphBuilder::build(ps0, GraphDetail::Legacy);
+  const double buildUs = stage([&] { sink = sink + GraphBuilder::build(ps0, FrameView{&plan, &fb}).nodes().size(); });
+  Graph g0 = GraphBuilder::build(ps0, FrameView{&plan, &fb});
   const double valUs = stage([&] { sink = sink + g0.validate().ok; });
   const double keyUs = stage([&] { g0.computeKeys(ps0); sink = sink + g0.nodes().back().key.a; });
   const double budgetUs = 200.0 * 0.14;  // 0.2 ms on the low-end profile, host runs ~1/0.14 faster (risk 8)
-  std::printf("  per-frame engine overhead (host, best of 7x4000): legacy graph %.2f us, full graph %.2f us; old pointKey+colourKey %.2f us\n"
-              "    legacy-graph stages: ParamSet::make %.2f, build %.2f, validate %.2f, keys %.2f us\n"
+  std::printf("  per-frame engine overhead (host, best of 7x4000): tables graph %.2f us, full graph %.2f us; old pointKey+colourKey %.2f us\n"
+              "    tables-graph stages: ParamSet::make %.2f, build %.2f, validate %.2f, keys %.2f us\n"
               "    budget: 200 us on the low-end profile x 0.14 = %.0f us on this host\n",
               legacyUs, fullUs, oldUs, makeUs, buildUs, valUs, keyUs, budgetUs);
   CHECK(legacyUs < budgetUs);
@@ -936,17 +1219,249 @@ void testOverhead() {
 
 }  // namespace
 
+// ---- a long editing session: table time and cache size stay bounded ---------------------------------------------------------------
+// The app's alternating pad drags (exposure with film, then the colour pad, ...) for 1200 interactive frames on one session. Every frame of a drag has new
+// values, so every frame puts its own small entries (an assembled bake, a tone table, the tonal analysis): with byte budgets alone those piled up by the
+// thousand and the frame's table stage walked them (the lattice retention scanned every lattice against every bake), so the same drag's table time grew
+// through a session (a phone: 12.5 -> 30 - 35 ms, assembly 0.3 -> 16 ms). Asserted: the cache stays within its entry cap, the assembly stays small, the
+// late frames' table time is the early frames'.
+void testLongSession() {
+  const SourceImage src = makeScene(480, 320, true, 5);
+  SourceImage proxy;
+  proxy.sceneReferred = true;
+  proxy.linear = resizeToLongEdge(src.linear, 256);
+  EngineSession es;
+  const bool film = g_lib != nullptr;
+  auto frame = [&](const EditParams& p, FrameResult& res) {
+    engine::point::Params r = engine::point::resolve(p, camA(), nullptr);
+    engine::point::setToneProxy(r, &proxy);
+    FrameJob job{p, r, src, &proxy, camA(), nullptr, {}, {}, {}};
+    job.request.bakeSize = 57;
+    job.request.wantAnalysis = true;
+    job.request.fastAnalysis = true;
+    job.fastOptions.spatial = SpatialQuality::Interactive;
+    const bool ok = es.renderFrame(job, res);
+    CHECK(ok);
+    std::free(res.rgba);
+    res.rgba = nullptr;
+  };
+  const int drags = 60, perDrag = 20;
+  std::vector<double> tables, assemble;
+  std::size_t maxEntries = 0, maxBakes = 0;
+  for (int dg = 0; dg < drags; ++dg) {
+    for (int f = 0; f < perDrag; ++f) {
+      EditParams p = edit0();
+      p.toneStrength = 60.f;
+      if (film) p.filmStock = "kodak_portra_400", p.filmStrength = 100.f;
+      const float x = -1.f + 2.f * float(f) / float(perDrag - 1) + 0.0173f * float(dg);  // a new value every frame of the session
+      if (dg % 2 == 0) p.exposure = x;
+      else p.temperature = 30.f * x, p.vibrance = 55.f * x, p.saturation = 25.f * x;
+      FrameResult res;
+      frame(p, res);
+      tables.push_back(res.cpu.tablesMs);
+      assemble.push_back(res.cpu.assembleMs);
+      maxEntries = std::max(maxEntries, es.cache().size());
+      maxBakes = std::max(maxBakes, es.cache().refs(kBakeSlot).size());
+    }
+  }
+  auto median = [](std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    return v[v.size() / 2];
+  };
+  const std::size_t n = tables.size(), w = 200;
+  const double early = median(std::vector<double>(tables.begin() + 40, tables.begin() + 40 + w)), late = median(std::vector<double>(tables.end() - w, tables.end()));
+  const double asmLate = median(std::vector<double>(assemble.end() - w, assemble.end()));
+  std::printf("  %zu frames (film %s): cache entries max %zu (cap %zu), bakes max %zu, table ms median early %.2f late %.2f, assembly late %.3f ms\n", n, film ? "on" : "off",
+              maxEntries, ResultCache::kDefaultEntries, maxBakes, early, late, asmLate);
+  CHECK(maxEntries <= ResultCache::kDefaultEntries);
+  CHECK(late <= early * 1.5 + 1.0);
+  CHECK(asmLate < 0.15);  // desktop: 0.012 ms after, 0.40 ms (and growing with the session) before
+}
+
+// ---- touch-down: the pool's workers are running when the first frame of a drag comes ----------------------------------------------
+// dapple_session_touch_hint (pointer-down, before the first movement) heats the frame pool: its workers spin on their cores for the burst, so the first
+// frame's jobs are joined by running workers. Before, the hint only warmed the GPU; the frame's WarmScope woke the workers when that frame had already
+// started (a phone: the first frame's table stage 35 - 61 ms against 11 - 15 for the rest of the drag). Asserted with the pool's count of jobs a worker
+// joined from sleep: none after the hint, some after the same pause without it (the control that the count sees a cold pool).
+void testTouchHeat() {
+  ThreadPool& pool = ThreadPool::instance();
+  if (pool.size() < 2) {
+    std::printf("  one thread: nothing to heat\n");
+    return;
+  }
+  std::atomic<int> sink{0};
+  auto job = [&] { pool.run(pool.size() * 4, 1, [&](int a, int b) { sink.fetch_add(b - a); }); };
+  job();
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));  // the workers sleep
+  const std::uint64_t c0 = pool.coldStarts();
+  job();
+  const std::uint64_t cold = pool.coldStarts() - c0;
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  pool.heat(200);  // what dapple_session_touch_hint(session, burst > 0) does for the CPU (frame.cpp)
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));  // touch-down to the first movement
+  const std::uint64_t c1 = pool.coldStarts();
+  job();
+  const std::uint64_t heated = pool.coldStarts() - c1;
+  std::printf("  workers joining from sleep: %llu after a 300 ms pause, %llu after the same pause with the touch heat (%d threads)\n", (unsigned long long)cold,
+              (unsigned long long)heated, pool.size());
+  CHECK(cold > 0);
+  CHECK(heated == 0);
+}
+
+// Interactive film frames change their match values smoothly (docs/engine/pipeline-architecture.md section 57): a steady film_shoot drag with the async
+// match on and an injected clock; no step of the used film / print EV exceeds the easing's share of the distance to the landed target, and the settled
+// frame after the drag renders what a fresh session renders for the same parameters.
+double g_easeClock = 0.0;
+double easeClock() { return g_easeClock; }
+std::uint64_t hashImage(const DappleImage& im) {
+  std::uint64_t h = 1469598103934665603ull;
+  for (std::size_t i = 0; i < std::size_t(im.width) * im.height * 4; ++i) h = (h ^ im.rgba[i]) * 1099511628211ull;
+  return h;
+}
+void testFilmEase() {
+  if (!g_lib) {
+    std::printf("  no film pack\n");
+    return;
+  }
+  capi::setFilmClockForTest(&easeClock);
+  auto render = [&](DappleSession* s, float shoot, int flags, DappleImage* im) {
+    char json[160];
+    std::snprintf(json, sizeof json, "{\"film\": \"kodak_portra_400\", \"film_strength\": 100, \"film_shoot\": %.4f}", double(shoot));
+    DappleFrameRequest rq{};
+    rq.size = sizeof rq;
+    rq.long_edge = 320;
+    rq.flags = flags;
+    return dapple_session_render_frame(s, json, nullptr, &rq, im, nullptr);
+  };
+  auto* s = new DappleSession;
+  s->source = makeScene(1600, 1067, true, 3);
+  s->camera = &camA();
+  const double dt = 0.033, a = 1.0 - std::exp(-dt / 0.08);
+  std::vector<float> used;
+  float jump = 0.f, worst = 0.f;
+  int landings = 0;
+  float lastTarget = 1e9f;
+  float prevEv = 0.f, prevPev = 0.f;
+  for (int i = 0; i < 90; ++i) {
+    g_easeClock += dt;
+    DappleImage im{};
+    CHECK(render(s, -0.6f + 0.012f * float(i), DAPPLE_FRAME_INTERACTIVE, &im) == DAPPLE_OK);
+    dapple_free_image(&im);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));  // the background solves land in between
+    float ev, pev, tev, tpev;
+    {
+      std::lock_guard<std::mutex> lk(s->keyMtx);
+      ev = s->filmUsed.ev, pev = s->filmUsed.pev;
+      const auto it = s->stockLast.find("kodak_portra_400");
+      tev = it != s->stockLast.end() ? it->second.filmEv : ev;
+      tpev = it != s->stockLast.end() ? it->second.printEv : pev;
+    }
+    if (i > 0) {
+      const float step = std::fabs(ev - prevEv) + std::fabs(pev - prevPev);
+      const float dist = std::fabs(tev - prevEv) + std::fabs(tpev - prevPev);  // distance of the newest landed target from what the last frame showed
+      if (std::getenv("DAPPLE_EASE_DUMP")) std::printf("  %d used %.4f %.4f target %.4f %.4f\n", i, double(ev), double(pev), double(tev), double(tpev));
+      worst = std::max(worst, step);
+      jump = std::max(jump, dist);
+      CHECK(step <= float(a) * dist + 0.004f * 2.f + 1e-4f);
+    }
+    if (tev != lastTarget) ++landings, lastTarget = tev;
+    prevEv = ev, prevPev = pev;
+  }
+  std::printf("  landings %d, largest step %.4f EV, largest distance to target %.4f EV, ease share per frame %.3f\n", landings, double(worst), double(jump), a);
+  CHECK(landings >= 2 && jump > 0.02f);  // the drag must actually move the target, or the check above proves nothing
+  CHECK(worst <= float(a) * jump + 0.01f);
+  // settled frame: exact match, same pixels as a session that never saw an interactive frame
+  DappleImage ia{}, ib{};
+  CHECK(render(s, 0.5f, 0, &ia) == DAPPLE_OK);
+  auto* f = new DappleSession;
+  f->source = makeScene(1600, 1067, true, 3);
+  f->camera = &camA();
+  CHECK(render(f, 0.5f, 0, &ib) == DAPPLE_OK);
+  CHECK(ia.rgba && ib.rgba && hashImage(ia) == hashImage(ib));
+  dapple_free_image(&ia);
+  dapple_free_image(&ib);
+  delete s;
+  delete f;
+  capi::setFilmClockForTest(nullptr);
+}
+
+// A steady film_print / film_black drag with the print worker on: the coarse print table of a frame's own values lands a few frames late, so without easing the
+// picture shows a stale table and jumps when the bake lands (section 60). With the easing no per-frame change of the mean luminance exceeds a small multiple of the
+// drag's own per-frame change; the settled frame is a fresh session's settled frame. (DAPPLE_FILM_EASE=0 makes the largest step several times the drag's rate.)
+double meanLuma(const DappleImage& im) {
+  double s = 0;
+  const std::size_t n = std::size_t(im.width) * im.height;
+  for (std::size_t i = 0; i < n; ++i) s += 0.2126 * im.rgba[4 * i] + 0.7152 * im.rgba[4 * i + 1] + 0.0722 * im.rgba[4 * i + 2];
+  return s / (255.0 * double(n));
+}
+void testFilmPrintEase() {
+  if (!g_lib) {
+    std::printf("  no film pack\n");
+    return;
+  }
+  g_easeClock = 100.0;
+  capi::setFilmClockForTest(&easeClock);
+  auto render = [&](DappleSession* s, float pr, float bl, int flags, DappleImage* im) {
+    char json[200];
+    std::snprintf(json, sizeof json, "{\"film\": \"kodak_portra_400\", \"film_strength\": 100, \"film_print\": %.4f, \"film_black\": %.4f}", double(pr), double(bl));
+    DappleFrameRequest rq{};
+    rq.size = sizeof rq;
+    rq.long_edge = 320;
+    rq.flags = flags;
+    rq.active_param = (flags & DAPPLE_FRAME_INTERACTIVE) ? "film_print" : nullptr;
+    return dapple_session_render_frame(s, json, nullptr, &rq, im, nullptr);
+  };
+  auto* s = new DappleSession;
+  s->source = makeScene(1600, 1067, true, 3);
+  s->camera = &camA();
+  const int N = 70;
+  std::vector<double> y;
+  for (int i = 0; i < N; ++i) {
+    g_easeClock += 0.033;
+    DappleImage im{};
+    CHECK(render(s, -0.7f + 0.02f * float(i), 0.4f - 0.01f * float(i), DAPPLE_FRAME_INTERACTIVE, &im) == DAPPLE_OK);
+    y.push_back(meanLuma(im));
+    dapple_free_image(&im);
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+  }
+  double worst = 0, rate = std::fabs(y[N - 1] - y[0]) / double(N - 1);
+  for (int i = 1; i < N; ++i) worst = std::max(worst, std::fabs(y[i] - y[i - 1]));
+  std::printf("  print drag: largest luminance step %.4f, drag rate %.4f per frame (%.1fx)\n", worst, rate, worst / std::max(rate, 1e-9));
+  CHECK(rate > 0.0005);  // the drag must change the picture
+  CHECK(worst <= 4.0 * rate + 0.004);
+  // let the repaint-driven convergence run: a stopped finger ends on the target (the eased table snaps within an 8-bit code)
+  DappleImage ia{}, ib{};
+  CHECK(render(s, 0.7f, -0.3f, 0, &ia) == DAPPLE_OK);
+  auto* f = new DappleSession;
+  f->source = makeScene(1600, 1067, true, 3);
+  f->camera = &camA();
+  CHECK(render(f, 0.7f, -0.3f, 0, &ib) == DAPPLE_OK);
+  CHECK(ia.rgba && ib.rgba && hashImage(ia) == hashImage(ib));
+  dapple_free_image(&ia);
+  dapple_free_image(&ib);
+  delete s;
+  delete f;
+  capi::setFilmClockForTest(nullptr);
+}
+
 int main(int argc, char** argv) {
   struct T {
     const char* id;
     void (*fn)();
   };
   const T tests[] = {{"hash", testHash},           {"registry", testRegistry},     {"validate", testValidate},
-                     {"snapshots", testSnapshots}, {"keys", testKeys},             {"conformance", testConformance},
-                     {"cache", testCache},         {"reuse", testReuse},           {"overhead", testOverhead}};
+                     {"snapshots", testSnapshots}, {"keys", testKeys},             {"conformance", testConformance}, {"conformance_small", testConformanceSmall},
+                     {"cache", testCache},         {"reuse", testReuse}, {"reuse_small", testReuseSmall}, {"tables", testTables},           {"overhead", testOverhead}, {"long_session", testLongSession}, {"touch_heat", testTouchHeat}, {"film_ease", testFilmEase}, {"film_print_ease", testFilmPrintEase}};
   if (argc >= 2 && std::string(argv[1]) == "--list") {
     for (const T& t : tests) std::printf("%s\n", t.id);
     return 0;
+  }
+  if (argc >= 2 && (std::string(argv[1]) == "film_ease" || std::string(argv[1]) == "film_print_ease")) {  // the tests that need the timing dependent paths (async match) on
+#ifdef _WIN32
+    _putenv_s("DAPPLE_DETERMINISTIC", "0");
+#else
+    setenv("DAPPLE_DETERMINISTIC", "0", 1);
+#endif
   }
   loadFilm();
   bool ran = false;

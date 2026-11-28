@@ -15,9 +15,11 @@ import '../native/dapple_session.dart';
 import 'adaptive_quality.dart';
 import 'edit_interaction.dart';
 import 'gpu_view_backend.dart';
+import 'library_prune.dart';
 import 'memory_policy.dart';
 import 'perf_probe.dart';
 import 'session_cache.dart';
+import 'skin_planes.dart';
 
 /// Tonal analysis of a rendered photo: 64-bin histogram + percentiles + nearest class.
 class Analysis {
@@ -105,13 +107,15 @@ double _pow(double a, double e) => a <= 0 ? 1 : math.pow(a, e).toDouble();
 ///    wired for [DSlider] through [EditInteraction], or inferred from a burst of [edited] calls) frames are
 ///    rendered at [interactiveLongEdge] (<= 1080 px) with the cheaper neighbourhood pipeline, with no
 ///    debounce;
-///  * final: [idleDelay] (150 ms) after the last edit / when the drag ends, one frame at
-///    [finalLongEdge] (default 1600 px) with everything on.
+///  * final: at the finger-up of an explicit drag (same call, no timer: [endInteraction]), or [idleDelay] (150 ms) after the last
+///    edit of a drag inferred from a burst, one frame at [finalLongEdge] (default 1600 px) with everything on. Zoomed in, the zoom
+///    detail of the same edit starts at the finger-up too, beside that frame.
 ///
 /// Zoom detail: see [setViewport].
 class EditorEngine extends ChangeNotifier {
   EditorEngine(this.app) {
     EditInteraction.depth.addListener(_onInteractionDepth);
+    SkinPlanes.landed.addListener(_onSkinPlanes);
     PerfProbe.start();
     MemoryPolicy.editorOpened(); // memory (pipeline-architecture.md 42.9): a release pending for a closed editor is called off
   }
@@ -125,7 +129,8 @@ class EditorEngine extends ChangeNotifier {
   /// High-resolution render of the visible region while zoomed in; null when not available. The UI
   /// draws it over [image], stretched to [detailRect], and falls back to [image] where it is null.
   /// Contract: it is only set when the zoom is above [detailMinZoom] and the view has been still for
-  /// [detailDelay]; it is cleared (null) on every edit, when the photo changes and when zooming out.
+  /// [detailDelay] (counted from the last view change, so after an edit on a still view it starts at once); it is cleared (null) on
+  /// every edit, when the photo changes and when zooming out.
   /// While panning/pinching the previous detail stays (it is positioned by [detailRect], not by the
   /// viewport) until a fresh one replaces it.
   ui.Image? detail;
@@ -147,6 +152,7 @@ class EditorEngine extends ChangeNotifier {
   /// screen resolution from a higher-resolution session (decoded lazily in the background for this
   /// photo, at most [SessionCache.detailLongEdge] px, then cached) and published as [detail].
   void setViewport(ui.Rect normalized, double zoom) {
+    if (normalized != _view || (zoom - _zoom).abs() > 1e-6) _viewMs = _clock.elapsedMilliseconds; // a report of the same view is not a change
     _view = normalized;
     _zoom = zoom;
     _viewVersion++;
@@ -154,7 +160,7 @@ class EditorEngine extends ChangeNotifier {
     if (w > 0) _fullWidthPx = zoom * w;
     if (!live) return;
     _detailTimer?.cancel();
-    if (zoom <= detailMinZoom) {
+    if (_detailZoom <= detailMinZoom) {
       _clearDetail();
       return;
     }
@@ -164,6 +170,15 @@ class EditorEngine extends ChangeNotifier {
   ui.Rect _view = const ui.Rect.fromLTWH(0, 0, 1, 1);
   double _zoom = 1;
   double _fullWidthPx = 0; // displayed device pixels across the whole picture's width
+  int _viewMs = -100000; // when the visible region or the zoom last changed
+
+  /// Device pixels per pixel of the settled frame on screen. [setViewport]'s zoom is relative to [image], which on the zero-copy path is the first
+  /// (readback) frame of the photo and can be larger than the settled frames the texture shows (1280 against 864 on a 1080 px phone): measured against
+  /// it a 2x zoom read 1.3 and never got a detail render. Drag frames are smaller still and do not count (they would ask for a detail at fit zoom).
+  double get _detailZoom {
+    final w = _gpuLive && _gpuSettledW > 0 ? _gpuSettledW : (image?.width ?? 0);
+    return w > 0 && _fullWidthPx > 0 ? _fullWidthPx / w : _zoom;
+  }
   Timer? _detailTimer;
   int _detailGen = 0;
   int _viewVersion = 0;
@@ -253,9 +268,10 @@ class EditorEngine extends ChangeNotifier {
       }
       _releaseMs = _clock.elapsedMilliseconds;
       PerfProbe.dragging = false;
+      PerfProbe.log('release', {'zoom': _detailZoom, 'final': finalLongEdge, 'needFinal': _needFinal});
       if (quality.endDrag()) PerfProbe.log('rung', {'to': quality.rung.toString(), 'ema': quality.emaMs, 'at': 'drag end'});
       DappleBindings.instanceOrNull?.setInteraction?.call(0);
-      _scheduleFinal(delay: releaseDelay);
+      _settleNow();
       _schedulePrefetch();
       _pollThermal();
       if (kPerfProbe && !_perfLogged) {
@@ -263,6 +279,14 @@ class EditorEngine extends ChangeNotifier {
         PerfProbe.log('perfinfo2', DappleSession.perfInfo() ?? const {});
       }
     }
+  }
+
+  /// The AI skin planes of a session landed (肤色保护): the frame in view is rendered again with them.
+  void _onSkinPlanes() {
+    if (!live || _closed) return;
+    _dirty = true;
+    _needFinal = true;
+    _kick();
   }
 
   void _onInteractionDepth() {
@@ -274,9 +298,25 @@ class EditorEngine extends ChangeNotifier {
 
   bool get _interactiveNow => _drag > 0 || (_burst && _clock.elapsedMilliseconds - _lastEditMs < idleDelay.inMilliseconds);
 
-  /// After an explicit finger-up ([endInteraction]) the full-quality frame starts sooner: the drag is known to be
-  /// over, the delay only absorbs an immediate re-grab. [idleDelay] stays for drags inferred from edit bursts.
-  static const Duration releaseDelay = Duration(milliseconds: 50);
+  /// After an explicit finger-up ([endInteraction]) the full-quality frame is requested at once, in the same call: the drag is known to be over
+  /// (the owner's foldable waited ~1.5 s for the sharp picture; every timer on this path was part of it). A re-grab simply supersedes it: the next
+  /// drag frame waits for at most this one frame. [idleDelay] stays for drags inferred from edit bursts. Zoomed in, the sharp picture is the detail
+  /// render, which starts right away too (in parallel with the settled frame; the view has not moved during a control drag).
+  void _settleNow() {
+    _idle?.cancel();
+    _burst = false;
+    if (_needFinal && live) {
+      _needFinal = false;
+      _dirty = true;
+      PerfProbe.log('final_req', {'sinceRelease': _releaseMs >= 0 ? _clock.elapsedMilliseconds - _releaseMs : -1, 'busy': _busy, 'gpuInFlight': _gpuInFlight});
+      debugSettleRequests++;
+      unawaited(_kick());
+    }
+    if (live && _detailZoom > detailMinZoom) _scheduleDetail();
+  }
+
+  /// Test hook: settled frames requested by a finger-up ([_settleNow]).
+  int debugSettleRequests = 0;
 
   void _scheduleFinal({Duration delay = idleDelay}) {
     _idle?.cancel();
@@ -286,6 +326,7 @@ class EditorEngine extends ChangeNotifier {
       if (_drag > 0 || !live) return;
       _needFinal = false;
       _dirty = true;
+      PerfProbe.log('final_req', {'sinceRelease': _releaseMs >= 0 ? _clock.elapsedMilliseconds - _releaseMs : -1, 'busy': _busy, 'gpuInFlight': _gpuInFlight});
       _kick();
     });
   }
@@ -304,6 +345,7 @@ class EditorEngine extends ChangeNotifier {
   int _gen = 0;
   bool _busy = false, _dirty = false;
   DappleSession? _finalSession; // set while a non-interactive (final) render is in flight: edited() may cancel it
+  bool get _settling => _finalSession != null;
   bool _finalCancelled = false;
   Timer? _tileDebounce;
   int _tileGen = 0;
@@ -312,7 +354,11 @@ class EditorEngine extends ChangeNotifier {
   bool get live => app.sessions.available && photo?.demo == null;
 
   /// True while the picture shown is a placeholder, not yet the engine's render.
-  bool get previewOnly => live && image == null;
+  bool get previewOnly => live && image == null && openFailure == null;
+
+  /// Set when the photo's session could not be opened (the source is gone, or cannot be read / decoded): the editor says so and offers to
+  /// remove the photo instead of waiting. Cleared by [attach] and by the next successful open.
+  SourceFailure? openFailure;
 
   /// [neighbors] (next, previous) are decoded in the background once this photo is on screen.
   void attach(Photo p, {List<Photo> neighbors = const []}) {
@@ -349,6 +395,7 @@ class EditorEngine extends ChangeNotifier {
     }
     if (photo?.id != p.id) app.sessions.closeDetail(); // the high-resolution session belongs to one photo
     photo = p;
+    openFailure = null;
     _neighbors = neighbors;
     _gpuDetachSession();
     _disposeImages();
@@ -463,10 +510,14 @@ class EditorEngine extends ChangeNotifier {
         _dirty = false;
         final ph = photo!;
         final s = await app.sessions.get(ph);
+        if (s == null && myGen == _gen) openFailure = app.sessions.failureOf(ph.id) ?? SourceFailure.unreadable;
         if (s == null || myGen != _gen) break;
+        openFailure = null;
         final interactive = _interactiveNow;
         final params = app.wireParams(ph);
+        unawaited(SkinPlanes.ensure(s, params)); // 肤色保护: the person planes, once per session, off the frame path
         if (hideLocal) params.remove('local'); // 局部's 对比: the photo without its local areas
+        if (hideLocal) params.remove('reshape'); // ... and without its reshaping (形体 is part of the 人像 work)
         final rung = quality.rung;
         final editUs = _editUs; // newest edit this frame contains
         if (_gpuActive) {
@@ -523,9 +574,9 @@ class EditorEngine extends ChangeNotifier {
       unawaited(_kick());
       return;
     }
-    if (myGen == _gen && !_dirty && !_interactiveNow && _zoom > detailMinZoom) _scheduleDetail();
+    if (myGen == _gen && !_dirty && !_interactiveNow && _detailZoom > detailMinZoom) _scheduleDetail();
     final primePhoto = photo;
-    if (myGen == _gen && !_dirty && !_interactiveNow && _zoom <= detailMinZoom && primePhoto != null) {
+    if (myGen == _gen && !_dirty && !_interactiveNow && _detailZoom <= detailMinZoom && primePhoto != null) {
       _primeTimer?.cancel(); // idle warm-up of the 1:1 path (SessionCache.primeRegion), once per photo
       _primeTimer = Timer(const Duration(milliseconds: 1500), () {
         if (_interactiveNow || _dirty) {
@@ -597,9 +648,11 @@ class EditorEngine extends ChangeNotifier {
       if (interactive) {
         // the drag frame rate is bounded by the slower of the two overlapped stages
         final renderMs = (t1 - t0) / 1000.0, uploadMs = (tUp - t1) / 1000.0;
+        // the measured pixel part: the engine's execution, or the picture's upload when that is the slower stage (it scales with the pixels too)
+        final tm = FrameTiming.fromAnalysis(an);
         if (_skipRecord) {
           _skipRecord = false; // first frame at a new size also builds the scaled source: not representative
-        } else if (quality.record(math.max(renderMs, uploadMs))) {
+        } else if (quality.record(math.max(renderMs, uploadMs), pixelMs: tm == null ? null : (uploadMs > renderMs ? uploadMs : tm.execMs), mpx: tm?.mpx)) {
           _skipRecord = true;
           PerfProbe.log('rung', {'to': quality.rung.toString(), 'ema': quality.emaMs});
         }
@@ -619,6 +672,7 @@ class EditorEngine extends ChangeNotifier {
   // across isolates. The readback path above stays the permanent fallback (any failure ends in _disableGpu).
   GpuViewBackend? _gpu;
   bool _gpuStarting = false, _gpuDisabled = false, _gpuLive = false, _closed = false;
+  int _gpuSettledW = 0; // width of the newest settled (non-interactive) zero-copy frame
   int _gpuW = 0, _gpuH = 0, _gpuFails = 0, _gpuSubmitted = 0, _gpuDone = 0, _gpuSubmitMs = 0;
   final Map<int, ({bool interactive, int editUs})> _gpuMeta = {};
 
@@ -633,6 +687,9 @@ class EditorEngine extends ChangeNotifier {
 
   bool get _gpuActive => _gpu != null && _gpu!.ready && !_gpuDisabled && image != null;
   bool get _gpuInFlight => _gpuSubmitted > _gpuDone;
+
+  /// A drag frame is in flight on the zero-copy path (a settled frame in flight does not hold the detail render back: both show the same edit).
+  bool get _gpuDragInFlight => _gpuInFlight && _gpuMeta.values.any((m) => m.interactive);
 
   void _maybeStartGpu(ui.Image first) {
     if (_gpu != null || _gpuStarting || _gpuDisabled || !GpuViewBackend.supported) return;
@@ -689,6 +746,7 @@ class EditorEngine extends ChangeNotifier {
         _gpuW = e.width;
         _gpuH = e.height;
         final interactive = meta?.interactive ?? false;
+        if (!interactive) _gpuSettledW = e.width;
         final an = g.takeAnalysis();
         if (an != null) {
           analysis = Analysis.fromJson(an);
@@ -707,9 +765,10 @@ class EditorEngine extends ChangeNotifier {
         }
         if (interactive) {
           final ms = math.max(e.renderMs, e.presentMs);
+          final tm = FrameTiming.fromAnalysis(an); // the engine's split of this frame (pixel part: its execution, or the present when that is slower)
           if (_skipRecord) {
             _skipRecord = false;
-          } else if (quality.record(ms)) {
+          } else if (quality.record(ms, pixelMs: tm == null ? null : (e.presentMs > e.renderMs ? e.presentMs : tm.execMs), mpx: tm?.mpx)) {
             _skipRecord = true;
             PerfProbe.log('rung', {'to': quality.rung.toString(), 'ema': quality.emaMs});
           }
@@ -723,8 +782,11 @@ class EditorEngine extends ChangeNotifier {
             'present': e.presentMs,
             'lat': e.latencyMs,
             'w': e.width,
+            'h': e.height,
             'first': firstLive,
+            if (!interactive && _releaseMs >= 0) 'rel2final': _clock.elapsedMilliseconds - _releaseMs,
           });
+          if (!interactive) _releaseMs = -1;
         }
         if (an != null || firstLive || !interactive) notifyListeners();
         if (!interactive && !_gpuInFlight && !_dirty) _gpuIdleTail();
@@ -743,7 +805,7 @@ class EditorEngine extends ChangeNotifier {
   /// What `_kick` does once things are idle (zoom detail, before/after picture), for frames that finish natively.
   void _gpuIdleTail() {
     if (_interactiveNow || _busy) return;
-    if (_zoom > detailMinZoom) _scheduleDetail();
+    if (_detailZoom > detailMinZoom) _scheduleDetail();
     if (original == null) {
       _originalTimer?.cancel();
       final g = _gen, ph = photo;
@@ -775,6 +837,7 @@ class EditorEngine extends ChangeNotifier {
 
   void _gpuDetachSession() {
     _gpuLive = false;
+    _gpuSettledW = 0;
     _gpuMeta.clear();
     _gpuSubmitted = _gpuDone = 0;
     final g = _gpu;
@@ -791,7 +854,7 @@ class EditorEngine extends ChangeNotifier {
   bool _prefetching = false;
 
   void _schedulePrefetch() {
-    if (_neighbors.isEmpty || !live) return;
+    if (!live) return;
     _prefetchTimer?.cancel();
     final g = _gen;
     _prefetchTimer = Timer(prefetchIdle, () async {
@@ -800,15 +863,44 @@ class EditorEngine extends ChangeNotifier {
         _schedulePrefetch();
         return;
       }
-      final want = _lowRam ? _neighbors.take(1).toList() : _neighbors;
-      if (want.every((n) => app.sessions.has(n.id))) return;
       _prefetching = true;
       try {
-        await app.sessions.prefetch(want, () => g == _gen && _drag == 0);
+        // 1. the half-resolution zoom session of this photo, so the first pinch-zoom finds it open (it was decoded from the RAW at the first zoom: 2.0-2.4 s
+        //    of the base picture stretched over the screen on a 26-61 MP photo); only where memory allows and nothing is in the way: the decode cannot be
+        //    interrupted once started, so the gate is checked before it and a finger down afterwards just leaves it open for the zoom.
+        final ph = photo;
+        if (ph != null && detailPrefetchAllowed()) await app.sessions.prefetchDetail(ph, () => g == _gen && !_interactiveNow && !_dirty);
+        // 2. the neighbours
+        final want = _lowRam ? _neighbors.take(1).toList() : _neighbors;
+        if (g == _gen && want.isNotEmpty && !want.every((n) => app.sessions.has(n.id))) {
+          await app.sessions.prefetch(want, () => g == _gen && _drag == 0);
+        }
       } finally {
         _prefetching = false;
       }
     });
+  }
+
+  /// Whether the device has memory for the zoom session next to the open photo and its neighbours: more than 5 GB in total and at least
+  /// [detailPrefetchMinAvailKb] available now (the session is 134 MB resident and decodes through about 600 MB). Off where /proc/meminfo
+  /// cannot be read (not Android); tests set [meminfoForTest].
+  static const int detailPrefetchMinAvailKb = 3 * 1024 * 1024;
+  @visibleForTesting
+  static String? Function()? meminfoForTest;
+  static bool detailPrefetchAllowed() {
+    try {
+      final t = meminfoForTest?.call() ?? File('/proc/meminfo').readAsStringSync();
+      return detailPrefetchFits(t);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @visibleForTesting
+  static bool detailPrefetchFits(String meminfo) {
+    final total = RegExp(r'MemTotal:\s+(\d+)').firstMatch(meminfo), avail = RegExp(r'MemAvailable:\s+(\d+)').firstMatch(meminfo);
+    if (total == null || avail == null) return false;
+    return int.parse(total.group(1)!) > 5 * 1024 * 1024 && int.parse(avail.group(1)!) >= detailPrefetchMinAvailKb;
   }
 
   static final bool _lowRam = () {
@@ -824,9 +916,13 @@ class EditorEngine extends ChangeNotifier {
   // ---- zoom detail ----------------------------------------------------------------------------------
   Timer? _primeTimer;
 
-  void _scheduleDetail() {
+  /// The detail render starts once the view has been still for [detailDelay]: after an edit on a view that has not moved for that long it starts at
+  /// once (it was always another 200 ms). [retry]: the full delay again (the engine was busy).
+  void _scheduleDetail({bool retry = false}) {
     _detailTimer?.cancel();
-    _detailTimer = Timer(detailDelay, () => unawaited(_renderDetail()));
+    final still = _clock.elapsedMilliseconds - _viewMs;
+    final wait = retry ? detailDelay.inMilliseconds : math.max(0, detailDelay.inMilliseconds - still);
+    _detailTimer = Timer(Duration(milliseconds: wait), () => unawaited(_renderDetail()));
   }
 
   void _clearDetail() {
@@ -866,9 +962,13 @@ class EditorEngine extends ChangeNotifier {
   Future<void> _renderDetail() async {
     final ph = photo;
     final img = image;
-    if (ph == null || img == null || !live || _zoom <= detailMinZoom || _fullWidthPx <= 0) return;
-    if (_busy || _dirty || _interactiveNow || _gpuInFlight) {
-      _scheduleDetail(); // edits in flight: try again once the view is still
+    if (ph == null || img == null || !live || _detailZoom <= detailMinZoom || _fullWidthPx <= 0) {
+      PerfProbe.log('detail_skip', {'img': img != null, 'zoom': _zoom, 'fw': _fullWidthPx});
+      return;
+    }
+    if (_dirty || _interactiveNow || _gpuDragInFlight || (_busy && !_settling)) {
+      PerfProbe.log('detail_wait', {'busy': _busy, 'dirty': _dirty, 'inter': _interactiveNow, 'gpu': _gpuInFlight});
+      _scheduleDetail(retry: true); // edits in flight: try again once the view is still
       return;
     }
     if (_detailBusy) return;
@@ -893,6 +993,8 @@ class EditorEngine extends ChangeNotifier {
     final out = math.min(math.max(wPx, hPx), math.min(2800.0, srcCap)).round().clamp(256, 2800);
     final gen = ++_detailGen, myGen = _gen, version = _viewVersion;
     _detailBusy = true;
+    final dt0 = _clock.elapsedMilliseconds;
+    PerfProbe.log('detail_start', {'zoom': _detailZoom, 'out': out, 'region': [region.left, region.top, region.right, region.bottom]});
     try {
       // True resolution first (RAW files): the visible rectangle at the picture's native pixels, one region at a time. Only for edits that act on pixels
       // alone: crop / rotate / flip / straighten / vignette refer to the whole picture, so they keep the half-resolution detail session below.
@@ -906,6 +1008,7 @@ class EditorEngine extends ChangeNotifier {
           final r = rd.rect;
           final local = ui.Rect.fromLTRB(((region.left - r.left) / r.width).clamp(0.0, 1.0), ((region.top - r.top) / r.height).clamp(0.0, 1.0),
               ((region.right - r.left) / r.width).clamp(0.0, 1.0), ((region.bottom - r.top) / r.height).clamp(0.0, 1.0));
+          unawaited(SkinPlanes.ensure(rd.session, wp));
           final frame = await rd.session.renderFrame(wp, region: local, regionLongEdge: out, analysis: false, background: true);
           if (gen != _detailGen || myGen != _gen) {
             frame.dispose();
@@ -916,19 +1019,22 @@ class EditorEngine extends ChangeNotifier {
             im.dispose();
             return;
           }
+          PerfProbe.log('detail_done', {'kind': 'region', 'ms': _clock.elapsedMilliseconds - dt0, 'w': im.width, 'h': im.height});
           debugPrint('dapple detail: 1:1 region ${r.width.toStringAsFixed(3)} x ${r.height.toStringAsFixed(3)} of the picture, zoom ${_zoom.toStringAsFixed(1)}');
           detail?.dispose();
           detail = im;
           detailRect = region;
           notifyListeners();
-          if (myGen == _gen && _zoom > detailMinZoom && (version != _viewVersion || gen != _detailGen)) _scheduleDetail();
+          if (myGen == _gen && _detailZoom > detailMinZoom && (version != _viewVersion || gen != _detailGen)) _scheduleDetail();
           return;
         }
       }
       debugPrint('dapple detail: half-resolution session (${neutral ? 'no region: larger than the region cap, refused or cancelled' : 'region skipped, the edit has $blocker'}) zoom ${_zoom.toStringAsFixed(1)}');
       final ds = await app.sessions.detail(ph); // decodes lazily the first time (about a second)
       if (ds == null || gen != _detailGen || myGen != _gen) return;
-      final frame = await ds.renderFrame(app.wireParams(ph), region: region, regionLongEdge: out, analysis: false, background: true);
+      final dwp = app.wireParams(ph);
+      unawaited(SkinPlanes.ensure(ds, dwp));
+      final frame = await ds.renderFrame(dwp, region: region, regionLongEdge: out, analysis: false, background: true);
       if (gen != _detailGen || myGen != _gen) {
         frame.dispose();
         return;
@@ -938,6 +1044,7 @@ class EditorEngine extends ChangeNotifier {
         im.dispose();
         return;
       }
+      PerfProbe.log('detail_done', {'kind': 'half', 'ms': _clock.elapsedMilliseconds - dt0, 'w': im.width, 'h': im.height});
       detail?.dispose();
       detail = im;
       detailRect = region;
@@ -948,7 +1055,7 @@ class EditorEngine extends ChangeNotifier {
       _detailBusy = false;
     }
     // the view moved (or an edit cleared the detail) while rendering: look again once it is still
-    if (myGen == _gen && _zoom > detailMinZoom && (version != _viewVersion || gen != _detailGen)) _scheduleDetail();
+    if (myGen == _gen && _detailZoom > detailMinZoom && (version != _viewVersion || gen != _detailGen)) _scheduleDetail();
   }
 
   Future<void> _loadOriginal(Photo ph, int gen) async {
@@ -1040,6 +1147,7 @@ class EditorEngine extends ChangeNotifier {
     _tileGen++;
     _detailGen++;
     EditInteraction.depth.removeListener(_onInteractionDepth);
+    SkinPlanes.landed.removeListener(_onSkinPlanes);
     _idle?.cancel();
     _originalTimer?.cancel();
     _prefetchTimer?.cancel();

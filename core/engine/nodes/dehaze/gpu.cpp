@@ -1,5 +1,6 @@
 // GPU implementation of Dehaze: dark channel + airlight analysis on a 1/4 grid (min filter, box, four reduction passes) and
-// the apply pass. Shaders: sepconv.comp (min / box), reduce.comp, dehaze_apply.comp. Mirrors dehazeImage (core/src/spatial.cpp).
+// the apply pass. Shaders: sepconv.comp (min / box), reduce.comp, dehaze_apply.comp. Radii and strengths come from the Dehaze block
+// (dehaze.h), the numbers of the CPU stages (core/src/spatial.cpp).
 #include "engine/nodes/gpu_common.h"
 
 namespace dapple::engine::gpu {
@@ -14,8 +15,8 @@ struct DehU {
 };
 }  // namespace
 
-H recordDehazeAnalysis(GpuRecorder& r, const SpatialRadii& R, H col, int lw, int lh) {
-  const int rm = R.dehazeMin, rb = R.dehazeBox;
+H recordDehazeAnalysis(GpuRecorder& r, const dehaze::Block& b, H col, int lw, int lh) {
+  const int rm = b.minRadius, rb = b.boxRadius;
   H t = r.sep(1, col, lw, lh, 0, 2, {rm, rm, rm, rm}, kR32);
   if (t < 0) return -1;
   t = r.sep(3, t, lw, lh, 1, 2, {rm, rm, rm, rm}, kR32);
@@ -38,9 +39,9 @@ H recordDehazeAnalysis(GpuRecorder& r, const SpatialRadii& R, H col, int lw, int
 }
 
 bool recordDehazeApply(GpuRecorder& r, const DehazeNode& n, H D) {
-  const FramePlan& P = *n.plan;
+  const dehaze::Block& b = *n.b;
   const H gH = r.g.externalBuf(r.gBuf);
-  const hal::PipelineH p = r.pl("dehaze_apply", {{0, P.dehaze > 0 ? 0 : 1}, {10, n.ep.last ? 1 : 0}, {11, n.ep.last && n.ep.grain ? 1 : 0}});
+  const hal::PipelineH p = r.pl("dehaze_apply", {{0, b.solve() ? 0 : 1}, {10, n.ep.last ? 1 : 0}, {11, n.ep.last && n.ep.grain ? 1 : 0}});
   if (!p) return false;
   DehU u{};
   u.dims[0] = n.W;
@@ -50,9 +51,9 @@ bool recordDehazeApply(GpuRecorder& r, const DehazeNode& n, H D) {
   u.low[0] = n.gridW;
   u.low[1] = n.gridH;
   u.low[2] = 4;
-  u.dh[0] = 0.7f * P.dehaze;
-  u.dh[1] = 0.5f * -P.dehaze;
-  u.dh[2] = 0.88f;
+  u.dh[0] = b.omega;
+  u.dh[1] = b.veil;
+  u.dh[2] = b.veilAir;
   u.grain[0] = n.ep.amp;
   u.grain[1] = n.ep.period;
   r.g.dispatch("dehaze_apply", p,
@@ -60,5 +61,19 @@ bool recordDehazeApply(GpuRecorder& r, const DehazeNode& n, H D) {
                r.gx(n.W), r.gy(n.Hh), &u, sizeof u);
   return true;
 }
+
+// ---- GpuImpl (engine/nodes/node_list.inc) ----------------------------------------------------------------------------------------------
+namespace {
+H node(GpuRecorder& r, const NodeCall& c) {
+  const GpuJob& j = c.job;
+  const dehaze::Block& b = *static_cast<const dehaze::Block*>(c.block);
+  if (b.solve() && c.solved < 0) return r.err = "dehaze solve missing from the plan", -1;
+  return recordDehazeApply(r, DehazeNode{&b, j.W, j.Hh, j.ox, j.oy, j.gridW, j.gridH, b.solve() ? c.solved : -1, c.ep}, c.D) ? c.D : -1;
+}
+H solve(GpuRecorder& r, const void* block, H grid, int gw, int gh) { return recordDehazeAnalysis(r, *static_cast<const dehaze::Block*>(block), grid, gw, gh); }
+const char* const kDz[] = {"sep_c2y", "sep_c2y_s", "sep_y", "sep_y_s", "sep_y_v", "bx_y", "bx_y_v", "reduce", "dehaze_apply"};
+const GpuImpl kImpl{kDz, nullptr, node, solve, false};  // the dark channel (R32F)
+}  // namespace
+const GpuImpl* dehazeGpu() { return &kImpl; }
 
 }  // namespace dapple::engine::gpu

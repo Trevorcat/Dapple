@@ -68,6 +68,18 @@ const HalfTables& halfTables(const Desc& d);
 void demosaicHalf(const Desc& d, Rect roi, float* out, std::size_t strideFloats, int threads = 0);  // CPU node of the half-resolution path (demosaic() calls it when d.half)
 constexpr float kHalfClip = 0.995f;  // scaled value from which a sample counts as clipped (clip fallback of the half-resolution path)
 
+// The colour-difference taps of the X-Trans candidate path (xtMode >= 1), per phase, direction (H, V, D1, D2) and colour (red, blue): the samples of that
+// colour within one pixel of the line along the direction (r^2 <= 10), row-major, with the base weight 1 / (r^2 (1 + perp^2)); and the own-colour samples
+// along the direction for the Laplacian. The CPU node and the GPU kernel (demosaic_gpu.cpp builds its table from this) use the same lists.
+struct XtTaps {
+  struct Tap { std::int8_t u, v; float gw; };
+  Tap t[36][4][2][12];
+  std::int8_t n[36][4][2];
+  std::int8_t lap[36][4][6];
+  std::int8_t nlap[36][4];
+  explicit XtTaps(const Desc& d);
+};
+
 constexpr int kHaloBayer = 4, kHaloXTrans = 6, kHaloXTransCand = 9;
 inline int halo(Cfa c) { return c == Cfa::Bayer ? kHaloBayer : kHaloXTrans; }
 constexpr int kHotMargin = 3;
@@ -80,6 +92,7 @@ int mapCoord(int i, int n, Cfa c);
 // A finger is on a control (the app sets this from pointer-down to the end of the drag, dapple_set_interaction): background tile loops (CPU and GPU) wait
 // between tiles, up to 2 s per tile, so a drag never competes with a region / preview decode that is in flight. Cancelled work stops waiting at once.
 void setInteraction(bool on);
+bool interactionActive();  // a finger is on a control (setInteraction)
 void yieldWhileInteracting(const std::atomic<std::uint64_t>* cancelCur, std::uint64_t cancelMine);
 
 // The scaled value of a raw sample at (x, y) (inside the mosaic): max(raw - black, 0) * wb / span, clipped to 1.
@@ -87,6 +100,8 @@ float scaleSample(const Desc& d, int x, int y);
 
 // Demosaic `roi` (inside the mosaic) into `out`: interleaved RGB float, row stride `strideFloats` (>= 3 * roi.w()). `threads` = 0: all cores.
 void demosaic(const Desc& d, Rect roi, float* out, std::size_t strideFloats, int threads = 0);
+// The same through the scalar reference of the Bayer node (one pixel at a time): the vectorised node must equal it bit for bit (tests; X-Trans: demosaic()).
+void demosaicReference(const Desc& d, Rect roi, float* out, std::size_t strideFloats, int threads = 0);
 
 // One tile on prepared data (shared by the threads of demosaic() and by the tests). `S` is the scaled window of
 // (roi.w() + 2 halo) x (roi.h() + 2 halo) floats whose (0,0) is absolute (roi.x0 - halo, roi.y0 - halo); the result is roi.w() x roi.h().

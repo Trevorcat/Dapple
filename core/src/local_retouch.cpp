@@ -18,6 +18,7 @@
 #include <string>
 
 #include "parallel.h"
+#include "warp_field.h"
 
 namespace dapple::local {
 
@@ -439,8 +440,8 @@ void healSpotsOf(const LocalAdjustment& a, const Frame& f, int adj, const Source
 
 // ---- frame geometry -----------------------------------------------------------------------------------------------------------------------
 namespace {
-void framePoint(const FramePlan& P, double x, double y, double& X, double& Y) {
-  const Frame* lf = P.local.get();
+void framePoint(const engine::FrameFacts& facts, const Frame* lf, double x, double y, double& X, double& Y) {
+  const engine::point::Geometry& P = facts.geo;
   const bool win = lf && lf->parentW > 0 && lf->parentH > 0;  // a region source: the metric is the parent picture's (section 44)
   const double L = win ? double(std::max(lf->parentW, lf->parentH)) : double(std::max(P.srcW, P.srcH));
   double sx, sy;
@@ -463,12 +464,12 @@ void framePoint(const FramePlan& P, double x, double y, double& X, double& Y) {
 }
 }  // namespace
 
-Affine frameAffine(const FramePlan& P) {
+Affine frameAffine(const engine::FrameFacts& P, const Frame& f) {
   Affine A;
   double X0, Y0, X1, Y1, X2, Y2;
-  framePoint(P, 0, 0, X0, Y0);
-  framePoint(P, 1, 0, X1, Y1);
-  framePoint(P, 0, 1, X2, Y2);
+  framePoint(P, &f, 0, 0, X0, Y0);
+  framePoint(P, &f, 1, 0, X1, Y1);
+  framePoint(P, &f, 0, 1, X2, Y2);
   A.m[0] = X1 - X0, A.m[1] = X2 - X0, A.m[2] = X0;
   A.m[3] = Y1 - Y0, A.m[4] = Y2 - Y0, A.m[5] = Y0;
   return A;
@@ -478,7 +479,6 @@ double affinePpu(const Affine& A) {
   return det > 1e-30 ? 1.0 / std::sqrt(det) : 1.0;
 }
 float haloPpu(const Frame& f, float scale) { return std::max(2048.f * scale, f.srcLong); }
-float retouchPpu(const Frame& f, float scale, const FramePlan& P) { return std::min(float(affinePpu(frameAffine(P))), haloPpu(f, scale)); }
 
 RetouchRadii retouchRadii(float iodPx) {
   RetouchRadii r;
@@ -499,13 +499,21 @@ int healHalo(const Frame& f, float ppu) {
   return f.spots.empty() ? 0 : int(std::ceil(h)) + 2;
 }
 
-void spotsForWindow(const Frame& f, const Affine& A, int wx, int wy, int ww, int wh, std::vector<SpotPx>& out) {
+void spotsForWindow(const Frame& f, const Affine& A, int wx, int wy, int ww, int wh, std::vector<SpotPx>& out, const warp::Field* warp) {
   out.clear();
   const double det = A.m[0] * A.m[4] - A.m[1] * A.m[3];
   if (std::fabs(det) < 1e-30) return;
   const double i00 = A.m[4] / det, i01 = -A.m[1] / det, i10 = -A.m[3] / det, i11 = A.m[0] / det;
   const double ppu = affinePpu(A);
-  for (const SpotM& s : f.spots) {
+  for (const SpotM& s0 : f.spots) {
+    SpotM s = s0;
+    if (warp) {  // photo metric (units of the long edge) -> photo-normalised -> forward through the field -> back
+      const double Lw = double(std::max(warp->photoW, warp->photoH)), kx = Lw / warp->photoW, ky = Lw / warp->photoH;
+      double u, v, us, vs;
+      warp::forwardUV(*warp, s0.x * kx, s0.y * ky, u, v);
+      warp::forwardUV(*warp, (s0.x + s0.ox) * kx, (s0.y + s0.oy) * ky, us, vs);
+      s.x = float(u / kx), s.y = float(v / ky), s.ox = float(us / kx - u / kx), s.oy = float(vs / ky - v / ky);
+    }
     const double X = double(s.x) - A.m[2], Y = double(s.y) - A.m[5];
     const double cx = i00 * X + i01 * Y, cy = i10 * X + i11 * Y;
     const float R = float(double(s.r) * ppu);
@@ -781,11 +789,10 @@ void retouchCombineWindow(const Frame& f, ImageF& img, const AuxTarget& aux, con
   });
 }
 
-void retouchDetailWindow(const Frame& f, ImageF& img, const AuxTarget& aux, float scale, const FramePlan& P) {
-  const Affine A = frameAffine(P);
+void retouchDetailWindow(const Frame& f, ImageF& img, const AuxTarget& aux, float scale, const Affine& A, const warp::Field* wf) {
   if (!f.spots.empty()) {
     std::vector<SpotPx> sp;
-    spotsForWindow(f, A, aux.ox, aux.oy, img.width, img.height, sp);
+    spotsForWindow(f, A, aux.ox, aux.oy, img.width, img.height, sp, wf);
     healWindow(sp, img);
   }
   if (f.retouchW) {

@@ -53,12 +53,13 @@ bool emptyBin(GpuRecorder& r, std::uint32_t& off) {
 
 // Portrait retouch (docs section 43): heal pass, retouch planes, combine. `last`: this part ends the pipeline (the epilogue is ours).
 H recordRetouch(GpuRecorder& r, const LocalDetailNode& n, H D, bool last) {
-  const FramePlan& P = *n.plan;
-  const local::Frame& f = *P.local;
-  const local::Affine A = local::frameAffine(P);
+  const localadj::Block& B = *n.b;
+  const local::Frame& f = *B.frame;
+  local::Affine A;
+  std::copy(B.photo, B.photo + 6, A.m);
   if (!f.spots.empty()) {
     std::vector<local::SpotPx> sp;
-    local::spotsForWindow(f, A, n.ox, n.oy, n.W, n.Hh, sp);
+    local::spotsForWindow(f, A, n.ox, n.oy, n.W, n.Hh, sp, B.warp);
     const bool lastHere = last && !f.retouchW;
     if (!sp.empty() || lastHere) {
       HealU u{};
@@ -119,7 +120,7 @@ H recordRetouch(GpuRecorder& r, const LocalDetailNode& n, H D, bool last) {
     }
   }
   if (!f.retouchW) return D;
-  const float ppu = std::min(float(local::affinePpu(A)), local::haloPpu(f, P.spatialScale));
+  const float ppu = std::min(float(local::affinePpu(A)), local::haloPpu(f, B.scale));
   const local::RetouchRadii R = local::retouchRadii(f.iod * ppu);
   const H lf = r.blur(0, 3, D, n.W, n.Hh, {R.rf, 0, 0, 0}, 2, 0, kR32);
   if (lf < 0) return -1;
@@ -168,14 +169,13 @@ H recordRetouch(GpuRecorder& r, const LocalDetailNode& n, H D, bool last) {
 }  // namespace
 
 H recordLocalDetail(GpuRecorder& r, const LocalDetailNode& n, H D) {
-  const FramePlan& P = *n.plan;
-  if (!P.local) return r.err = "LocalDetail without local adjustments", -1;
-  const local::Frame& f = *P.local;
+  if (!n.b || !n.b->frame) return r.err = "LocalDetail without local adjustments", -1;
+  const local::Frame& f = *n.b->frame;
   if (f.retouchW || !f.spots.empty()) {  // portrait retouch first (docs section 43), then the legacy window ops on its result
     D = recordRetouch(r, n, D, n.ep.last && !f.legacyW);
     if (D < 0 || !f.legacyW) return D;
   }
-  const local::DetailRadii R = local::detailRadii(f, P.spatialScale);
+  const local::DetailRadii R = local::detailRadii(f, n.b->scale);
   const bool fine = f.winUsed[1] || f.winUsed[3], vfine = f.winUsed[2];
   H bf = -1, bs = -1, ab = -1;
   if (fine) {
@@ -190,9 +190,7 @@ H recordLocalDetail(GpuRecorder& r, const LocalDetailNode& n, H D) {
   if (R.guided) {
     const H yy = r.tr(kF32, lw, lh);
     if (r.down(D, 4, 1, yy, WRect{0, 0, n.W, n.Hh}, 0, 0, lw, lh) < 0) return -1;
-    SpatialRadii SR;
-    SR.clarityR = R.rg;
-    ab = recordClarityAnalysis(r, SR, yy, lw, lh);
+    ab = recordClarityAnalysis(r, R.rg, yy, lw, lh);
     if (ab < 0) return -1;
   }
   const hal::PipelineH p = r.pl("local_detail", {{0, R.guided ? 1 : 0}, {1, fine ? 1 : 0}, {2, vfine ? 1 : 0}, {10, n.ep.last ? 1 : 0},
@@ -226,28 +224,58 @@ struct FiU {
   std::int32_t a[4], b[4];
   float geoA[4], geoB[4], geoC[4];
   std::int32_t c[4];
+  float q[4];
+  WarpU w;
 };
 }  // namespace
 
 bool recordLocalFilmIn(GpuRecorder& r, const LocalFilmInNode& n, H out) {
-  const FramePlan& P = *n.plan;
-  const int geo = !P.useGeo ? 0 : (P.exact ? 1 : 2);
+  const point::Blocks& F = *n.frame;
+  const point::Geometry& P = F.geo;
+  const int geo = n.quarter ? 2 : !P.useGeo ? 0 : (P.exact ? 1 : 2);
   const bool w = n.aux0 >= 0 && n.aux1 >= 0;
-  const hal::PipelineH p = r.pl("local_film_in", {{0, geo}, {3, w ? 1 : 0}});
+  const bool warpOn = F.warp.active() && n.src.warp >= 0;
+  const hal::PipelineH p = r.pl("local_film_in", {{0, geo}, {3, w ? 1 : 0}, {4, warpOn ? 1 : 0}});
   if (!p) return false;
   FiU u{};
-  for (int k = 0; k < 3; ++k) u.gain[k] = P.gain[k];
+  for (int k = 0; k < 3; ++k) u.gain[k] = F.gain[k];
   u.a[0] = P.srcW, u.a[1] = P.srcH, u.a[2] = n.W, u.a[3] = n.Hh;
   u.b[0] = n.src.ox, u.b[1] = n.src.oy, u.b[2] = n.ox, u.b[3] = n.oy;
   u.geoA[0] = P.cs, u.geoA[1] = P.sn, u.geoA[2] = P.fw, u.geoA[3] = P.fh;
   u.geoB[0] = P.ox0, u.geoB[1] = P.oy0, u.geoB[2] = P.stepX, u.geoB[3] = P.stepY;
   u.geoC[0] = P.fullW, u.geoC[1] = P.fullH;
   u.c[0] = P.rot, u.c[1] = P.flip ? 1 : 0;
+  if (n.quarter) {  // the centre of the 4 x 4 block of every quarter pixel; a frame without geometry is the identity mapping
+    if (P.useGeo) {
+      u.geoB[2] = P.stepX * 4.f, u.geoB[3] = P.stepY * 4.f;
+    } else {
+      u.geoA[0] = 1.f, u.geoA[1] = 0.f, u.geoA[2] = float(P.srcW), u.geoA[3] = float(P.srcH);
+      u.geoB[0] = u.geoB[1] = 0.f, u.geoB[2] = u.geoB[3] = 4.f;
+      u.geoC[0] = float(P.srcW), u.geoC[1] = float(P.srcH);
+      u.c[0] = 0, u.c[1] = 0;
+    }
+    u.b[0] = u.b[1] = u.b[2] = u.b[3] = 0;
+    u.q[0] = n.src.l2kx, u.q[1] = n.src.l2ky, u.q[2] = float(n.src.l2w), u.q[3] = float(n.src.l2h);
+  }
+  if (warpOn) warpUniform(F.warp, n.src, u.w);
   r.g.dispatch("local_film_in", p,
-               {GpuGraph::R(n.src.img), GpuGraph::W(out), GpuGraph::R(n.ldesc), GpuGraph::R(n.lplanes), w ? GpuGraph::W(n.aux0) : GpuGraph::R(r.dummy(kF16)),
-                w ? GpuGraph::W(n.aux1) : GpuGraph::R(r.dummy(kF16))},
+               {GpuGraph::R(n.quarter ? n.src.l2 : n.src.img), GpuGraph::W(out), GpuGraph::R(n.ldesc), GpuGraph::R(n.lplanes), w ? GpuGraph::W(n.aux0) : GpuGraph::R(r.dummy(kF16)),
+                w ? GpuGraph::W(n.aux1) : GpuGraph::R(r.dummy(kF16)), GpuGraph::R(warpOn ? n.src.warp : n.lplanes)},
                r.gx(n.W), r.gy(n.Hh), &u, sizeof u);
   return true;
 }
+
+// ---- GpuImpl (engine/nodes/node_list.inc) ----------------------------------------------------------------------------------------------
+namespace {
+H node(GpuRecorder& r, const NodeCall& c) {
+  const GpuJob& j = c.job;
+  if (j.aux0 < 0) return r.err = "LocalDetail without the amounts of the point pass", -1;
+  return recordLocalDetail(r, LocalDetailNode{static_cast<const localadj::Block*>(c.block), j.W, j.Hh, j.ox, j.oy, j.aux0, j.aux1, c.ep}, c.D);
+}
+const char* const kLocalDetail[] = {"down", "gf_ab", "sep_c", "sep_c_s", "sep_d2y", "sep_d2y_s", "sep_y", "sep_y_s", "sep_y_v", "bx_d2y", "bx_y", "bx_y_v",
+                                    "local_detail", "local_heal", "local_rt_down", "local_retouch"};
+const GpuImpl kImpl{kLocalDetail, nullptr, node};
+}  // namespace
+const GpuImpl* localDetailGpu() { return &kImpl; }
 
 }  // namespace dapple::engine::gpu

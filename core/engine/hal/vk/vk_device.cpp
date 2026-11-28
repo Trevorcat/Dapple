@@ -164,10 +164,10 @@ class VkDev final : public Device {
   void flush(BufferH b, std::uint64_t off, std::uint64_t n) override;
   void invalidate(BufferH b, std::uint64_t off, std::uint64_t n) override;
   std::unique_ptr<CommandList> begin() override;
-  void pinSlot(int s) override { pinned_ = s; }
   Status submit(CommandList&, FenceH*) override;
   Status wait(FenceH, std::uint64_t timeoutNs) override;
   bool poll(FenceH) override;
+  bool nextSlotBusy() override;
   Status waitAll() override;
   void waitIdle() override;
   const std::vector<PassTime>& passTimes(FenceH f) const override { return slots_[f.slot < kSlots ? f.slot : 0].times; }
@@ -237,7 +237,7 @@ class VkDev final : public Device {
   std::vector<VBuffer*> nonCoherentReadbacks_;
   std::mutex pipeMtx_;
   Slot slots_[kSlots];
-  int nextSlot_ = 0, pinned_ = -1;
+  int nextSlot_ = 0;
   std::uint64_t nextId_ = 1;
   bool lost_ = false, swapchain_ = false, memBudgetExt_ = false;
   double gpuAccum_ = 0;
@@ -1136,10 +1136,6 @@ std::unique_ptr<CommandList> VkDev::begin() {
   if (sets_.size() > 1400) trim();
   int idx = nextSlot_;
   nextSlot_ = (nextSlot_ + 1) % kSlots;
-  if (idx == pinned_) {
-    idx = nextSlot_;
-    nextSlot_ = (nextSlot_ + 1) % kSlots;
-  }
   Slot& s = slots_[idx];
   if (s.inFlight && waitSlot(s, 30ull * 1000 * 1000 * 1000) != Status::Ok) return nullptr;
   return std::make_unique<VkCmd>(*this, idx);
@@ -1222,6 +1218,12 @@ Status VkDev::wait(FenceH f, std::uint64_t ns) {
   if (s.gen != f.gen) return Status::Ok;  // the slot was reused: that submission finished long ago
   return waitSlot(s, ns);
 }
+bool VkDev::nextSlotBusy() {
+  if (lost_) return false;
+  const Slot& s = slots_[nextSlot_];
+  return s.inFlight && vkGetFenceStatus(dev_, s.fence) != VK_SUCCESS;
+}
+
 bool VkDev::poll(FenceH f) {
   if (!f || f.slot >= std::uint32_t(kSlots)) return true;
   Slot& s = slots_[f.slot];

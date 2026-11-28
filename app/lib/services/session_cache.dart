@@ -1,11 +1,13 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart' show debugPrint, visibleForTesting;
 
 import '../models.dart';
 import '../native/dapple_session.dart';
 import '../state/app_state.dart';
+import 'library_prune.dart';
 
 typedef _Src = ({String path, bool temp});
 
@@ -35,7 +37,15 @@ class SessionCache {
   @visibleForTesting
   bool? testAvailable;
   @visibleForTesting
+  Future<DappleSession?> Function(Photo ph)? testDetailOpener;
+  @visibleForTesting
+  Future<({int w, int h})?> Function(Photo ph)? testFullSize;
+  @visibleForTesting
   Future<DappleSession?> Function(Photo ph)? testOpener;
+
+  /// Why the last open of a photo failed (cleared when a new open starts): the editor says so instead of spinning for ever.
+  final Map<String, SourceFailure> _failed = {};
+  SourceFailure? failureOf(String id) => _failed[id];
 
   bool get available => testAvailable ?? (!_app.isDemo && DappleSession.isAvailable);
 
@@ -120,8 +130,9 @@ class SessionCache {
           final s = await _app.resolveSource(ph);
           if (s.temp) _temp[ph.id] = s.path;
           return s;
-        } catch (_) {
+        } catch (e) {
           _src.remove(ph.id);
+          _failed[ph.id] = classifySourceError(e);
           return null;
         }
       });
@@ -150,13 +161,17 @@ class SessionCache {
   }
 
   Future<DappleSession?> _openNew(Photo ph, bool background) async {
+    _failed.remove(ph.id);
     try {
       if (testOpener != null) return await testOpener!(ph);
       final src = await _resolve(ph);
       if (src == null) throw '没有源文件';
-      return await DappleSession.open(src.path, full: false, longEdge: 2048, background: background);
-    } catch (_) {
+      final s = await DappleSession.open(src.path, full: false, longEdge: 2048, background: background);
+      await _app.refreshCorrection(ph, s); // a correction of an older algorithm is recomputed before the first render
+      return s;
+    } catch (e) {
       _open.remove(ph.id);
+      _failed.putIfAbsent(ph.id, () => classifySourceError(e)); // the source's own answer (set by _resolve) wins
       return null;
     }
   }
@@ -172,8 +187,19 @@ class SessionCache {
     return _detail = _openDetail(ph);
   }
 
+  /// Opens [ph]'s detail session ahead of the first zoom when the picture is too large for the 1:1 region path to serve a zoomed-in view
+  /// ([regionMaxPx]); [stillWanted] is asked once the picture's size is known and before the decode starts (it cannot be interrupted after).
+  /// A no-op when it is open or opening, or when the picture is small enough.
+  Future<void> prefetchDetail(Photo ph, bool Function() stillWanted) async {
+    if (!available || ph.demo != null || _detailId == ph.id) return;
+    final fs = await fullSize(ph);
+    if (fs == null || math.max(fs.w, fs.h) <= regionMaxPx || !stillWanted() || _detailId == ph.id) return;
+    await detail(ph);
+  }
+
   Future<DappleSession?> _openDetail(Photo ph) async {
     try {
+      if (testDetailOpener != null) return await testDetailOpener!(ph);
       final src = await _resolve(ph);
       if (src == null) throw '没有源文件';
       return await DappleSession.open(src.path, full: false, longEdge: detailLongEdge, background: true);
@@ -198,6 +224,7 @@ class SessionCache {
 
   /// Full-resolution size of the oriented picture (from the session info), cached.
   Future<({int w, int h})?> fullSize(Photo ph) async {
+    if (testFullSize != null) return testFullSize!(ph);
     final c = _fullSize[ph.id];
     if (c != null) return c;
     final s = await get(ph);
@@ -285,6 +312,9 @@ class SessionCache {
     _detailId = null;
     if (f != null) unawaited(f.then((s) => s?.close()));
   }
+
+  /// Closes [id]'s session (a photo that left the library).
+  Future<void> close(String id) => _close(id);
 
   Future<void> _close(String id) async {
     if (id == _detailId || id == _regionId) closeDetail();

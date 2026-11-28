@@ -46,14 +46,21 @@ extension PadCatX on PadCat {
       };
 }
 
+/// One character for an edge word, shown beside the edge icon (暗 / 亮, 冷 / 暖, 淡 / 浓, 柔 / 锐, 低 / 高 for contrast, 净 / 粒).
+String edgeChar(String word) => const {'反差低': '低', '反差高': '高', '干净': '净', '颗粒': '粒', '通透': '透'}[word] ?? word.substring(0, 1);
+
 /// The line icons of the pad edges (one vocabulary everywhere; drawn by pad_icons.dart).
 enum PadIconKind { moon, sun, contrastLow, contrastHigh, cold, warm, pale, rich, soft, sharp, clean, grain, hazy, clear }
 
 /// What the recipes need to know about the app's settings.
 class PadCtx {
-  const PadCtx({this.defaultTone = 60, this.defaultLookId = 'std'});
+  const PadCtx({this.defaultTone = 60, this.defaultLookId = 'std', this.reversal = false});
   final double defaultTone;
   final String defaultLookId;
+
+  /// The film stock is a slide: more exposure is the paler picture, so the 淡 / 浓 axis of the 成像 pad runs against film_shoot
+  /// (right = 浓 = less exposure). The 分项 slider keeps the engine's meaning.
+  final bool reversal;
 }
 
 enum ItemKind { value, tone, look }
@@ -128,7 +135,7 @@ List<PadItem> padItems(PadCat cat, {bool printed = true, bool modern = false}) {
         _s('film_grain', '颗粒', _pct),
         _s('film_halation', '光晕', _pct),
         _s('film_black', '黑位', _sg100, step: 0.01),
-        _s('film_wb', '白平衡', (v) => '${(v * 100).round()}', step: 0.01),
+        _s('film_wb', '白平衡', _sg100, step: 0.01),
         _s('film_latitude', '宽容度', _lat, step: 0.01),
         if (printed) _s('film_warmth', '冲印冷暖', _sg),
         if (printed) _s('film_tint', '冲印色调', _sg),
@@ -198,7 +205,7 @@ Map<String, double> padRecipe(PadCat cat, double x, double y, double a, {PadCtx 
       };
     case PadCat.film:
       return {
-        'film_shoot': x * 0.8,
+        'film_shoot': (ctx.reversal ? -x : x) * 0.8,
         'film_print': y * 0.65,
         // the bundle: the film effect fades in over the lower half (grain and halation with it); above the middle the
         // effect is complete, grain and halation grow towards the top of their range (read from the param spec: the

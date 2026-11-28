@@ -7,6 +7,7 @@
 #include "dapple/film.h"
 #include "dapple/look.h"
 #include "edit_params_fields.h"
+#include "film_skin.h"
 
 namespace dapple::engine {
 
@@ -147,6 +148,21 @@ ParamRegistry::ParamRegistry() {
         if (k != ModernKind::None) h.f32(in.edit.filmStrength);  // the strength of the base only matters when it is a modern rendering
       },
       [](ParamInputs& in, int v) { return perturbString(in.edit.filmStock, v, {"", "modern_clean", "modern_vivid"}); });
+  // skin protection: the skin planes of the photo (their content), only while the cap is on
+  add("filmSkinMask", G,
+      [](const ParamInputs& in, Hasher& h) {
+        if (in.edit.filmSkin > 0.f && !in.edit.filmStock.empty()) {
+          h.str(in.edit.filmSkinPhoto);
+          h.u64(film::skinKeyFor(in.edit.filmSkinPhoto));
+        }
+      },
+      [](ParamInputs& in, int v) {
+        if (!in.ctx.filmLib) return false;
+        in.edit.filmSkin = 1.f;
+        if (in.edit.filmStock.empty()) in.edit.filmStock = "kodak_portra_400";
+        in.edit.filmSkinPhoto = v ? "ai:aaaaaaaaaaaaaaaa" : "ai:bbbbbbbbbbbbbbbb";
+        return true;
+      });
   add("filmPaper", G, [](const ParamInputs& in, Hasher& h) { h.str(in.edit.filmPaper); },
       [](ParamInputs& in, int v) { return perturbString(in.edit.filmPaper, v, {"", "none", "kodak_endura_premier"}); });
   add("lutPath", G, [](const ParamInputs& in, Hasher& h) { h.str(in.edit.lutPath); },
@@ -269,6 +285,15 @@ ParamRegistry::ParamRegistry() {
         a.ops.v[kLoExposure] = v ? -0.7f : 0.9f;
         a.ops.v[kLoClarity] = v ? 40.f : 0.f;
         in.edit.local.assign(1, a);
+        return true;
+      });
+  // portrait reshaping (section 45): a geometric warp of the source fetch, so a frame key (everything downstream of the Geometry node)
+  add("reshape", G, [](const ParamInputs& in, Hasher& h) { h.u64(reshapeHash(in.edit.reshape)); },
+      [](ParamInputs& in, int v) {
+        ReshapePush s;
+        s.r = 0.1f;
+        s.pts = {0.4f, 0.5f, v ? 0.45f : 0.43f, 0.5f};
+        in.edit.reshape.push.assign(1, s);
         return true;
       });
   if (keys_.size() > kMaxKeys) throw std::logic_error("too many ParamKeys");

@@ -15,13 +15,15 @@
 #include <vector>
 
 #include "../deterministic.h"
+#include "../render_f.h"
 #include "colour_metrics.h"
 #include "dapple/film.h"
 #include "engine/exec/gpu_executor.h"
 #include "engine/hal/select.h"
 #include "dapple/camera.h"
-#include "dapple/renderer.h"
+#include "engine/nodes/point/point.h"
 #include "gpu_rig.h"
+#include "local_eval.h"
 #include "parity.h"
 #include "engine/nodes/film/film_gpu.h"
 #include "engine/nodes/film/film_node_internal.h"
@@ -225,6 +227,7 @@ struct CaseSpec {
   int fullLongEdge = 0;          // scale-aware grain against a full-resolution render of this long edge
   ef::FilmFx fx;                 // highlight boost / enlarger diffusion filter
   float formatScale = 1.f;       // film frame size scale (a smaller format = smaller pixels in micrometres: the dye-cloud blur and the micro-structure show)
+  float printEv = 0.f, filmExposure = 0.f;  // scan lamp / print exposure and film EV (film_print / film_shoot results)
 };
 
 ef::FilmFx boostFx(float ev, float range = 0.3f, float protect = 1.0f) {
@@ -259,6 +262,8 @@ void runCase(GpuCtx& G, const hal::ImageH& src, const ImageF& in, const CaseSpec
   a.fullLongEdge = c.fullLongEdge;
   a.fx = c.fx;
   a.formatScale = c.formatScale;
+  a.printEv = c.printEv;
+  a.filmExposure = c.filmExposure;
   ef::FilmResolved r;
   ef::filmFrameResolved(a, r);
   if (c.fx.boostEv > 0.f || c.fx.enlargerFilter) {  // the executor asks this before it records anything: boost and enlarger diffusion are GPU effects now
@@ -321,8 +326,7 @@ void runCase(GpuCtx& G, const hal::ImageH& src, const ImageF& in, const CaseSpec
   ef::releaseGpuPlan(*G.core, pr);
 }
 
-void testCases(GpuCtx& G, bool grainOnly) {
-  const int w = 960, h = 640;
+void testCases(GpuCtx& G, bool grainOnly, int w = 960, int h = 640, const std::vector<std::string>& only = {}) {
   const ImageF in = scene(w, h);
   hal::ImageH src;
   std::string err;
@@ -343,7 +347,7 @@ void testCases(GpuCtx& G, bool grainOnly) {
       // the same grain compared pixel by pixel (the hash is identical, so no downscale is needed to agree)
       {"final tier with grain, per pixel", "kodak_portra_400", w, h, 2, 100.f, 100.f, 0.1, 1.0, false},
       // grain-family drag at the interactive tier: grain kept, scale-aware against a 3x larger full-resolution render
-      {"interactive grain drag, scale-aware", "kodak_portra_400", w, h, 1, 100.f, 100.f, 0.1, 1.0, false, true, 2880},
+      {"interactive grain drag, scale-aware", "kodak_portra_400", w, h, 1, 100.f, 100.f, 0.1, 1.0, false, true, 3 * w},
       // highlight boost (film_boost.comp): the maximum of the frame, the constants and the curve on the device
       {"boost 1.5 EV (portra, final, no grain)", "kodak_portra_400", w, h, 2, 0.f, 100.f, 0.15, 1.5, false, false, 0, boostFx(1.5f)},
       {"boost 2 EV range .2 (ektar, interactive)", "kodak_ektar_100", w, h, 1, 0.f, 100.f, 0.15, 1.5, false, false, 0, boostFx(2.0f, 0.2f)},
@@ -354,6 +358,9 @@ void testCases(GpuCtx& G, bool grainOnly) {
       {"enlarger glimmerglass (portra, no halation)", "kodak_portra_400", w, h, 2, 0.f, 0.f, 0.15, 1.5, false, false, 0, enlFx(1)},
       {"enlarger cinebloom x2 (ektar, interactive)", "kodak_ektar_100", w, h, 1, 0.f, 100.f, 0.15, 1.5, false, false, 0, enlFx(4, 0.8f, 2.f)},
       {"enlarger pro_mist strong (vision3 + 2383)", "kodak_vision3_500t", w, h, 2, 0.f, 100.f, 0.15, 1.5, false, false, 0, enlFx(3, 1.0f)},
+      // a scan above its automatic lamp cap (film_print +1: +1 EV) and a film_shoot -1 compensation (film EV -1.3, scan +0.7 EV)
+      {"scan lamp +1 EV above the cap (velvia)", "fujifilm_velvia_100", w, h, 2, 0.f, 100.f, 0.15, 1.5, false, false, 0, {}, 1.f, 1.f, 0.f},
+      {"film_shoot -1 compensation (velvia, scan +0.7 EV)", "fujifilm_velvia_100", w, h, 2, 0.f, 100.f, 0.15, 1.5, false, false, 0, {}, 1.f, 0.7f, -1.3f},
       {"enlarger on a slide (no print: unchanged)", "fujifilm_velvia_100", w, h, 2, 0.f, 100.f, 0.15, 1.5, false, false, 0, enlFx(2)},
       {"enlarger, spatial off (dropped)", "kodak_portra_400", w, h, 0, 0.f, 0.f, 0.1, 1.0, false, false, 0, enlFx(2)},
       {"boost + enlarger", "kodak_portra_400", w, h, 2, 0.f, 100.f, 0.15, 1.5, false, false, 0, [] { auto f = enlFx(2, 1.0f, 2.f); f.boostEv = 1.2f; f.protectEv = 1.0f; return f; }()},
@@ -371,14 +378,14 @@ void testCases(GpuCtx& G, bool grainOnly) {
   };
   for (const CaseSpec& c : cases) {
     if (grainOnly && c.grain == 0.f) continue;
+    if (!only.empty() && std::find(only.begin(), only.end(), std::string(c.name)) == only.end()) continue;
     runCase(G, src, in, c);
   }
   G.dev().destroy(src);
 }
 
 // A mixture of one plane: GPU vs the CPU engine, in units of the dynamic range of the plane.
-void testMixture(GpuCtx& G) {
-  const int w = 200, h = 150;
+void testMixture(GpuCtx& G, int w = 200, int h = 150) {
   std::vector<float> plane(std::size_t(w) * h);
   for (int y = 0; y < h; ++y)
     for (int x = 0; x < w; ++x)
@@ -426,7 +433,7 @@ void testMixture(GpuCtx& G) {
       ++g_failures;
       continue;
     }
-    if (std::string(c.name).find("sigma 1.8") != std::string::npos) {
+    if (w == 200 && h == 150 && std::string(c.name).find("sigma 1.8") != std::string::npos) {
       // brute-force reference with reflect boundary, double precision
       std::vector<float> w1; int r1 = 0; fd::gaussTaps(1.8, w1, r1);
       auto refl = [](int i, int n) { const int per = 2 * n; i %= per; if (i < 0) i += per; return i < n ? i : per - 1 - i; };
@@ -446,6 +453,15 @@ void testMixture(GpuCtx& G) {
         worst = std::max(worst, e);
         if (x < 3 || y < 3 || x >= w - 3 || y >= h - 3) worstEdge = std::max(worstEdge, e);
       }
+    if (std::getenv("DAPPLE_FILM_HASH")) {  // bit hash of the GPU result (equality gate of the refactors)
+      std::uint64_t hh = 1469598103934665603ull;
+      for (float v : gpu) {
+        std::uint32_t b;
+        std::memcpy(&b, &v, 4);
+        hh = (hh ^ b) * 1099511628211ull;
+      }
+      std::printf("HASH mixture %s %dx%d %016llx\n", c.name, w, h, static_cast<unsigned long long>(hh));
+    }
     std::printf("  %-36s max abs diff %.3g (border band %.3g), plane range 3.5 => %.3f %%\n", c.name, worst, worstEdge, 100.0 * worst / 3.5);
     CHECK(worst / 3.5 < 0.005);
   }
@@ -675,6 +691,19 @@ void testFrames() {
     bool lut = false;     // the renderer carries the synthetic look LUT
     bool tiled = false;   // GPU side is a tiled export
     bool strict = false;  // the new coverage rows: mean <= 0.1 and p99 <= 1.0 (the film parity budget)
+    bool display = false;  // the source is display-referred (a JPEG): the inverse camera rendering goes in front of the film
+  };
+  // skin protection: an elliptical skin plane in the raster store, as the AI person task would put it ("ai:gputest:faceskin"), 160 x 120
+  auto plantSkin = [](EditParams& p) {
+    std::vector<std::uint8_t> px(160 * 120);
+    for (int y = 0; y < 120; ++y)
+      for (int x = 0; x < 160; ++x) {
+        const float dx = (float(x) + 0.5f) / 160.f - 0.45f, dy = (float(y) + 0.5f) / 120.f - 0.5f;
+        px[std::size_t(y) * 160 + x] = (dx * dx / 0.09f + dy * dy / 0.12f) < 1.f ? 255 : 0;
+      }
+    local::rasterSet("ai:gputest:faceskin", 160, 120, px.data(), 160);
+    p.filmSkin = 1.f;
+    p.filmSkinPhoto = "ai:gputest";
   };
   const std::vector<Case> cases = {
       {"film portra400, all effects", [](EditParams& p) { p.filmStock = "kodak_portra_400"; }, nullptr},
@@ -706,27 +735,43 @@ void testFrames() {
       {"film_wb 0.5 under 3200 K", [](EditParams& p) { p.filmStock = "kodak_portra_400"; p.filmWb = 0.5f; p.filmSceneX = 0.4234f; p.filmSceneY = 0.3990f; }, nullptr, false, false, true},
       {"film_wb 1 under 3200 K, WB edit", [](EditParams& p) { p.filmStock = "kodak_portra_400"; p.filmWb = 1.f; p.filmSceneX = 0.4234f; p.filmSceneY = 0.3990f; p.temperature = 25.f; }, nullptr, false, false, true},
       {"film_wb 1 under 7500 K (tungsten stock)", [](EditParams& p) { p.filmStock = "kodak_vision3_500t"; p.filmWb = 1.f; p.filmSceneX = 0.2991f; p.filmSceneY = 0.3149f; }, nullptr, false, false, true},
+      // display-referred source (the inverse camera rendering in front of the film) and skin protection (the chroma cap behind it)
+      {"film portra400 on a display-referred source", [](EditParams& p) { p.filmStock = "kodak_portra_400"; }, nullptr, false, false, true, true},
+      {"film push2 on a display-referred source, strength 60", [](EditParams& p) { p.filmStock = "kodak_portra_800_push2"; p.filmStrength = 60; }, nullptr, false, false, true, true},
+      {"film_skin 1, portra400", [plantSkin](EditParams& p) { p.filmStock = "kodak_portra_400"; plantSkin(p); }, nullptr, false, false, true},
+      {"film_skin 1, portra400, geometry + vignette", [plantSkin](EditParams& p) { p.filmStock = "kodak_portra_400"; p.straighten = 3.f; p.crop = "4:5"; p.vignette = -30; plantSkin(p); }, nullptr, false, false, true},
+      {"film_skin 1, display-referred source, strength 70 + LUT", [plantSkin](EditParams& p) { p.filmStock = "kodak_portra_400"; p.filmStrength = 70; p.lutAmount = 60; plantSkin(p); }, nullptr, true, false, true, true},
+      {"film_skin 1, tiled export", [plantSkin](EditParams& p) { p.filmStock = "kodak_portra_800_push2"; plantSkin(p); }, nullptr, false, true, true},
       {"film tiled export", [](EditParams& p) { p.filmStock = "kodak_portra_400"; }, nullptr, false, true, true},
       {"film tiled export, strength 50 + curves + LUT", [](EditParams& p) {
          p.filmStock = "kodak_portra_400"; p.filmStrength = 50; p.toneCurve = {{0.f, 0.f}, {128.f, 107.f}, {255.f, 255.f}}; p.lutAmount = 60; p.vignette = -20; },
        nullptr, true, true, true},
   };
-  for (const std::pair<int, int>& sz : {std::pair<int, int>{640, 448}, std::pair<int, int>{1536, 1024}}) {
-    const SourceImage src = dapple::gpu::makeTestImage(sz.first, sz.second);
-    dapple::gpu::Rig rig(ctx, src, cam);
+  // DAPPLE_FILM_HASH=1: also odd sizes, and print an FNV-1a hash of every GPU frame ("HASH <case> <size> <hash>"): the equality gate of the film refactors
+  // (run before and after, diff the HASH lines)
+  const bool hashRun = std::getenv("DAPPLE_FILM_HASH") != nullptr;
+  std::vector<std::pair<int, int>> sizes = {{640, 448}, {1536, 1024}};
+  if (hashRun) sizes = {{640, 448}, {1536, 1024}, {641, 449}, {1111, 777}};
+  for (const std::pair<int, int>& sz : sizes) {
+    const SourceImage srcScene = dapple::gpu::makeTestImage(sz.first, sz.second);
+    SourceImage srcDisplay = srcScene;
+    srcDisplay.sceneReferred = false;
+    dapple::gpu::Rig rigScene(ctx, srcScene, cam), rigDisplay(ctx, srcDisplay, cam);
     for (const Case& c : cases) {
+      if (const char* only = std::getenv("DAPPLE_FILM_ONLY"); only && !std::strstr(c.name, only)) continue;  // DAPPLE_FILM_ONLY=substring: only the cases whose name has it
+      const SourceImage& src = c.display ? srcDisplay : srcScene;
+      dapple::gpu::Rig& rig = c.display ? rigDisplay : rigScene;
       EditParams p;
       p.exposure = 0.3f;
       p.contrast = 15;
       c.set(p);
       const Lut3D* look = c.lut ? &dapple::gpu::syntheticLut() : nullptr;
-      Renderer r(p, cam, look);
+      engine::point::Params r = engine::point::resolve(p, cam, look);
       FastOptions fo;
       fo.spatial = SpatialQuality::Full;
       if (c.opt) c.opt(fo);
-      const auto lut = r.bake(src, 41);
       int w = 0, h = 0, gw = 0, gh = 0;
-      std::uint8_t* cpu = r.renderBakedRgba(src, *lut, fo, w, h);
+      std::uint8_t* cpu = renderFrame8(p, cam, look, src, 41, fo, w, h);  // the CPU executor of the same engine
       engine::GpuStats st;
       std::uint8_t* gpu = nullptr;
       if (c.tiled) {  // the GPU side is a tiled export: tiles of 256 px, the sink assembles the RGBA frame
@@ -744,6 +789,20 @@ void testFrames() {
       } else {
         gpu = rig.render(p, r, src, fo, 41, gw, gh, &st, err, 0, 0.f, look);
       }
+      if (hashRun && gpu) {
+        std::uint64_t hh = 1469598103934665603ull;
+        for (std::size_t i = 0; i < std::size_t(gw) * gh * 4; ++i) hh = (hh ^ gpu[i]) * 1099511628211ull;
+        std::printf("HASH %s %dx%d %016llx\n", c.name, sz.first, sz.second, static_cast<unsigned long long>(hh));
+      }
+      if (const char* dd = std::getenv("DAPPLE_FILM_DUMP"); dd && gpu) {  // DAPPLE_FILM_DUMP=dir: every GPU frame as raw RGBA8 (before / after comparisons)
+        static int n = 0;
+        char fn[512];
+        std::snprintf(fn, sizeof fn, "%s/%03d_%dx%d.rgba", dd, n++, gw, gh);
+        if (FILE* f = std::fopen(fn, "wb")) {
+          std::fwrite(gpu, 1, std::size_t(gw) * gh * 4, f);
+          std::fclose(f);
+        }
+      }
       if (!cpu || !gpu || w != gw || h != gh) {
         std::printf("  %-34s %dx%d: render failed: %s\n", c.name, sz.first, sz.second, err.c_str());
         ++g_failures;
@@ -753,9 +812,117 @@ void testFrames() {
                     d.differing * 100, st.gpuMs, st.passes);
         CHECK(d.mean <= 0.5);
         if (c.strict) CHECK(d.mean <= 0.1 && d.p99 <= 1.0);
+        if (std::strncmp(c.name, "film_skin", 9) == 0 && !c.tiled) {  // the cap is on the GPU frame: it is as far from the CPU frame without the cap as the cap is large
+          EditParams off = p;
+          off.filmSkin = 0.f;
+          int w0 = 0, h0 = 0;
+          std::uint8_t* plain = renderFrame8(off, cam, look, src, 41, fo, w0, h0);
+          const dapple::gpu::DeStats dn = dapple::gpu::compareRgba8(gpu, plain, std::size_t(w) * h);
+          const dapple::gpu::DeStats dcpu = dapple::gpu::compareRgba8(cpu, plain, std::size_t(w) * h);
+          std::printf("    cap on the frame: GPU vs CPU without it mean %.4f, CPU with vs without it mean %.4f\n", dn.mean, dcpu.mean);
+          CHECK(dcpu.mean > 0.05 && dn.mean > 1.5 * d.mean);  // the GPU frame is much closer to the CPU frame with the cap than to the one without
+          std::free(plain);
+        }
       }
       std::free(cpu);
       std::free(gpu);
+    }
+  }
+}
+
+// Film windows (stage 2 of the film without frame-sized planes): the same film frame rendered as one window (the whole-frame path) and as tiled
+// exports of 256, 512 and 1024 px must give identical pixels; every tile recomputes E2 and q inside its window from the low planes of the picture.
+// Also prints the halo of the stocks. DAPPLE_FILM_TILES_LIST=1 prints the class of every stock of the library and stops.
+void testTiles() {
+  std::string err;
+  eg::ContextOptions co;
+  co.device.allowSoftware = std::getenv("DAPPLE_GPU_SOFTWARE") != nullptr;
+  auto ctx = eg::Context::create(co, err);
+  if (!ctx) {
+    std::printf("no usable GPU context: %s\n", err.c_str());
+    std::exit(77);
+  }
+  if (!library()) std::exit(77);
+  film::setLibrary(library());
+  if (std::getenv("DAPPLE_FILM_TILES_LIST")) {
+    for (const std::string& n : library()->names()) {
+      const ef::FilmResolved r = resolved(n.c_str(), std::getenv("DAPPLE_FILM_TILES_W") ? std::atoi(std::getenv("DAPPLE_FILM_TILES_W")) : 4000, std::getenv("DAPPLE_FILM_TILES_W") ? std::atoi(std::getenv("DAPPLE_FILM_TILES_W")) * 2 / 3 : 3000, 2);
+      const auto pd = ef::planOf(r);
+      const auto& pl = pd->plan;
+      std::printf("STOCK %-28s pre %d halo %d dir %d half %d grain %d scan %d | window halo %d mix halo %d (pre+halo %d, dir %d)\n", n.c_str(), pl.preMix, pl.haloMix,
+                  pl.dirDiffuse, pd->dirHalf, pl.grain.active, pd->scanStage, ef::filmWindowHalo(r), ef::filmMixHalo(r), ef::filmMixHalo(r, 0), ef::filmMixHalo(r, 1));
+    }
+    return;
+  }
+  CameraRegistry cams = CameraRegistry::withBuiltins();
+  const CameraProfile& cam = cams.resolve("", "");
+  struct Case {
+    const char* name;
+    std::function<void(EditParams&)> set;
+    bool wide = false;  // a picture wide enough (the pixel pitch of a 60 MP file) that the DIR field runs at half resolution
+  };
+  const std::vector<Case> cases = {
+      {"vision3 500T 9504 px wide (DIR half res)", [](EditParams& p) { p.filmStock = "kodak_vision3_500t"; p.filmGrain = 100; }, true},
+      {"portra 400 (halation, grain 100)", [](EditParams& p) { p.filmStock = "kodak_portra_400"; p.filmGrain = 100; p.filmHalation = 100; }},
+      {"vision3 500T (DIR, halation 200)", [](EditParams& p) { p.filmStock = "kodak_vision3_500t"; p.filmHalation = 200; }},
+      {"velvia 100 (no mixtures, no grain)", [](EditParams& p) { p.filmStock = "fujifilm_velvia_100"; p.filmGrain = 0; p.filmHalation = 0; }},
+      {"portra 400 + crop 4:5, straighten 3", [](EditParams& p) { p.filmStock = "kodak_portra_400"; p.straighten = 3.f; p.crop = "4:5"; p.vignette = -30; }},
+  };
+  const std::vector<std::pair<int, int>> sizes = {{200, 150}, {641, 449}, {1111, 777}, {2049, 1031}};
+  const std::vector<std::pair<int, int>> wideSizes = {{9504, 611}};
+  for (const Case& c : cases) {
+    for (const std::pair<int, int>& sz : c.wide ? wideSizes : sizes) {
+      const SourceImage src = dapple::gpu::makeTestImage(sz.first, sz.second);
+      dapple::gpu::Rig rig(ctx, src, cam);
+      EditParams p;
+      p.exposure = 0.3f;
+      p.contrast = 15;
+      c.set(p);
+      engine::point::Params r = engine::point::resolve(p, cam, nullptr);
+      FastOptions fo;
+      fo.spatial = SpatialQuality::Full;
+      int gw = 0, gh = 0;
+      engine::GpuStats st;
+      std::uint8_t* whole = rig.render(p, r, src, fo, 41, gw, gh, &st, err, 0, 0.f, nullptr);
+      if (!whole) {
+        std::printf("  %-40s %dx%d: whole render failed: %s\n", c.name, sz.first, sz.second, err.c_str());
+        ++g_failures;
+        continue;
+      }
+      std::string line;
+      for (int tile : {256, 512, 1024}) {
+        std::vector<std::uint8_t> img;
+        int tw = 0, th = 0;
+        const bool ok = rig.exportTiled(p, r, src, 0, 41, tile, false, 0.f, [&](int ow, int oh) { tw = ow; th = oh; img.assign(std::size_t(ow) * oh * 4, 255); },
+                                        [&](int x, int y, int bw, int bh, const std::uint8_t* rgba, std::size_t stride) {
+                                          for (int j = 0; j < bh; ++j) std::memcpy(img.data() + (std::size_t(y + j) * tw + x) * 4, rgba + std::size_t(j) * stride, std::size_t(bw) * 4);
+                                          return true;
+                                        },
+                                        &st, err, nullptr);
+        char b[96];
+        if (!ok || tw != gw || th != gh) {
+          std::snprintf(b, sizeof b, "  tile %d: FAILED (%s)", tile, err.c_str());
+          ++g_failures;
+        } else {
+          std::size_t diff = 0, first = SIZE_MAX;
+          int maxd = 0;
+          for (std::size_t i = 0; i < std::size_t(gw) * gh; ++i)
+            for (int k = 0; k < 3; ++k) {
+              const int d = std::abs(int(img[4 * i + k]) - int(whole[4 * i + k]));
+              if (d) {
+                ++diff;
+                maxd = std::max(maxd, d);
+                if (first == SIZE_MAX) first = i;
+              }
+            }
+          if (diff) std::snprintf(b, sizeof b, "  tile %d: %zu values differ (max %d, first at %zu,%zu)", tile, diff, maxd, first % gw, first / gw);
+          else std::snprintf(b, sizeof b, "  tile %d: 0 differ", tile);
+          CHECK(diff == 0);
+        }
+        line += b;
+      }
+      std::printf("  %-38s %4dx%-4d%s\n", c.name, gw, gh, line.c_str());
+      std::free(whole);
     }
   }
 }
@@ -772,6 +939,11 @@ int main(int argc, char** argv) {
   if (argc >= 2 && std::string(argv[1]) == "plan") {
     testPlan();
     return 0;
+  }
+  if (argc >= 2 && std::string(argv[1]) == "tiles") {
+    testTiles();
+    std::printf(g_failures ? "FAILED: %d check(s)\n" : "ok\n", g_failures);
+    return g_failures ? 1 : 0;
   }
   if (argc >= 2 && std::string(argv[1]) == "frames") {
     testFrames();
@@ -792,10 +964,20 @@ int main(int argc, char** argv) {
   }
   std::printf("device: %s\n", G.dev().caps().text().c_str());
   const std::string id = argc >= 2 ? argv[1] : "";
-  if (id == "mixture") testMixture(G);
+  if (id == "mixture") {
+    testMixture(G);
+    if (std::getenv("DAPPLE_FILM_HASH"))
+      for (const std::pair<int, int>& sz : {std::pair<int, int>{201, 151}, {37, 29}, {513, 331}, {1000, 3}, {64, 64}}) testMixture(G, sz.first, sz.second);
+  }
   else if (id == "bench") testBench(G);
   else if (id == "merge") testMerge(G);
   else if (id.empty() || id == "all") testCases(G, false);
+  // one frame of every kind (point chain, scan, interactive halation, final tier, grain, grain drag, boost, enlarger filter, dye-cloud blur) at 320 x 224
+  else if (id == "small")
+    testCases(G, false, 320, 224,
+              {"point chain portra400", "point chain velvia (scan)", "halation + glare (portra, interactive)", "final tier, grain off (DIR, unsharp)", "final tier with grain",
+               "interactive grain drag, scale-aware", "boost 1.5 EV (portra, final, no grain)", "enlarger black_pro_mist (portra, final)",
+               "enlarger on a slide (no print: unchanged)", "boost + enlarger", "dye-cloud blur (portra, 24 MP pitch), per pixel"});
   else if (id == "grain") testCases(G, true);
   std::printf(g_failures ? "FAILED: %d check(s)\n" : "ok\n", g_failures);
   return g_failures ? 1 : 0;

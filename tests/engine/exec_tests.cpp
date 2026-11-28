@@ -20,10 +20,11 @@
 #endif
 
 #include "../deterministic.h"
+#include "../render_f.h"
 #include "colour_metrics.h"
 #include "dapple/camera.h"
 #include "dapple/edit_params.h"
-#include "dapple/renderer.h"
+#include "engine/nodes/point/point.h"
 #include "dapple/tone.h"
 #include "engine/exec/cpu_executor.h"
 #include "engine/exec/engine_session.h"
@@ -115,7 +116,7 @@ Cmp compare(const Image8& a, const Image8& b) {
 
 bool exactRender(EngineSession& es, const EditParams& p, const SourceImage& src, ExecMode mode, int tile, Image8& out,
                  ExecStats* st = nullptr) {
-  const Renderer r(p, cam(), nullptr);
+  const engine::point::Params r = engine::point::resolve(p, cam(), nullptr);
   EngineSession::ExactOptions o;
   o.mode = mode;
   o.tile = tile;
@@ -187,29 +188,28 @@ std::vector<Case> cases() {
   return v;
 }
 
-// ---- whole: byte-identical to the reference renderer ------------------------------------------------------------------------
+// ---- whole: the session render equals the one-shot render ------------------------------------------------------------------------
 void testWhole() {
   const SourceImage src = makeScene(613, 421);
   EngineSession es;
   for (const Case& c : cases()) {
     Image8 ref, got;
-    const Renderer r(c.p, cam(), nullptr);
-    ref = r.render(src);
+    ref = render8(c.p, cam(), nullptr, src);  // the one-shot engine render (a private session); the golden corpus pins the pixels themselves
     CHECK(exactRender(es, c.p, src, ExecMode::Whole, 0, got));
     const bool same = ref.width == got.width && ref.height == got.height && ref.data == got.data;
-    std::printf("  %-18s whole vs Renderer::render: %s\n", c.name, same ? "byte-identical" : "DIFFERENT");
+    std::printf("  %-18s whole (session) vs one-shot render: %s\n", c.name, same ? "byte-identical" : "DIFFERENT");
     CHECK(same);
   }
 }
 
 // ---- tiles: tile invariance + halo conformance -----------------------------------------------------------------------------
-void testTiles() {
-  const SourceImage small = makeScene(701, 523);  // sizes that are not multiples of the tile or of 4
+void tilesImpl(bool smallRun) {
+  const SourceImage small = smallRun ? makeScene(211, 157) : makeScene(701, 523);  // sizes that are not multiples of the tile or of 4
   EngineSession es;
   for (const Case& c : cases()) {
     Image8 whole;
     CHECK(exactRender(es, c.p, small, ExecMode::Whole, 0, whole));
-    for (int tile : {64, 128, 192}) {
+    for (int tile : smallRun ? std::vector<int>{48, 80} : std::vector<int>{64, 128, 192}) {
       Image8 t;
       ExecStats st;
       EngineSession esT;  // fresh cache: the frame-global solves are accumulated tile by tile (a shared cache would hold the Whole run's)
@@ -229,8 +229,8 @@ void testTiles() {
       CHECK(m.maxCode <= 1);
     }
   }
-  // a larger radii scale (a 3.4 MP frame: scale 1.1 -> halos of tens of pixels), all stages together
-  const SourceImage big = makeScene(2301, 1499, true, 9);
+  // a larger radii scale (a 3.4 MP frame: scale 1.1 -> halos of tens of pixels), all stages together; the small run uses a 0.9 MP frame
+  const SourceImage big = smallRun ? makeScene(1101, 799, true, 9) : makeScene(2301, 1499, true, 9);
   EditParams p = cases().back().p;
   p.rotate = 0;
   Image8 whole, t;
@@ -250,49 +250,55 @@ void testTiles() {
   CHECK(exactRender(es, q, big, ExecMode::TiledExport, 256, t2));
   CHECK(w2.data == t2.data);
 }
+void testTiles() { tilesImpl(false); }
+// tile invariance and halo conformance of every stage on a small frame (several tiles each side, sizes off the tile grid): in the default run
+void testTilesSmall() { tilesImpl(true); }
 
 // ---- plan ----------------------------------------------------------------------------------------------------------------------
-Graph graphFor(const EditParams& p, const SourceImage& src, bool exact, FrameKernels** fkOut, std::unique_ptr<FrameKernels>& hold,
-               std::unique_ptr<Renderer>& rh, PlanRequest& rq) {
-  rh = std::make_unique<Renderer>(p, cam(), nullptr);
+Graph graphFor(const EditParams& p, const SourceImage& src, bool exact, engine::point::CpuFrame** fkOut, std::unique_ptr<engine::point::CpuFrame>& hold,
+               std::unique_ptr<engine::point::Params>& rh, PlanRequest& rq, std::unique_ptr<FrameBlocks>& fbh) {
+  rh = std::make_unique<engine::point::Params>(engine::point::resolve(p, cam(), nullptr));
   FastOptions fo;
-  hold = std::make_unique<FrameKernels>(*rh, src, nullptr, fo);
+  hold = std::make_unique<engine::point::CpuFrame>(*rh, src, nullptr, fo);
   ParamInputs in;
   in.edit = p;
   in.frame.exact = exact;
   in.ctx.srcW = src.linear.width;
   in.ctx.srcH = src.linear.height;
   const ParamSet ps = ParamSet::make(std::move(in));
-  const FramePlan fp = hold->framePlan();
-  Graph g = GraphBuilder::build(ps, GraphDetail::Full, &fp);
+  fbh = std::make_unique<FrameBlocks>(hold->frameBlocks());
+  const FrameView view{&hold->blocks(), fbh.get()};
+  Graph g = GraphBuilder::build(ps, view);
   g.computeKeys(ps);
-  const SpatialParams& sp = hold->spatial();
   rq = PlanRequest{};
   rq.frameW = hold->width();
   rq.frameH = hold->height();
-  rq.nrLuma = sp.nrLuma, rq.nrColor = sp.nrColor, rq.dehaze = sp.dehaze, rq.clarity = sp.clarity, rq.texture = sp.texture;
-  rq.sharpen = sp.sharpen, rq.sharpRadius = sp.sharpRadius, rq.grain = sp.grain, rq.scale = hold->spatialScale();
+  rq.view = view;
   if (fkOut) *fkOut = hold.get();
   return g;
 }
 
 void testPlan() {
   const SourceImage src = makeScene(640, 480);
-  std::unique_ptr<FrameKernels> fk;
-  std::unique_ptr<Renderer> rh;
+  std::unique_ptr<engine::point::CpuFrame> fk;
+  std::unique_ptr<engine::point::Params> rh;
+  std::unique_ptr<FrameBlocks> fbh;
   PlanRequest rq;
+  const NodeRegistry& reg = NodeRegistry::instance();
 
   EditParams plain = withBase();
-  Graph g = graphFor(plain, src, true, nullptr, fk, rh, rq);
+  Graph g = graphFor(plain, src, true, nullptr, fk, rh, rq, fbh);
   Plan p = Planner::plan(g, rq, nullptr);
   CHECK(!p.unsupported);
   CHECK(p.sweeps() == 1);
-  CHECK(p.stages.back().packInChain);  // nothing between the chain and the 8-bit pack
-  CHECK(p.stages.back().groups.size() == 1);
+  CHECK(p.stages.back().groups.size() == 1);  // nothing between the head chain and the 8-bit sink
+  CHECK(reg.desc(g.nodes()[p.sink].type).footprint == Footprint::Sink);
+  CHECK(p.stages.back().tiles.size() == 1 && p.stages.back().halo.x == 0);
+  for (NodeId id : p.stages.back().groups[0].nodes) CHECK(reg.desc(g.nodes()[id].type).fusion == Fusion::Head);
   std::printf("  plain: %d sweep(s), head nodes %zu\n", p.sweeps(), p.stages.back().groups[0].nodes.size());
 
   EditParams all = cases().back().p;
-  g = graphFor(all, src, true, nullptr, fk, rh, rq);
+  g = graphFor(all, src, true, nullptr, fk, rh, rq, fbh);
   p = Planner::plan(g, rq, nullptr);
   // dehaze (airlight) and clarity (guided filter) are frame-global: grid sweep, solve, grid sweep, solve, final sweep
   CHECK(p.sweeps() == 3);
@@ -301,6 +307,23 @@ void testPlan() {
   CHECK(solves == 2);
   CHECK(p.stages.back().output);
   CHECK(p.stages.back().groups.size() == 1 + 5);  // head + NRLuma, NRChroma, Dehaze, Detail, Grain
+  {  // the sweep halo is derived from the window nodes' declared halos (NodeBehaviour::halo over their blocks) + slack, on the 1/4 grid
+    int sum = 0;
+    for (std::size_t i = 1; i < p.stages.back().groups.size(); ++i) {
+      const NodeInstance& n = g.nodes()[p.stages.back().groups[i].nodes[0]];
+      const NodeDesc& d = reg.desc(n.type);
+      const Halo h = d.behaviour->halo(reg.block(n.type, rq.view));
+      CHECK(h.x == p.stages.back().groups[i].halo.x);
+      sum += h.x;
+    }
+    CHECK(p.stages.back().halo.x == (sum + 8 + 3) / 4 * 4);
+    // every solve stage names a node that declares one; its accumulation sweep names it too
+    for (std::size_t i = 0; i + 1 < p.stages.size(); ++i)
+      if (p.stages[i + 1].kind == StageKind::GlobalSolve) {
+        CHECK(p.stages[i].accum != Accum::None && p.stages[i].solveNode == p.stages[i + 1].solveNode);
+        CHECK(reg.desc(g.nodes()[p.stages[i + 1].solveNode].type).solve != nullptr);
+      }
+  }
   std::printf("  all stages: %d sweeps, %d solves, final halo %d px, peak %.1f MB (Whole)\n", p.sweeps(), solves,
               p.stages.back().halo.x, double(p.peakCpuBytes) / 1048576.0);
 
@@ -309,8 +332,9 @@ void testPlan() {
   for (const NodeInstance& n : g.nodes())
     if (n.type == NodeType::Dehaze || n.type == NodeType::Detail) {
       ResultCache::Entry e;
+      e.slot = slotOf(n.type);
       e.key = e.family = n.key;
-      cache.put(n.type, std::move(e));
+      cache.put(std::move(e));
     }
   p = Planner::plan(g, rq, &cache);
   CHECK(p.sweeps() == 1);
@@ -321,10 +345,18 @@ void testPlan() {
   rq.frameH = 6336;  // 60 MP
   rq.mode = ExecMode::TiledExport;
   rq.memBudget = 500u << 20;
-  rq.scale = 9504.f / 2048.f;
   p = Planner::plan(g, rq, nullptr);
   CHECK(p.grid.tile >= 256 && p.grid.tile % 4 == 0);
   CHECK(p.peakCpuBytes <= (std::size_t(500) << 20) + (std::size_t(100) << 20));  // + the 1/4 grids
+  {  // the tiles cover the frame; each work rect is its interior grown by the sweep halo (clipped), each source window is the geometry's input rect
+    long covered = 0;
+    for (const TileWin& t : p.stages.back().tiles) {
+      covered += long(t.interior.x1 - t.interior.x0) * (t.interior.y1 - t.interior.y0);
+      CHECK(t.work.x0 == std::max(0, t.interior.x0 - p.stages.back().halo.x) && t.work.x1 == std::min(rq.frameW, t.interior.x1 + p.stages.back().halo.x));
+    }
+    CHECK(covered == long(rq.frameW) * rq.frameH);
+    CHECK(int(p.stages.back().tiles.size()) == p.grid.nx * p.grid.ny);
+  }
   std::printf("  60 MP export under 500 MB: tile %d, %dx%d tiles, halo %d px, peak %.0f MB\n", p.grid.tile, p.grid.nx, p.grid.ny,
               p.stages.back().halo.x, double(p.peakCpuBytes) / 1048576.0);
 }
@@ -338,7 +370,7 @@ void testCancel() {
   Image8 out;
   // Deterministic: the cancel lands after the request took its ticket and before the first tile (no wall-clock involved).
   {
-    const Renderer r(p, cam(), nullptr);
+    const engine::point::Params r = engine::point::resolve(p, cam(), nullptr);
     EngineSession::ExactOptions o;
     o.mode = ExecMode::TiledExport;
     o.tile = 512;
@@ -368,11 +400,13 @@ void testAnalysis() {
   c.vignette = -60.f;
   CHECK(analyzeTone(src, cam(), c).histogram != ta.histogram);  // ... and on the vignette
   // ... so the keys that identify a bake must tell them apart
-  const Renderer ra(a, cam(), nullptr), rb(b, cam(), nullptr), rc(c, cam(), nullptr);
-  CHECK(ra.pointKey() != rb.pointKey());
-  CHECK(ra.pointKey() != rc.pointKey());
-  CHECK(ra.colourKey() == rb.colourKey());  // the colour lattice does not care
-  CHECK(ra.colourKey() == rc.colourKey());
+  const engine::point::Params ra = engine::point::resolve(a, cam(), nullptr);
+  const engine::point::Params rb = engine::point::resolve(b, cam(), nullptr);
+  const engine::point::Params rc = engine::point::resolve(c, cam(), nullptr);
+  CHECK(engine::point::pointKey(ra) != engine::point::pointKey(rb));
+  CHECK(engine::point::pointKey(ra) != engine::point::pointKey(rc));
+  CHECK(engine::point::colourKey(ra) == engine::point::colourKey(rb));  // the colour lattice does not care
+  CHECK(engine::point::colourKey(ra) == engine::point::colourKey(rc));
   // and the graph: the Analysis node declares the keys
   for (int variant : {0, 1}) {
     ParamInputs in;
@@ -382,7 +416,7 @@ void testAnalysis() {
     if (variant == 0) in2.edit.crop = "1:1";
     else in2.edit.vignette = -60.f;
     const ParamSet p1 = ParamSet::make(in), p2 = ParamSet::make(in2);
-    Graph g1 = GraphBuilder::build(p1), g2 = GraphBuilder::build(p2);
+    Graph g1 = GraphBuilder::build(p1, FrameView{}), g2 = GraphBuilder::build(p2, FrameView{});
     g1.computeKeys(p1);
     g2.computeKeys(p2);
     CHECK(g1.find(NodeType::Analysis)->key != g2.find(NodeType::Analysis)->key);
@@ -390,7 +424,7 @@ void testAnalysis() {
   }
 }
 
-// ---- bench: the pixel pipeline of the executor vs Renderer::renderBakedRgba (same BakedLut), alternating, medians ---------------
+// ---- bench: the pixel pipeline of the executor (setup + run), medians ---------------
 void testBench() {
   struct V {
     const char* name;
@@ -415,8 +449,8 @@ void testBench() {
   vs.push_back({"geometry + vignette", d, SpatialQuality::Off});
   const SourceImage src = makeScene(1600, 1067);
   for (const V& v : vs) {
-    const Renderer r(v.p, cam(), nullptr);
-    const std::shared_ptr<const BakedLut> bake = r.bake(src, 57);
+    const engine::point::Params r = engine::point::resolve(v.p, cam(), nullptr);
+    const std::shared_ptr<const BakedLut> bake = engine::point::bake(r, src, 57);
     FastOptions fo;
     fo.spatial = v.q;
     EngineSession es;
@@ -425,41 +459,31 @@ void testBench() {
     in.ctx.srcW = src.linear.width;
     in.ctx.srcH = src.linear.height;
     const ParamSet ps = ParamSet::make(in);
-    std::vector<double> tl, te, ts;
+    std::vector<double> te, ts;
     for (int i = 0; i < 31; ++i) {
-      int w = 0, h = 0;
       auto t0 = Clock::now();
-      std::uint8_t* legacy = r.renderBakedRgba(src, *bake, fo, w, h);
-      const double l = msSince(t0);
-      std::free(legacy);
-      t0 = Clock::now();
-      FrameKernels fk(r, src, bake.get(), fo);
-      const FramePlan fp = fk.framePlan();
-      Graph g = GraphBuilder::build(ps, GraphDetail::Full, &fp);
+      engine::point::CpuFrame fk(r, src, bake.get(), fo);
+      const FrameBlocks fb = fk.frameBlocks();
+      const FrameView view{&fk.blocks(), &fb};
+      Graph g = GraphBuilder::build(ps, view);
       g.computeKeys(ps);
       PlanRequest rq;
       rq.frameW = fk.width(), rq.frameH = fk.height();
-      rq.nrLuma = fk.spatial().nrLuma, rq.nrColor = fk.spatial().nrColor, rq.dehaze = fk.spatial().dehaze;
-      rq.clarity = fk.spatial().clarity, rq.texture = fk.spatial().texture, rq.sharpen = fk.spatial().sharpen;
-      rq.sharpRadius = fk.spatial().sharpRadius, rq.grain = fk.spatial().grain, rq.scale = fk.spatialScale();
+      rq.view = view;
       const Plan plan = Planner::plan(g, rq, &es.cache());
       if (i > 0) ts.push_back(msSince(t0));
+      const int w = fk.width(), h = fk.height();
       std::vector<std::uint8_t> out(std::size_t(w) * h * 4);
       ExecEnv env{fk, g, es.cache(), CancelToken{}, out.data(), 4};
       const Status st = CpuExecutor::run(plan, env);
       const double e = msSince(t0);
       CHECK(st == Status::Ok);
-      if (i > 0) {
-        tl.push_back(l);
-        te.push_back(e);
-      }
+      if (i > 0) te.push_back(e);
     }
     std::sort(ts.begin(), ts.end());
-    std::printf("    (setup: FrameKernels + graph + keys + plan: median %.3f ms)\n", ts[ts.size() / 2]);
-    std::sort(tl.begin(), tl.end());
+    std::printf("    (setup: engine::point::CpuFrame + graph + keys + plan: median %.3f ms)\n", ts[ts.size() / 2]);
     std::sort(te.begin(), te.end());
-    std::printf("  %-32s legacy median %6.2f min %6.2f   executor median %6.2f min %6.2f   ratio %.3f (median)\n", v.name, tl[tl.size() / 2],
-                tl[0], te[te.size() / 2], te[0], te[te.size() / 2] / tl[tl.size() / 2]);
+    std::printf("  %-32s executor median %6.2f min %6.2f\n", v.name, te[te.size() / 2], te[0]);
   }
 }
 
@@ -487,7 +511,7 @@ void testExport60() {
   EditParams p = cases().back().p;
   p.rotate = 0;
   EngineSession es;
-  const Renderer r(p, cam(), nullptr);
+  const engine::point::Params r = engine::point::resolve(p, cam(), nullptr);
   EngineSession::ExactOptions o;
   o.mode = ExecMode::TiledExport;
   o.memBudget = 500u << 20;
@@ -516,7 +540,7 @@ int main(int argc, char** argv) {
     const char* id;
     void (*fn)();
   };
-  const T tests[] = {{"whole", testWhole}, {"tiles", testTiles}, {"plan", testPlan}, {"cancel", testCancel}, {"analysis", testAnalysis}, {"bench", testBench}, {"export60", testExport60}};
+  const T tests[] = {{"whole", testWhole}, {"tiles", testTiles}, {"tiles_small", testTilesSmall}, {"plan", testPlan}, {"cancel", testCancel}, {"analysis", testAnalysis}, {"bench", testBench}, {"export60", testExport60}};
   if (argc >= 2 && std::string(argv[1]) == "--list") {
     for (const T& t : tests) std::printf("%s\n", t.id);
     return 0;

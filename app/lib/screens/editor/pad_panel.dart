@@ -19,7 +19,7 @@ import '../../model/bases.dart';
 import '../../model/pad_model.dart';
 import '../../model/params.dart';
 import '../../theme/tokens.dart';
-import '../../widgets/controls.dart' show HitBox, kHit;
+import '../../widgets/controls.dart' show DCheckbox, HitBox, kHit;
 import '../../widgets/icons.dart';
 import 'editor_controller.dart';
 import 'editor_widgets.dart' show CurvePainter, curveY;
@@ -263,19 +263,19 @@ class _DockedPanelState extends State<DockedPanel> {
   }
 }
 
-/// The header of the open category: title, readout, 复位 and 分项 (局部: its own, with the area chips). [filmHome]: the film map is
-/// the category's home layer (the fold layouts keep it open), so it has no ‹ and keeps 分项 beside 无.
+/// The header of the open category: title, readout, 复位 and 分项 (局部: its own, with the area chips). The same one in the phone panel,
+/// the workbench and the column.
 class PanelHeaderOf extends StatelessWidget {
-  const PanelHeaderOf({super.key, required this.ctl, required this.group, required this.side, required this.textScale, this.collapsed = false, this.filmHome = false});
+  const PanelHeaderOf({super.key, required this.ctl, required this.group, required this.side, required this.textScale, this.collapsed = false});
   final EditorController ctl;
   final EGroup group;
-  final bool side, collapsed, filmHome;
+  final bool side, collapsed;
   final double textScale;
 
   @override
   Widget build(BuildContext context) => group == EGroup.local
       ? LocalHeader(ctl: ctl, side: side, textScale: textScale, collapsed: collapsed)
-      : _Header(ctl: ctl, group: group, cat: PadCatX.ofGroup(group), side: side, textScale: textScale, filmHome: filmHome);
+      : _Header(ctl: ctl, group: group, cat: PadCatX.ofGroup(group), side: side, textScale: textScale);
 }
 
 /// The body of the open category (the pad row, the film map, 分项, a complex editor, 裁切's chips and ruler, 局部's cards and pad). A window too
@@ -292,7 +292,7 @@ class PanelBodyOf extends StatelessWidget {
     final extra = ctl.extra;
     if (extra != null) return ExtraEditor(ctl: ctl, cat: cat, extra: extra);
     if (ctl.itemised) return ItemisedView(ctl: ctl, cat: cat);
-    if (cat == PadCat.film && ctl.filmMapOpen) return FilmMapView(key: const ValueKey('film-map'), ctl: ctl, persistent: ctl.controlsHome);
+    if (cat == PadCat.film && ctl.filmMapOpen) return FilmMapView(key: const ValueKey('film-map'), ctl: ctl);
     return PadRow(ctl: ctl, cat: cat);
   }
 
@@ -402,6 +402,49 @@ class HeaderButton extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// 肤色保护: the checkbox chip of the film window's 分项 header, shown only with a stock chosen. Checked (default): the film's chroma gain is capped
+/// inside the photo's skin (the AI person planes); a photo without people is unchanged either way.
+class SkinCheck extends StatelessWidget {
+  const SkinCheck({super.key, required this.ctl});
+  final EditorController ctl;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.c;
+    final ts = MediaQuery.textScalerOf(context).scale(16) / 16;
+    return ListenableBuilder(
+      listenable: ctl.app.editTick,
+      builder: (context, _) {
+        final on = ctl.edit.filmSkin;
+        return Semantics(
+          checked: on,
+          label: '肤色保护',
+          excludeSemantics: true,
+          onTap: () => ctl.setFilmSkin(!on),
+          child: GestureDetector(
+            key: const ValueKey('film-skin'),
+            behavior: HitTestBehavior.opaque,
+            onTap: () => ctl.setFilmSkin(!on),
+            child: HitBox(
+              child: Container(
+                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                padding: const EdgeInsets.symmetric(horizontal: Sp.m),
+                alignment: Alignment.center,
+                decoration: BoxDecoration(color: c.bg, borderRadius: BorderRadius.circular(Rd.cardLg)),
+                child: Row(mainAxisSize: MainAxisSize.min, children: [
+                  DCheckbox(value: on, size: 16 * ts),
+                  const SizedBox(width: Sp.s),
+                  Text('肤色保护', maxLines: 1, style: T.cap(c.text, w: FontWeight.w500)),
+                ]),
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 }
@@ -520,11 +563,11 @@ class HeaderReadout extends StatelessWidget {
 }
 
 class _Header extends StatelessWidget {
-  const _Header({required this.ctl, required this.group, required this.cat, required this.side, required this.textScale, this.filmHome = false});
+  const _Header({required this.ctl, required this.group, required this.cat, required this.side, required this.textScale});
   final EditorController ctl;
   final EGroup group;
   final PadCat? cat;
-  final bool side, filmHome;
+  final bool side;
   final double textScale;
 
   @override
@@ -562,11 +605,10 @@ class _Header extends StatelessWidget {
             title: name,
             side: side,
             textScale: textScale,
-            onBack: filmHome ? null : () => ctl.setFilmMap(false),
+            onBack: () => ctl.setFilmMap(false),
             sub: Text(none ? '选成像' : baseNameOf(ctl.app.film, ctl.edit.film), key: const ValueKey('header-sub'), maxLines: 1, overflow: TextOverflow.ellipsis, style: T.cap(c.text2)),
             buttons: [
               if (!none) HeaderButton(key: const ValueKey('film-none'), label: '无', semantics: '不用成像', onTap: ctl.stockNone),
-              if (filmHome) HeaderButton(key: const ValueKey('items-button'), label: '分项', onTap: () => ctl.setItemised(true)),
             ],
           );
         },
@@ -597,7 +639,9 @@ class _Header extends StatelessWidget {
         if (cat == PadCat.color) ...[('分色', PanelExtra.hsl), ('分级', PanelExtra.grade)],
         if (cat == PadCat.film && (ctl.app.film.stock(ctl.edit.film)?.printed ?? false)) ('相纸', PanelExtra.paper),
       ];
-      final entries = extras.isEmpty
+      // 肤色保护: with a stock chosen, a checkbox chip sits with the film's entries (default on)
+      final skin = cat == PadCat.film && ctl.edit.film != null;
+      final entries = extras.isEmpty && !skin
           ? readout
           : FittedBox(
               fit: BoxFit.scaleDown,
@@ -607,6 +651,7 @@ class _Header extends StatelessWidget {
                   HeaderButton(key: ValueKey('extra-${x.$1}'), label: x.$1, trailingChevron: true, onTap: () => ctl.openExtra(x.$2)),
                   const SizedBox(width: Sp.xs),
                 ],
+                if (skin) SkinCheck(ctl: ctl),
               ]),
             );
       return PanelHeader(
@@ -615,7 +660,7 @@ class _Header extends StatelessWidget {
         textScale: textScale,
         onBack: () => ctl.setItemised(false),
         sub: entries,
-        subTappable: extras.isNotEmpty,
+        subTappable: extras.isNotEmpty || skin,
         buttons: [reset],
       );
     }

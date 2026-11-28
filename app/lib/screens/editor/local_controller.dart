@@ -16,10 +16,12 @@ import 'package:flutter/widgets.dart';
 import '../../editor/haptics.dart';
 import '../../editor/mask_geometry.dart';
 import '../../model/local_adjust.dart';
+import '../../model/wire_json.dart';
 import '../../model/local_kinds.dart';
 import '../../model/local_pad.dart';
 import '../../model/pad_model.dart';
 import '../../model/portrait.dart';
+import '../../model/reshape.dart';
 import '../../model/params.dart';
 import '../../native/local_bindings.dart';
 import '../../models.dart' show Photo;
@@ -27,6 +29,8 @@ import '../../services/local_ai.dart';
 import 'editor_controller.dart';
 import 'itemised_view.dart' show ItemSource;
 import 'pad_widgets.dart' show PadSource;
+
+part 'local_reshape.dart';
 
 /// What the 局部 panel body shows.
 enum LocalBody {
@@ -170,18 +174,25 @@ class LocalController extends ChangeNotifier {
     if (selComp >= a.mask.length) selComp = math.max(0, a.mask.length - 1);
   }
 
+  /// 形体 (section 9.2): the reshaping tiles, their strip and the 推 brush.
+  late final ReshapeTool reshapeTool = ReshapeTool._(this);
+  bool _pushDown = false;
+
   /// What the action card acts on (audit U3): the selected area (both null), one portrait chip, or the whole 人像 group.
   PortraitChip? actionChip;
   bool actionPortraitGroup = false;
 
   /// The action card's subtitle: the area, the chip or 人像.
   String get actionsTitle {
+    if (reshapeTool.action != null) return reshapeSpecOf(reshapeTool.action!).label;
     if (actionChip != null) return specOf(actionChip!).label;
     if (actionPortraitGroup) return '美颜';
     return selIndex < 0 ? '区域' : '区域 ${selIndex + 1}';
   }
 
   void select(String id) {
+    reshapeTool.sel = null;
+    reshapeTool.action = null;
     if (selId == id && (body == LocalBody.pads || body == LocalBody.portrait)) {
       // a second tap on the selected chip: its action card (U3); the 人像 chip stands for the whole group
       actionChip = null;
@@ -208,6 +219,7 @@ class LocalController extends ChangeNotifier {
   void showBody(LocalBody b) {
     body = b;
     if (b != LocalBody.actions) {
+      reshapeTool.action = null;
       actionChip = null;
       actionPortraitGroup = false;
     }
@@ -479,6 +491,8 @@ class LocalController extends ChangeNotifier {
     personFound = skyFound = false;
     faces = 0;
     faceList = const [];
+    poseList = const [];
+    _bodyCovered = null;
     _tapSessionRef = '';
     missingRefs.clear();
   }
@@ -518,6 +532,9 @@ class LocalController extends ChangeNotifier {
       debugPrint('local ai: tasks $tasks -> ${r?.state} ${r?.totalMs.round()} ms, ${r?.planes.length} planes, person ${r?.personFound}, faces ${r?.faces}, sky ${r?.skyFound}, '
           'groups ${r?.groups.map((g) => '${g.group}:${g.state}:${g.ms.round()}').join(' ')}');
     }
+    if (kDebugMode && r != null && r.poseList.isNotEmpty) {
+      debugPrint('local ai: poses ${r.poseList.length} main ${r.poseList.first.pts.map((v) => v.toStringAsFixed(4)).join(',')}');
+    }
     if (r != null && r.state != 'cancelled' && r.state != 'error') {
       aiDone |= tasks;
       for (final pl in r.planes) {
@@ -527,6 +544,10 @@ class LocalController extends ChangeNotifier {
       if ((tasks & AiBits.faces) != 0) {
         faces = r.faces;
         if (r.faceList.isNotEmpty) faceList = r.faceList;
+      }
+      if ((tasks & AiBits.pose) != 0) {
+        poseList = r.poseList;
+        _bodyCovered = null;
       }
       if ((tasks & AiBits.sky) != 0) skyFound = r.skyFound;
     } else if (r != null && r.state == 'error') {
@@ -544,7 +565,7 @@ class LocalController extends ChangeNotifier {
       aiPending = null;
     }
     if (r != null && (tasks & (AiBits.person | AiBits.faces)) != 0) _portraitFacesDirty = true;
-    if (portraitWaiting && (aiDone & (AiBits.person | AiBits.faces)) == (AiBits.person | AiBits.faces)) {
+    if (portraitWaiting && portraitAnalysed) {
       portraitWaiting = false;
       _portraitReady();
     }
@@ -638,6 +659,31 @@ class LocalController extends ChangeNotifier {
   /// 对比 is held: the photo without any local area.
   bool comparing = false;
 
+  /// The people of the pose analysis, main person first (empty: not run on this device, or nobody found).
+  List<AiPose> poseList = const [];
+
+  /// Whether the person plane covers the main person's posed body (null: not computed yet for this analysis).
+  bool? _bodyCovered;
+
+  /// The engine's rule for the protected body operators: at least half of the visible nose, shoulder and hip points lie inside the person plane
+  /// (a segmenter that missed the person leaves them without protection and the engine skips them). No plane to ask = covered.
+  bool get bodyCovered {
+    final c = _bodyCovered;
+    if (c != null) return c;
+    final pose = poseList.isEmpty ? null : poseList.first.pts;
+    final pl = aiPlanes['person'];
+    final pv = pl == null ? null : ai.preview(pl.id, longEdge: 256);
+    if (pose == null || pose.length != 99 || pv == null || pv.width < 2) return _bodyCovered = true;
+    var n = 0, inside = 0;
+    for (final k in const [0, 11, 12, 23, 24]) {
+      if (pose[3 * k + 2] < 0.5) continue;
+      n++;
+      final x = (pose[3 * k] * pv.width).floor().clamp(0, pv.width - 1), y = (pose[3 * k + 1] * pv.height).floor().clamp(0, pv.height - 1);
+      if (pv.rgba[4 * (y * pv.width + x)] >= 128) inside++;
+    }
+    return _bodyCovered = n == 0 || 2 * inside >= n;
+  }
+
   /// The engine's face list of the last analysis (`face_list`: iod, mouth, teeth per face); empty with an older engine or cache.
   List<AiFace> faceList = const [];
 
@@ -677,7 +723,10 @@ class LocalController extends ChangeNotifier {
 
   List<PortraitChip> get portraitChips => availableChips(aiPlanes.keys.toSet(), portraitFaces);
 
-  bool get portraitAnalysed => (aiDone & (AiBits.person | AiBits.faces)) == (AiBits.person | AiBits.faces);
+  /// The analysis the 人像 panel needs: the people and faces, and the body pose where the device has the pose model.
+  int get portraitTasks => AiBits.person | AiBits.faces | (deviceTasks & AiBits.pose);
+
+  bool get portraitAnalysed => (aiDone & portraitTasks) == portraitTasks;
 
   /// The chip of the selected area (null: not a portrait area).
   PortraitChip? get selChip {
@@ -696,7 +745,7 @@ class LocalController extends ChangeNotifier {
       _portraitReady();
     } else {
       portraitWaiting = true;
-      startAnalysis(AiBits.person | AiBits.faces);
+      startAnalysis(portraitTasks);
     }
     _changed();
   }
@@ -712,7 +761,7 @@ class LocalController extends ChangeNotifier {
       final sel = _defaultFaces(chips);
       final all = portraitFaces.length;
       _setChips(chips, faces: sel, fill: true);
-      if (sel.length < all) _toast(kGroupMainOnly);
+      if (sel.length < all) _toast(groupToast(sel.length));
     }
     _aiNotify();
   }
@@ -853,6 +902,8 @@ class LocalController extends ChangeNotifier {
   /// A chip (audit U3): off -> its areas appear (and the first is selected); on but another chip selected -> select it; on and selected
   /// -> its action card (关掉 is there, with 撤销 on the toast; a tap never removes anything).
   void tapChip(PortraitChip c) {
+    reshapeTool.sel = null;
+    reshapeTool.action = null;
     final spec = specOf(c);
     if (!chipOn(c)) {
       _setChips([c], faces: _workFaces);
@@ -933,6 +984,7 @@ class LocalController extends ChangeNotifier {
 
   void setHealMode(bool v) {
     healMode = v;
+    if (v) reshapeTool.pushMode = false;
     tick.value++;
     _changed();
   }
@@ -1203,7 +1255,7 @@ class LocalController extends ChangeNotifier {
       }
       return;
     }
-    final pj = jsonEncode(ctl.app.wireParams(p));
+    final pj = encodeWire(ctl.app.wireParams(p));
     var miss = await ai.missing(p, pj);
     if (miss.isNotEmpty && repair) {
       repairing = true;
@@ -1243,6 +1295,8 @@ class LocalController extends ChangeNotifier {
 
   /// Zoom factor of the photo (handles keep their screen size).
   double zoomScale = 1;
+
+  double get photoAspect => _photoAspect;
 
   double get _photoAspect {
     final p = ctl.app.photoById(ctl.id);
@@ -1314,7 +1368,7 @@ class LocalController extends ChangeNotifier {
     try {
       final s = await ctl.app.sessions.get(p);
       if (s == null) return null;
-      return await LocalNative.sample(s.address, jsonEncode(ctl.app.wireParams(p)), uv.dx, uv.dy);
+      return await LocalNative.sample(s.address, encodeWire(ctl.app.wireParams(p)), uv.dx, uv.dy);
     } catch (_) {
       return null;
     }
@@ -1481,6 +1535,13 @@ class LocalController extends ChangeNotifier {
     _downP = p;
     _moved = false;
     _begun = false;
+    _pushDown = false;
+    if (reshapeTool.pushing) {
+      // 推 / 恢复 (section 9.2): the drag pushes the picture; no handle, no compare hold
+      _pushDown = true;
+      reshapeTool.down(p);
+      return;
+    }
     if (c == null) {
       _armHold();
       return;
@@ -1550,6 +1611,13 @@ class LocalController extends ChangeNotifier {
   }
 
   void pointerMove(Offset p, int ms) {
+    if (_pushDown) {
+      if (!_multi && (_moved || (p - _downP).distance >= kSlop / zoomScale)) {
+        _moved = true;
+        reshapeTool.move(p);
+      }
+      return;
+    }
     if (_holdCompare) return; // comparing: the finger only holds
     if (_holdTimer != null && (p - _downP).distance >= kSlop / zoomScale) {
       _holdTimer?.cancel();
@@ -1616,6 +1684,11 @@ class LocalController extends ChangeNotifier {
   }
 
   void pointerUp(Offset p, int ms) {
+    if (_pushDown) {
+      _pushDown = false;
+      reshapeTool.up();
+      return;
+    }
     final g = _grab;
     _grab = _Grab.none;
     if (_holdCompare) {
@@ -1657,6 +1730,10 @@ class LocalController extends ChangeNotifier {
   }
 
   void pointerCancel() {
+    if (_pushDown) {
+      _pushDown = false;
+      reshapeTool.cancel();
+    }
     _grab = _Grab.none;
     _endHold();
     _finishGesture();
@@ -1665,6 +1742,10 @@ class LocalController extends ChangeNotifier {
   /// A second finger landed: the photo zooms / pans. A stroke not committed yet is dropped (it was the start of a pinch).
   void secondFinger() {
     _multi = true;
+    if (_pushDown) {
+      _pushDown = false;
+      reshapeTool.cancel();
+    }
     _endHold();
     if (_grab == _Grab.brush && !_brushCommitted) {
       _brush = null;
@@ -1832,7 +1913,7 @@ class LocalController extends ChangeNotifier {
     try {
       final s = await ctl.app.sessions.get(p);
       if (s == null) return;
-      final pj = jsonEncode(ctl.app.wireParams(p));
+      final pj = encodeWire(ctl.app.wireParams(p));
       final px = await LocalNative.overlay(s.address, pj, idx, overlayPx);
       if (px == null) return;
       final c = Completer<ui.Image>();

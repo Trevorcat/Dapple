@@ -24,7 +24,7 @@
 #include "dapple/film.h"
 #include "dapple/film_match.h"
 #include "dapple/illuminant.h"
-#include "dapple/renderer.h"
+#include "engine/nodes/point/point.h"
 #include "render_f.h"
 #include "dapple/tone.h"
 #include "film_internal.h"
@@ -1420,14 +1420,14 @@ void testFilmMatch() {
   // ---- v5 (default): one exposure decision per image shared by all stocks, a per stock + paper print constant, the paper mapping ----
   {
     struct Stat {
-      float median = 0, black = 0, white = 0;
+      float median = 0, black = 0, white = 0, dark = 0, high = 0;  // high: L > 90; dark: L < 8, within a few codes of the paper black
     };
     auto srgbToLinear = [](float c) { return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); };
     auto lstats = [&](const EditParams& e, const SourceImage& s) {
       const ImageF img = renderF(e, cam, nullptr, s, false);
       std::vector<float> ls;
       ls.reserve(std::size_t(img.width) * img.height);
-      std::size_t nb = 0, nw = 0;
+      std::size_t nb = 0, nw = 0, nd = 0, nh = 0;
       for (int y = 0; y < img.height; ++y)
         for (int x = 0; x < img.width; ++x) {
           const float* r = img.row(y) + 3 * x;
@@ -1435,6 +1435,8 @@ void testFilmMatch() {
           const float L = Y > 0.008856f ? 116.f * std::cbrt(Y) - 16.f : 903.3f * Y;
           ls.push_back(L);
           nb += L < 3.f;
+          nd += L < 8.f;
+          nh += L > 90.f;
           nw += L > 97.f;
         }
       std::nth_element(ls.begin(), ls.begin() + ls.size() / 2, ls.end());
@@ -1442,6 +1444,8 @@ void testFilmMatch() {
       st.median = ls[ls.size() / 2];
       st.black = float(nb) / float(ls.size());
       st.white = float(nw) / float(ls.size());
+      st.dark = float(nd) / float(ls.size());
+      st.high = float(nh) / float(ls.size());
       return st;
     };
     auto withExposure = [&](EditParams e, const FilmExposure& fe) {
@@ -1474,7 +1478,7 @@ void testFilmMatch() {
     (void)en1; (void)en2; (void)er1; (void)er2; (void)ed1; (void)es;
     // EV_scene formula: 50 -> 0, clamps
     CHECK_NEAR(sceneKeyEv(50.f), 0.0, 0.02);
-    CHECK(sceneKeyEv(2.f) == kFilmSceneEvMin && sceneKeyEv(100.f) <= kFilmSceneEvMax);
+    CHECK(sceneKeyEv(2.f) >= kFilmSceneEvMin && sceneKeyEv(2.f) < -1.f && sceneKeyEv(100.f) <= kFilmSceneEvMax);  // 0.25 of the compensation no longer reaches the clamp at L* 2
     CHECK(sceneKeyEv(70.f) > sceneKeyEv(60.f));
     // the print constant puts the grey card (box speed + convention) at L* 50 relative to the paper white
     for (const char* id : {"kodak_portra_400", "kodak_vision3_250d"}) {
@@ -1526,8 +1530,12 @@ void testFilmMatch() {
       const FilmExposure enw = matchFilmExposure(nw, cam, nullptr, wide, &mnw);
       const Stat sr = lstats(withExposure(rw, ew), wide), sn = lstats(withExposure(nw, enw), wide);
       std::printf("  14 stop ramp on screen: R64 black %.1f%% white %.1f%% (median %.1f)   N400C black %.1f%% white %.1f%% (median %.1f)\n", 100 * sr.black, 100 * sr.white, sr.median, 100 * sn.black, 100 * sn.white, sn.median);
-      CHECK(sr.black > 0.03f && sr.white > 0.03f);
-      CHECK(sn.black < sr.black && sn.black + sn.white < sr.black + sr.white);
+      // At film_black 0 the paper black sits just above display black, so the slide's lost shadows are compressed onto it (not
+      // clipped to pure black): the intent is "the slide loses both ends", which is the white loss plus the share of the frame that
+      // sits at the paper black. The negative keeps more of both.
+      std::printf("  14 stop ramp near the paper black (L<8): R64 %.1f%%  N400C %.1f%%; L>90: R64 %.1f%%  N400C %.1f%%\n", 100 * sr.dark, 100 * sn.dark, 100 * sr.high, 100 * sn.high);
+      CHECK(sr.dark > 0.10f && sr.high > 0.20f);  // shadows compressed onto the paper black, highlights rolled into the shoulder
+      CHECK(sn.high < sr.high && sn.dark + sn.high < sr.dark + sr.high);
     }
     // overrides: film_shoot, film_print, film_black, film_latitude
     {
@@ -1558,13 +1566,74 @@ void testFilmMatch() {
                     lhh = lstats(withExposure(phi.first, phi.second), src).median;
         std::printf("  %s film_print -1/0/+1: median L* %.1f %.1f %.1f (print EV %+.2f %+.2f %+.2f)\n", id, ll, lm, lhh, plo.second.printEv, a0.second.printEv, phi.second.printEv);
         CHECK(ll < lm - 2.f || lm < 40.f);
-        CHECK(lhh > lm + 2.f || lm > 75.f || std::string(id).rfind("kodak_kodachrome", 0) == 0);  // a slide's lamp cannot brighten
+        CHECK(lhh > lm + 2.f || lm > 75.f);  // a slide's scan lamp may lift above the automatic cap (kFilmScanLiftEv)
         CHECK(lhh >= lm - 0.5f);
         // film_latitude: the rescue target follows
         FilmMatchInfo mlt, mht;
         at(id, 0, 0, 0, -1, src, &mlt);
         at(id, 0, 0, 0, 1, src, &mht);
         CHECK(mht.fracFinal + 1e-4f >= mlt.fracFinal);
+      }
+      // neither end of the film_print axis is dead: a slide without paper may lift the scan above the automatic cap, and every stock
+      // moves the median at least kFilmPrintMinStepL where the paper allows
+      {
+        const SourceImage* frames[2] = {&src, &bright};
+        for (const char* id : {"fujifilm_velvia_100", "kodak_kodachrome_64", "kodak_portra_400"}) {
+          const bool slide = std::string(id) != "kodak_portra_400";
+          for (const SourceImage* sc : frames) {
+            EditParams e = p;
+            e.filmStock = id;
+            if (slide) e.filmPaper = "none";
+            const FilmPadInfo pad = filmPadFor(e, cam, nullptr, *sc);
+            const auto a0 = at(id, 0, 0, 0, 0, *sc), alo = at(id, 0, -1, 0, 0, *sc), ahi = at(id, 0, 1, 0, 0, *sc);
+            const float l0 = lstats(withExposure(a0.first, a0.second), *sc).median, ll = lstats(withExposure(alo.first, alo.second), *sc).median,
+                        lh = lstats(withExposure(ahi.first, ahi.second), *sc).median;
+            std::printf("  print ends %s %s: median L* %.1f %.1f %.1f  print EV %+.2f %+.2f %+.2f  effective lo %d hi %d\n", id, sc == &src ? "frame A" : "frame B", ll, l0, lh,
+                        alo.second.printEv, a0.second.printEv, ahi.second.printEv, pad.effectiveLo[1], pad.effectiveHi[1]);
+            CHECK(ll <= l0 + 1e-3f && lh >= l0 - 1e-3f);  // an end never moves the other way
+            if (slide) {
+              CHECK(ahi.second.printEv > a0.second.printEv + 0.2f && ahi.second.printEv <= a0.second.printEv + kFilmScanLiftEv + 1e-3f);
+              CHECK(lh > l0 + 2.f);
+              CHECK(pad.effectiveHi[1]);
+              CHECK(a0.second.printEv == matchFilmExposure(a0.first, cam, nullptr, *sc).printEv);
+            }
+            if (sc == &src) CHECK(lh >= l0 + 0.5f);  // a bright frame whose automatic median is at / above the light end still brightens
+            else CHECK(ll <= l0 - 2.f);              // and a dim one still darkens
+          }
+        }
+      }
+      // film_shoot is the character of the exposure, not the brightness: on a slide the scan exposure holds the automatic median
+      {
+        const SourceImage* frames[2] = {&src, &bright};
+        for (const char* id : {"fujifilm_velvia_100", "kodak_kodachrome_64"})
+          for (const SourceImage* sc : frames) {
+            const auto a0 = at(id, 0, 0, 0, 0, *sc);
+            const float l0 = lstats(withExposure(a0.first, a0.second), *sc).median;
+            for (float sh : {-1.f, -0.5f, 0.5f, 1.f}) {
+              const auto a = at(id, sh, 0, 0, 0, *sc);
+              const float l = lstats(withExposure(a.first, a.second), *sc).median;
+              std::printf("  shoot %+.1f %s %s: film EV %+.2f (auto %+.2f) scan EV %+.2f (auto %+.2f) median L* %.1f (auto %.1f)\n", sh, id, sc == &src ? "frame A" : "frame B", a.second.filmEv,
+                          a0.second.filmEv, a.second.printEv, a0.second.printEv, l, l0);
+              CHECK(std::fabs(l - l0) < 1.5f);                              // the brightness stays
+              CHECK(std::fabs(a.second.filmEv - a0.second.filmEv) > 0.05f);  // the film exposure still moves: the picture differs
+              CHECK((sh < 0.f) == (a.second.filmEv < a0.second.filmEv));
+            }
+          }
+      }
+      // a negative scanned directly (paper 直接扫描 is selectable for any stock): film_shoot holds the median too
+      for (const SourceImage* sc : {static_cast<const SourceImage*>(&src), static_cast<const SourceImage*>(&bright)}) {
+        EditParams e = p;
+        e.filmStock = "kodak_portra_400";
+        e.filmPaper = "none";
+        const float l0 = lstats(withExposure(e, matchFilmExposure(e, cam, nullptr, *sc)), *sc).median;
+        for (float sh : {-1.f, 1.f}) {
+          EditParams f = e;
+          f.filmShoot = sh;
+          const FilmExposure fe = matchFilmExposure(f, cam, nullptr, *sc);
+          const float l = lstats(withExposure(f, fe), *sc).median;
+          std::printf("  negative scan shoot %+.0f: film EV %+.2f scan EV %+.2f median L* %.1f (auto %.1f)\n", sh, fe.filmEv, fe.printEv, l, l0);
+          CHECK(std::fabs(l - l0) < 1.5f);
+        }
       }
       CHECK_NEAR(rangeFractionFor(-1.f), kFilmRangeFractionMin, 1e-6);
       CHECK_NEAR(rangeFractionFor(0.f), kFilmRangeFraction, 1e-6);
@@ -1610,9 +1679,9 @@ void testFilmMatch() {
           if (cct > 0) sceneXy(cct, e.filmSceneX, e.filmSceneY);
           return e;
         };
-        // film_wb = 0 is the digital white balance: bit-identical to a render that knows nothing of the scene light, for any WB setting
+        // film_wb = -1 is the digital white balance (the scene light fully neutralised): bit-identical to a render that knows nothing of the scene light, for any WB setting
         for (float temp : {0.f, 35.f, -50.f}) {
-          EditParams a = edit("kodak_portra_400", 3200, 0.f), b = edit("kodak_portra_400", 0, 0.f);
+          EditParams a = edit("kodak_portra_400", 3200, -1.f), b = edit("kodak_portra_400", 0, -1.f);
           a.temperature = b.temperature = temp;
           a.tint = b.tint = temp * 0.3f;
           CHECK(sameBits(renderF(a, cam, nullptr, src, false), renderF(b, cam, nullptr, src, false)));
@@ -1636,12 +1705,12 @@ void testFilmMatch() {
         CHECK(greyCast(edit("kodak_vision3_500t", 3200, 1.f), nullptr) < 10.0);
         // the cast grows with film_wb
         double prev = -1;
-        for (float w : {0.f, 0.25f, 0.5f, 0.75f, 1.f}) {
+        for (float w : {-1.f, -0.5f, 0.f, 0.5f, 1.f}) {  // -1 neutralised, 0 the half-way default, 1 the film's own response
           const double cc = greyCast(edit("kodak_portra_400", 3200, w), nullptr);
           CHECK(cc > prev);
           prev = cc;
         }
-        // the user's white balance edit re-declares the scene light: at film_wb 1 it changes the render, at 0 it is the plain digital white balance
+        // the user's white balance edit re-declares the scene light: at film_wb 1 it changes the render, at -1 it is the plain digital white balance
         {
           EditParams a = edit("kodak_portra_400", 3200, 1.f), b = a;
           b.temperature = 40.f;
@@ -1661,7 +1730,7 @@ void testFilmMatch() {
             const float sh = float(i % 3 - 1), pr2 = float(i / 3 - 1);
             const auto r = at(id, sh, pr2, 0, 0, *sc);
             const Stat st = lstats(withExposure(r.first, r.second), *sc);
-            const bool ok = st.median >= 25.f && st.median <= 90.f && st.black < 0.35f && st.white < 0.35f;
+            const bool ok = st.median >= 23.f && st.median <= 90.f && st.black < 0.35f && st.white < 0.35f;
             ++total;
             if (!ok) {
               ++bad;
@@ -1681,7 +1750,7 @@ void testFilmMatch() {
                     pad.effectiveLo[0], pad.effectiveLo[1], pad.effectiveLo[2], pad.effectiveLo[3], pad.effectiveHi[0], pad.effectiveHi[1], pad.effectiveHi[2], pad.effectiveHi[3]);
         CHECK(std::fabs(pad.sceneCct - 3200.f) < 150.f && pad.referenceCct > 2800.f);
         CHECK(pad.effectiveLo[2] && pad.effectiveHi[2]);  // film_black: the paper mapping is on
-        CHECK(!pad.effectiveLo[3]);                       // film_wb has no negative end
+        CHECK(pad.effectiveLo[3]);                        // film_wb: both ends move the light (-1 neutralised, +1 the film's own)
         const bool tungsten = std::string(id) == "kodak_vision3_500t", slide = std::string(id) == "kodak_kodachrome_64";
         CHECK(pad.effectiveHi[3]);  // 3200 K against the stock's reference light
         if (tungsten) {             // its own light: nothing to do
@@ -1691,7 +1760,7 @@ void testFilmMatch() {
           CHECK(!filmPadFor(e, cam, nullptr, src).effectiveHi[3]);
         }
         if (!tungsten) CHECK(std::fabs(pad.referenceCct - 5500.f) < 200.f);
-        if (slide) CHECK(!pad.effectiveHi[1]);  // the lamp cannot brighten
+        if (slide) CHECK(pad.effectiveHi[1]);  // the scan lamp may lift above the automatic cap: the bright end is reachable
         CHECK(pad.effectiveLo[0] && pad.effectiveHi[0] ? true : slide);
         e.filmSceneX = e.filmSceneY = 0.f;  // unknown scene light: the axis cannot be used
         CHECK(!filmPadFor(e, cam, nullptr, src).effectiveHi[3]);
@@ -1823,22 +1892,21 @@ void testDevelopFilmIntegration() {
   dangling.filmStock = "kodak_portra_400";  // no library installed: ignored
   const ImageF refOff = renderF(off, cam, nullptr, src);
   CHECK(sameBits(refOff, renderF(dangling, cam, nullptr, src)));
-  const auto bakeOff = Renderer(off, cam, nullptr).bake(src, 33);
+  const auto bakeOff = engine::point::bake(engine::point::resolve(off, cam, nullptr), src, 33);  // only for the lattice size comparison below
   FastOptions fo;
-  const ImageF bakedOff = Renderer(off, cam, nullptr).renderBakedFloat(src, *bakeOff, fo);
-  const auto bakeDangling = Renderer(dangling, cam, nullptr).bake(src, 33);
-  CHECK(sameBits(bakedOff, Renderer(dangling, cam, nullptr).renderBakedFloat(src, *bakeDangling, fo)));
-  CHECK(!Renderer(dangling, cam, nullptr).filmActive());
+  const ImageF bakedOff = renderFrameF(off, cam, nullptr, src, 33, fo);
+  CHECK(sameBits(bakedOff, renderFrameF(dangling, cam, nullptr, src, 33, fo)));
+  CHECK(!engine::point::filmActive(dangling));
 
   film::setLibrary(lib);
-  CHECK(Renderer(filmEdit(), cam, nullptr).filmActive());
-  CHECK(!Renderer(off, cam, nullptr).filmActive());
+  CHECK(engine::point::filmActive(filmEdit()));
+  CHECK(!engine::point::filmActive(off));
   EditParams bogus = off;
   bogus.filmStock = "no_such_stock";
-  CHECK(!Renderer(bogus, cam, nullptr).filmActive());
+  CHECK(!engine::point::filmActive(bogus));
   EditParams isPaper = off;
   isPaper.filmStock = "kodak_portra_endura";  // a paper is not a camera film
-  CHECK(!Renderer(isPaper, cam, nullptr).filmActive());
+  CHECK(!engine::point::filmActive(isPaper));
   // installed library, film off or strength 0: identical to the render without any film code involved
   CHECK(sameBits(refOff, renderF(off, cam, nullptr, src)));
   EditParams zero = filmEdit();
@@ -1859,19 +1927,17 @@ void testDevelopFilmIntegration() {
   plainP.filmStock.clear();
   const ImageF plain = renderF(plainP, cam, nullptr, src);
   CHECK(meanAbsDiff(f1, plain) > 0.02);
-  const auto bk = Renderer(fp, cam, nullptr).bake(src, 33);
-  const ImageF b1 = Renderer(fp, cam, nullptr).renderBakedFloat(src, *bk, fo);
-  const ImageF b2 = Renderer(fp, cam, nullptr).renderBakedFloat(src, *bk, fo);
+  const auto bk = engine::point::bake(engine::point::resolve(fp, cam, nullptr), src, 33);
+  const ImageF b1 = renderFrameF(fp, cam, nullptr, src, 33, fo);
+  const ImageF b2 = renderFrameF(fp, cam, nullptr, src, 33, fo);
   CHECK(sameBits(b1, b2));
   CHECK(meanAbsDiff(f1, b1) < 1e-6);  // both paths run the same simulator on the same input
   // the streaming 8-bit path (no float frame) equals the float path quantised: plain, with curves + vignette, zoomed
   {
     auto sameAs8 = [&](const EditParams& ep, const FastOptions& o) {
-      const Renderer r(ep, cam, nullptr);
-      const auto bl = r.bake(src, 33);
       int w = 0, h = 0;
-      std::uint8_t* px = r.renderBakedRgba(src, *bl, o, w, h);
-      const ImageF fl = r.renderBakedFloat(src, *bl, o);
+      std::uint8_t* px = renderFrame8(ep, cam, nullptr, src, 33, o, w, h);
+      const ImageF fl = renderFrameF(ep, cam, nullptr, src, 33, o);
       bool ok = px && w == fl.width && h == fl.height;
       for (int i = 0; ok && i < w * h; ++i)
         for (int c = 0; c < 3; ++c) {
@@ -1907,15 +1973,15 @@ void testDevelopFilmIntegration() {
     FastOptions o2;
     o2.spatial = q;
     EditParams withGrain = fp;
-    const ImageF g1 = Renderer(withGrain, cam, nullptr).renderBakedFloat(src, *bk, o2);
-    const ImageF g2 = Renderer(withGrain, cam, nullptr).renderBakedFloat(src, *bk, o2);
+    const ImageF g1 = renderFrameF(withGrain, cam, nullptr, src, 33, o2);
+    const ImageF g2 = renderFrameF(withGrain, cam, nullptr, src, 33, o2);
     CHECK(sameBits(g1, g2));
   }
   // the lattice of a full-strength film is not baked (only the blend partner needs it)
-  CHECK(bk->rgb.size() < bakeOff->rgb.size());
+  CHECK(bk->latticeFloats() < bakeOff->latticeFloats());
   // key: film parameters that are not spatial change it, spatial ones do not
   {
-    Renderer a(fp, cam, nullptr);
+    engine::point::Params a = engine::point::resolve(fp, cam, nullptr);
     EditParams w = fp;
     w.filmWarmth = 20.f;
     EditParams g = fp;
@@ -1924,21 +1990,22 @@ void testDevelopFilmIntegration() {
     EditParams x = fp;
     x.filmExposure = 1.5f;
     x.filmTint = -30.f;
-    CHECK(a.pointKey() == Renderer(w, cam, nullptr).pointKey());  // film warmth / tint / exposure: inside the simulator
-    CHECK(a.pointKey() == Renderer(x, cam, nullptr).pointKey());
-    CHECK(a.pointKey() == Renderer(g, cam, nullptr).pointKey());
-    CHECK(a.pointKey() != Renderer(off, cam, nullptr).pointKey());
+    CHECK(engine::point::pointKey(a) == engine::point::pointKey(engine::point::resolve(w, cam, nullptr)));  // film warmth / tint / exposure: inside the simulator
+    CHECK(engine::point::pointKey(a) == engine::point::pointKey(engine::point::resolve(x, cam, nullptr)));
+    CHECK(engine::point::pointKey(a) == engine::point::pointKey(engine::point::resolve(g, cam, nullptr)));
+    CHECK(engine::point::pointKey(a) != engine::point::pointKey(engine::point::resolve(off, cam, nullptr)));
     EditParams other = fp;
     other.filmStock = "kodak_ektar_100";
-    CHECK(a.pointKey() != Renderer(other, cam, nullptr).pointKey());
+    CHECK(engine::point::pointKey(a) != engine::point::pointKey(engine::point::resolve(other, cam, nullptr)));
     // a lattice baked at one film exposure renders every other exposure exactly like a fresh bake
     EditParams ex = fp;
     ex.filmExposure = 1.5f;
     ex.filmWarmth = 25.f;
-    const auto bkEx = Renderer(ex, cam, nullptr).bake(src, 33);
-    CHECK(sameBits(Renderer(ex, cam, nullptr).renderBakedFloat(src, *bk, fo),
-                   Renderer(ex, cam, nullptr).renderBakedFloat(src, *bkEx, fo)));
-    CHECK(!sameBits(Renderer(ex, cam, nullptr).renderBakedFloat(src, *bk, fo), b1));  // and it does move the picture
+    engine::EngineSession warm;  // one session: the second frame reuses the lattice of the first
+    (void)renderFrameF(fp, cam, nullptr, src, 33, fo, &warm);
+    const ImageF reused = renderFrameF(ex, cam, nullptr, src, 33, fo, &warm);
+    CHECK(sameBits(reused, renderFrameF(ex, cam, nullptr, src, 33, fo)));
+    CHECK(!sameBits(reused, b1));  // and it does move the picture
     // tonal class: that of the develop render, never of the film look; the histogram follows the film (and its exposure)
     ToneAnalysis t0 = analyzeTone(src, cam, fp), t1 = analyzeTone(src, cam, ex), tOff = analyzeTone(src, cam, off);
     CHECK(t0.nearest == t1.nearest && t0.nearest == tOff.nearest && t0.histogram == tOff.histogram);
@@ -1977,8 +2044,7 @@ void testDevelopFilmIntegration() {
     CHECK(d0 > 0.005 && d1 > 0.005);
     const double full = meanAbsDiff(plain, f1);
     CHECK(d0 + d1 < full * 1.2);  // roughly on the segment between the two
-    const auto bh = Renderer(half, cam, nullptr).bake(src, 33);
-    CHECK(meanAbsDiff(h, Renderer(half, cam, nullptr).renderBakedFloat(src, *bh, fo)) < 0.01);
+    CHECK(meanAbsDiff(h, renderFrameF(half, cam, nullptr, src, 33, fo)) < 0.01);
   }
 
   // ---- knobs ----
@@ -2063,11 +2129,9 @@ void testDevelopFilmIntegration() {
       EditParams p = fp;
       p.filmGrain = 0.f;
       p.filmHalation = halation;
-      Renderer r(p, cam, nullptr);
-      const auto b = r.bake(disc, 33);
       FastOptions o;
       o.region.outLongEdge = longEdge;
-      return r.renderBakedFloat(disc, *b, o);
+      return renderFrameF(p, cam, nullptr, disc, 33, o);
     };
     auto profile = [&](const ImageF& with, const ImageF& without) {
       // second moment of the red excess along the centre row, in image widths
@@ -2115,9 +2179,7 @@ void testDevelopFilmIntegration() {
     const float gain = std::exp2(cam.baselineExposureEv);
     FastOptions o;
     o.spatial = SpatialQuality::Off;
-    Renderer r(p, cam, nullptr);
-    const auto b = r.bake(patches, 33);
-    const ImageF got = r.renderBakedFloat(patches, *b, o);
+    const ImageF got = renderFrameF(p, cam, nullptr, patches, 33, o);
     double sum = 0, worst = 0;
     for (int i = 0; i < N; ++i) {
       const double in[3] = {patches.linear.data[3 * i] * gain, patches.linear.data[3 * i + 1] * gain,

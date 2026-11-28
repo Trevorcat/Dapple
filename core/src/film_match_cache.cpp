@@ -17,7 +17,7 @@
 #include "dapple/film_match.h"
 #include "parallel.h"
 #include "determinism.h"
-#include "dapple/renderer.h"
+#include "engine/nodes/point/point.h"
 #include "film_match_render.h"
 
 namespace dapple {
@@ -77,7 +77,7 @@ std::string filmMatchKeyLean(const EditParams& p) {
   // The key stays complete for those; otherwise a warmth / tint drag is not a new match.
   std::shared_ptr<const film::FilmLibrary> lib = film::defaultLibrary();
   const film::FilmStock* s = lib ? lib->find(p.filmStock) : nullptr;
-  const bool needsMedian = p.filmPrint != 0.f || !s || (s->positive() && p.filmShoot != 0.f);
+  const bool needsMedian = p.filmPrint != 0.f || !s || (p.filmShoot != 0.f && (s->positive() || p.filmPaper == "none"));
   if (!needsMedian) k.filmWarmth = k.filmTint = k.filmWb = 0.f;
   return toJson(k);
 }
@@ -99,9 +99,9 @@ FilmExposure matchFilmExposureCached(const EditParams& p, const CameraProfile& c
   const std::string baseKey = toJson(ref) + "|" + lutId + "|" + std::to_string(p.exposure) + "|" + std::to_string(p.filmSceneX) + "," + std::to_string(p.filmSceneY);
   if (!cache.haveBase || cache.baseKey != baseKey) {
     cache.haveBase = false;
-    Renderer r(ref, camera, lut);
-    r.setToneProxy(&proxy);
-    r.sceneGain(proxy, cache.gain);
+    engine::point::Params r = engine::point::resolve(ref, camera, lut);
+    engine::point::setToneProxy(r, &proxy);
+    engine::point::sceneGain(r, proxy, cache.gain);
     EditParams ref0 = ref;
     ref0.exposure = 0.f;
     // the intended key is rendered at exposure 0: an exposure drag keeps it (one develop render of the proxy less per frame)
@@ -113,8 +113,8 @@ FilmExposure matchFilmExposureCached(const EditParams& p, const CameraProfile& c
     float g0[3];
     const float expGain = std::exp2(p.exposure);
     for (int c = 0; c < 3; ++c) g0[c] = cache.gain[c] / expGain;
-    cache.st = sceneLumaStats(proxy.linear, cache.gain);
-    cache.st0 = sceneLumaStats(proxy.linear, g0);
+    cache.st = sceneLumaStats(proxy, cache.gain);
+    cache.st0 = sceneLumaStats(proxy, g0);
     cache.baseKey = baseKey;
     cache.haveBase = true;
     cache.series.clear();
@@ -183,18 +183,23 @@ FilmExposure matchFilmExposureCached(const EditParams& p, const CameraProfile& c
     auto seed = std::make_shared<FilmMatchCache::Seed>();
     seed->ctx = ctx;
     seed->fev = fe.filmEv;
+    if (cache.seed) cache.seed->superseded.store(true);  // only the newest context is ever merged: an older seed stops at its next median
     cache.seed = seed;
     const EditParams fp0 = fp;
     const std::shared_ptr<const SourceImage> px = cache.proxyOwner;
     const std::shared_ptr<const Lut3D> lo = cache.lutOwner;
     const CameraProfile* cam = &camera;
     const float fev = fe.filmEv, pev0 = fe.printEv;
+    // The renders run on the background pool like every other background film worker: on the frame pool (ThreadPool::instance(), one job at a time)
+    // each of their parallel jobs queued a drag frame's own jobs behind it; a drag after a pause met the seeds of every match of the previous drag.
     std::thread([seed, fp0, px, lo, cam, fev, pev0] {
+      ThreadPool::tlUse() = &ThreadPool::background();
       ftrace::Busy busy(ftrace::S().bgMatch);
       sys::utilityQos();
       try {
         for (float d : {0.f, -1.f, 1.f, -2.f, 2.f, -3.f, 3.f}) {
           sys::yieldToInteraction();
+          if (seed->superseded.load()) break;
           EditParams f = fp0;
           f.filmKeyEv = fev;
           f.filmPrintEv = pev0 + d;

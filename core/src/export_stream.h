@@ -5,6 +5,7 @@
 // analyses come from exact reductions built band by band in one pass (analyse()), and the render runs in bands whose source pixels are demosaiced
 // on demand from the mosaic (BandSource), straight into the JPEG strip encoder. Peak memory is the mosaic + a few bands + the reductions, whatever
 // the picture size.
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -84,17 +85,24 @@ class BandSource {
   int height() const { return H_; }
   bool gpu() const { return gpu_; }
   bool fellBack() const { return fellBack_; }
-  void setShadowFloor(bool on) { shadow_ = on; }
+  void setShadowFloor(bool on) {
+    if (on != shadow_) bandOk_ = false;  // the band's rows were made with the other setting
+    shadow_ = on;
+  }
   bool shadowFloor() const { return shadow_; }
   // [x0, x1) x [y0, y1) (must lie inside the picture). Null when cancelled (cancel != null and *cancel != mine).
   const ImageF* window(int x0, int y0, int x1, int y1);
   void setCancel(const std::atomic<std::uint64_t>* cur, std::uint64_t mine) { cancelCur_ = cur, cancelMine_ = mine; }
   std::uint64_t windows() const { return windows_; }
   double demosaicMs() const { return ms_; }
+  double demosaicMpx() const { return double(px_) / 1e6; }  // demosaiced area (window pixels, halos included), for the stage log
   std::size_t peakWindowBytes() const { return peakBytes_; }
-  void release() { ImageF().data.swap(win_.data), win_ = ImageF(); }
-  // Rows [y0, y1), columns [x0, x1) out of a cached full-width band (at least kBandRows rows; demosaiced when the rect is not inside the
-  // band of the previous call): what a row of GPU tiles reads. Pointer into the band, valid until the next call; pitch = width * 3.
+  void release() { ImageF().data.swap(win_.data), win_ = ImageF(), bandOk_ = false; }
+  // Rows [y0, y1), columns [x0, x1) of the picture for a walk over tiles in rows (the GPU executor's streamed tiles): a pointer into a cached row block
+  // when the rect lies in one, else into a full-width band (at least kBandRows rows) that rolls down the picture: the rows it shares with the previous
+  // band move to its top, cached rows are copied, only the rest is demosaiced (region demosaic == the same pixels of the whole demosaic), so a picture
+  // is demosaiced about once instead of once per tile with its halo. Cached blocks above the band are dropped as the walk passes them. A walk down a
+  // column of the picture (a quarter turn) gets its own window per rect. Valid until the next call; pitch = width * 3 for a band or a block.
   static constexpr int kBandRows = 768;
   const float* rows(int x0, int y0, int x1, int y1, std::size_t& pitchFloats);
 
@@ -105,9 +113,19 @@ class BandSource {
   void keep(const ImageF& rowsOfWindow, int y0, int ya, int yb);  // rows [ya, yb) of a full-width window starting at row y0
   void applyShadowFloorToCache();                                  // the floor was decided after the rows were kept
   void dropCache();
+  // A walk that reads the picture more than once keeps the cached blocks it has passed: the next pass copies them
+  // instead of demosaicing them again. The default drops them as a walk passes (one pass, the cache's memory comes back).
+  void setRetainCache(bool on) { retain_ = on; }
   std::size_t cacheBytes() const { return cacheBytes_; }
   std::uint64_t cacheHits() const { return cacheHits_; }
   int cachedRows() const;
+  // Row accounting (stage log, tests): how often each picture row was demosaiced since resetRowCounts() (a rolling band keeps the rows it shares with the next
+  // tile row, so a streamed render demosaics a row once; rows the analysis pass cached are not demosaiced at all)
+  void resetRowCounts() { rowCount_.assign(std::size_t(std::max(H_, 0)), 0); }
+  int rowsDemosaiced() const { return int(std::count_if(rowCount_.begin(), rowCount_.end(), [](std::uint8_t c) { return c > 0; })); }
+  int rowsDemosaicedAgain() const { return int(std::count_if(rowCount_.begin(), rowCount_.end(), [](std::uint8_t c) { return c > 1; })); }
+  int rowsNotDemosaiced() const { return int(rowCount_.size()) - rowsDemosaiced(); }
+  double bandCopyMs() const { return copyMs_; }  // time of the rolling band outside the demosaic (kept-row moves, cached-row copies, buffer growth)
 
  private:
   std::shared_ptr<const MosaicImage> m_;
@@ -117,16 +135,30 @@ class BandSource {
   const std::atomic<std::uint64_t>* cancelCur_ = nullptr;
   std::uint64_t cancelMine_ = 0, windows_ = 0;
   double ms_ = 0;
+  std::uint64_t px_ = 0;
   std::size_t peakBytes_ = 0;
-  int rowsY0_ = 0;  // first row of the cached band of rows()
+  int rowsY0_ = 0;       // first picture row of win_ when it is a full-width band (bandOk_)
+  bool bandOk_ = false;  // win_ holds full-width rows [rowsY0_, rowsY0_ + win_.height), demosaiced (and floored) completely
+  int lastX0_ = -1, lastY0_ = -1, lastY1_ = -1;  // previous narrow rect of rows(): tells a walk along rows from a walk down a column
+  bool band(int b0, int b1);                     // win_ = full-width rows [b0, b1) (kept / cached / demosaiced rows); false when cancelled or failed
+  bool demosaicRows(int ya, int yb, float* dst);  // full-width rows [ya, yb) demosaiced (and floored) into dst (pitch W_ * 3)
+  const float* blockRows(int y0, int y1) const;   // rows [y0, y1) when one cached block holds them all, else null
   struct Block {
     int y0 = 0, y1 = 0;
     std::vector<float> px;  // (y1 - y0) full-width rows
   };
   std::vector<Block> cache_;  // disjoint, any order
   std::size_t cacheBudget_ = 0, cacheBytes_ = 0;
+  bool retain_ = false;
   std::uint64_t cacheHits_ = 0;
   bool fromCache(int x0, int y0, int x1, int y1);
+  std::vector<std::uint8_t> rowCount_;
+  double copyMs_ = 0;
+  void countRows(int ya, int yb) {
+    if (rowCount_.size() != std::size_t(std::max(H_, 0))) rowCount_.assign(std::size_t(std::max(H_, 0)), 0);
+    for (int y = ya; y < yb; ++y)
+      if (rowCount_[std::size_t(y)] < 255) ++rowCount_[std::size_t(y)];
+  }
 };
 
 // SourceStore over a BandSource (the GPU executor's streamed tiles ask it for one window per tile).
@@ -138,9 +170,13 @@ class BandSourceStore final : public engine::SourceStore {
   bool sceneReferred() const override { return true; }
   std::uint64_t identity() const override { return id_; }
   const float* window(int x0, int y0, int w, int h, std::size_t& pitchFloats) override;
+  // The level-2 reduction the analysis pass made (one pass over the picture already); without one the base class reads the picture again.
+  void setReducedL2(std::shared_ptr<const engine::ReducedL2> r) { l2_ = std::move(r); }
+  const engine::ReducedL2* reducedL2() override { return l2_ ? l2_.get() : SourceStore::reducedL2(); }
 
  private:
   static std::uint64_t next();
+  std::shared_ptr<const engine::ReducedL2> l2_;
   BandSource& src_;
   std::uint64_t id_;
 };
@@ -149,7 +185,7 @@ class BandSourceStore final : public engine::SourceStore {
 struct Wants {
   bool tone = true;    // resizeToLongEdge(full, 256): tonal analysis, the session's proxies (film match, modern white point)
   bool hdr = false;    // resizeToLongEdge(full, 512): single-image HDR field
-  bool modern = false; // the modern rendering's end-point samples (Renderer::modernGridPixel)
+  bool modern = false; // the modern rendering's end-point samples (engine::point::modernGridPixel)
   std::vector<int> longEdges;  // further reductions resizeToLongEdge(full, n) (Ultra HDR quarter renders, a session opened at a long edge)
   std::vector<std::pair<int, int>> guideGrids;  // raster refinement guide grids (local::guideGridSizes); non-empty also captures the 64 x 64 samples
   bool guide = false;
@@ -157,9 +193,12 @@ struct Wants {
 struct Analyses {
   bool shadow = false;  // the shadow-chroma floor applies (the BandSource was switched on)
   std::shared_ptr<SourceImage> p256, p512, grid;
+  std::shared_ptr<engine::ReducedL2> l2;  // the 4 x 4 box reduction of the picture (what the film's low planes are built from, section 59)
   std::vector<std::pair<int, std::shared_ptr<SourceImage>>> reduced;  // (long edge, picture)
   std::shared_ptr<local::GuideCapture> guide;
   double ms = 0;
+  // where the pass spent its time (stage log): window reads (demosaic + the band's copies), the row cache's copies, the shadow-floor samples, the reductions' rows, guide / grid
+  double msWindow = 0, msKeep = 0, msLuma = 0, msFeed = 0, msGrid = 0;
   int passes = 0;
   std::shared_ptr<SourceImage> at(int longEdge) const {
     for (const auto& r : reduced)
@@ -184,10 +223,10 @@ struct GuideScope {
 };
 
 // The CPU streamed render: EngineSession::renderExact with the band hooks (TiledExport, `tile` rows per band; the source windows from `bs`;
-// onSize(w, h) before the first band; rows(y0, n, rgb) per finished band). `renderer` reads its analyses from the Analyses
-// (Renderer::setAnalysisSources) and the guide capture is installed (GuideScope); `virt` = sizeOnly(...). False: failed / cancelled (`err`;
+// onSize(w, h) before the first band; rows(y0, n, rgb) per finished band). `point` reads its analyses from the Analyses
+// (point::setAnalysisSources) and the guide capture is installed (GuideScope); `virt` = sizeOnly(...). False: failed / cancelled (`err`;
 // "engine: plan not supported ..." = this edit cannot stream: the film branch).
-bool renderBands(engine::EngineSession& es, const EditParams& params, const Renderer& renderer, const SourceImage& virt, BandSource& bs, int tile, bool hasProxy,
+bool renderBands(engine::EngineSession& es, const EditParams& params, const engine::point::Params& point, const SourceImage& virt, BandSource& bs, int tile, bool hasProxy,
                  const std::function<void(int, int)>& onSize, const std::function<bool(int, int, const std::uint8_t*)>& rows, std::string* err);
 
 }  // namespace dapple::xstream

@@ -5,12 +5,14 @@
 //
 // Rect conventions: every function derives the pixels it computes from its OUTPUT view; input windows must cover the output
 // rect grown by the node's halo. Boundary policy: scipy 'reflect' against CpuCtx::frame.
+#include <atomic>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <mutex>
 #include <vector>
 
+#include "engine/graph/param_groups.h"
 #include "engine/nodes/film/film_node_internal.h"
 #include "parallel.h"
 
@@ -34,6 +36,13 @@ struct EncTable {
 const EncTable& encTable() {
   static const EncTable e;
   return e;
+}
+// Unsharp mask in linear light that cannot dig a dark pixel into display black: the result stays above 85 % of the pixel itself up to relative
+// luminance 0.02, falling to 35 % from 0.08 (a bright edge next to a mid-dark pixel otherwise leaves a black halo). film_post.comp unsharpLim().
+inline float unsharpLim(float v, float b, float amount) {
+  const float u = v + amount * (v - b);
+  const float f = 0.85f - 0.5f * std::min(std::max((v - 0.02f) * (1.f / 0.06f), 0.f), 1.f);  // 85 % of the pixel up to 0.02, 35 % from 0.08
+  return std::max(u, v * f);
 }
 inline float encodeSrgb(const EncTable& e, float v) {
   if (v <= 0.f) return 12.92f * v;
@@ -144,7 +153,7 @@ Status runExposure(const CpuCtx& c, const void* res, std::span<const ImageView> 
   if (!pd->error.empty()) return Status::Unsupported;  // (highlight boost needs the global maximum: it runs in FilmBlurExposure)
   const RawTable* raw = payloadAs<RawTable>(c.tables[0]);
   float mi[12];
-  const fd::KView view = viewOf(raw, nullptr, nullptr, r.gain, mi);
+  const fd::KView view = viewOf(raw, nullptr, nullptr, r.gain, mi, r.displayRef);
   const fd::KernelSet& ks = fd::selectKernels();
   const ImageView &src = in[0], &E = out[0];
   const Rect o = rectOf(E);
@@ -447,7 +456,7 @@ Status runPrintExposure(const CpuCtx& c, const void* res, std::span<const ImageV
   const int n = rw(o);
   if (n <= 0) return Status::Ok;
   thread_local std::vector<float> rowD, rowO;
-  if (int(rowD.size()) < 3 * std::size_t(n)) rowD.resize(std::size_t(3) * n), rowO.resize(std::size_t(3) * n);
+  if (rowD.size() < std::size_t(3) * std::size_t(n)) rowD.resize(std::size_t(3) * n), rowO.resize(std::size_t(3) * n);
   for (int y = o.y0; y < o.y1; ++y) {
     interleave(planeRow(in[0], 0, y, o.x0), planeRow(in[0], 1, y, o.x0), planeRow(in[0], 2, y, o.x0), rowD.data(), n);
     ks.printRaw(view, rowD.data(), rowO.data(), n);
@@ -626,9 +635,9 @@ Status runScan(const CpuCtx&, const void* res, std::span<const ImageView> in, st
       for (int x = lo.x0; x < lo.x1; ++x) {
         float* o = dst + 3 * (x - lo.x0);
         float v0 = l0[x], v1 = l1[x], v2 = l2[x];
-        v0 += amount * (v0 - b0[x]);
-        v1 += amount * (v1 - b1[x]);
-        v2 += amount * (v2 - b2[x]);
+        v0 = unsharpLim(v0, b0[x], amount);
+        v1 = unsharpLim(v1, b1[x], amount);
+        v2 = unsharpLim(v2, b2[x], amount);
         o[0] = encodeSrgb(enc, v0);
         o[1] = encodeSrgb(enc, v1);
         o[2] = encodeSrgb(enc, v2);
@@ -647,8 +656,15 @@ Status runScan(const CpuCtx&, const void* res, std::span<const ImageView> in, st
 
 // ---- registration -----------------------------------------------------------------------------------------------------------------------------
 namespace {
+std::atomic<MixHaloFn> g_mixHalo{nullptr};
+}
+void setMixHaloHook(MixHaloFn fn) { g_mixHalo = fn; }
+int mixHaloOf(const FilmResolved& res, int which) {
+  const MixHaloFn f = g_mixHalo.load();
+  return f ? f(res, which) : 0;
+}
 
-void resolveAny(const ParamSet& ps, const FrameGeom& g, void* out) { resolveFilm(ps, g, *static_cast<FilmResolved*>(out)); }
+namespace {
 
 bool identityOf(NodeType t, const void* res) {
   const FilmResolved& r = R(res);
@@ -674,6 +690,8 @@ bool identityFn(const void* res) { return identityOf(T, res); }
 Halo haloOf(NodeType t, const void* res) {
   const FilmResolved& r = R(res);
   if (!r.stock) return {};
+  if (t == NodeType::FilmBlurExposure) return {mixHaloOf(r, 0), mixHaloOf(r, 0)};
+  if (t == NodeType::FilmDirField) return {mixHaloOf(r, 1), mixHaloOf(r, 1)};
   const auto pd = planOf(r);
   if (t == NodeType::FilmGrain) return {pd->Hd + pd->Hg, pd->Hd + pd->Hg};
   if (t == NodeType::FilmScan) return {pd->Hs, pd->Hs};
@@ -685,12 +703,11 @@ Halo haloFn(const void* res) { return haloOf(T, res); }
 NodeBehaviour behaviourFor(NodeType t) {
   NodeBehaviour b;
   b.resolvedBytes = sizeof(FilmResolved);
-  b.resolve = resolveAny;
   switch (t) {
-    case NodeType::FilmBlurExposure: b.isIdentity = identityFn<NodeType::FilmBlurExposure>; break;
+    case NodeType::FilmBlurExposure: b.isIdentity = identityFn<NodeType::FilmBlurExposure>; b.halo = haloFn<NodeType::FilmBlurExposure>; break;
     case NodeType::FilmPrintExposure: b.isIdentity = identityFn<NodeType::FilmPrintExposure>; break;
     case NodeType::FilmEnlargerBlur: b.isIdentity = identityFn<NodeType::FilmEnlargerBlur>; break;
-    case NodeType::FilmDirField: b.isIdentity = identityFn<NodeType::FilmDirField>; break;
+    case NodeType::FilmDirField: b.isIdentity = identityFn<NodeType::FilmDirField>; b.halo = haloFn<NodeType::FilmDirField>; break;
     case NodeType::FilmGrain: b.isIdentity = identityFn<NodeType::FilmGrain>; b.halo = haloFn<NodeType::FilmGrain>; break;
     case NodeType::FilmGlare: b.isIdentity = identityFn<NodeType::FilmGlare>; break;
     case NodeType::FilmScan: b.isIdentity = identityFn<NodeType::FilmScan>; b.halo = haloFn<NodeType::FilmScan>; break;
@@ -752,6 +769,89 @@ const NodeBehaviour& behaviour(NodeType t) {
   if (t == NodeType::FilmPrintExposure) return table[11];
   if (t == NodeType::FilmEnlargerBlur) return table[12];
   return table[int(t) - int(NodeType::FilmTableRaw)];
+}
+
+// ---- descriptors (engine/nodes/node_list.inc): three tables, each with its own minimal mask, then the image nodes of the film stage --------
+namespace {
+NodeDesc tableDesc(NodeType t, const char* name, ParamMask m) {
+  NodeDesc d = nodeDesc(name, Domain::Table, Footprint::Global, 0, 0, std::move(m));
+  d.cpu = &cpuImpl(t);
+  return d;
+}
+// an image node of the film stage: fused into the FilmFrame stage (runFilmFrame composes the run() functions)
+NodeDesc imageDesc(NodeType t, const char* name, Footprint fp, int minIn, int maxIn, ParamMask m) {
+  NodeDesc d = nodeDesc(name, Domain::Image, fp, minIn, maxIn, std::move(m));
+  d.fusion = Fusion::Film;
+  d.precision = Precision::F32;
+  d.behaviour = &behaviour(t);
+  d.cpu = &cpuImpl(t);
+  return d;
+}
+ParamMask pitch(std::initializer_list<std::string_view> more = {}) {
+  ParamMask m = ParamGroups::get().filmPitch;
+  m.add(keys(more));
+  return m;
+}
+}  // namespace
+
+NodeDesc tableRawDesc() {  // raw-exposure LUT 192^2 (reflect-padded)
+  return tableDesc(NodeType::FilmTableRaw, "FilmTableRaw", keys({"filmStock", "film_wb", "temp", "tint", "ctx.filmScene", "ctx.filmLib"}));
+}
+NodeDesc tableCurvesDesc() {  // density + pre-coupler curves, DIR matrix: the film side only (not the print paper)
+  return tableDesc(NodeType::FilmTableCurves, "FilmTableCurves", keys({"filmStock", "ctx.filmLib"}));
+}
+NodeDesc tablePrintScanDesc() {  // 33^3 film density -> display sRGB LUT, glare white, sRGB decode: dragging print warmth / tint re-bakes only this
+  return tableDesc(NodeType::FilmTablePrintScan, "FilmTablePrintScan",
+                   keys({"filmStock", "filmPaper", "film_warmth", "film_tint", "ctx.filmPrintEv", "film_black", "ctx.filmLib"}));
+}
+NodeDesc exposureDesc() {  // gain (white balance x exposure x film exposure) folded into the input matrix; local adjustments' stage L (40.7)
+  ParamMask m = ParamGroups::get().wb;
+  m.add(keys({"exposure", "film_exp", "ctx.filmKeyEv", "ctx.camera", "ctx.source", "ctx.filmLib", "local", "ctx.quality"}));
+  NodeDesc d = imageDesc(NodeType::FilmExposure, "FilmExposure", Footprint::Point, 2, 2, m);
+  d.inputDomain[1] = Domain::Table;  // FilmTableRaw
+  d.inSpace[0] = Space::Source;
+  d.outSpace = Space::Film;
+  return d;
+}
+NodeDesc blurExposureDesc() {  // camera diffusion / lens blur + scatter + halation (+ highlight boost)
+  return imageDesc(NodeType::FilmBlurExposure, "FilmBlurExposure", Footprint::Window, 1, 1, pitch({"film_halation"}));
+}
+NodeDesc dirFieldDesc() {  // inhibitor field q from E2, diffused; preview mode drops the diffusion
+  NodeDesc d = imageDesc(NodeType::FilmDirField, "FilmDirField", Footprint::Window, 2, 2, pitch({"ctx.quality"}));
+  d.inputDomain[1] = Domain::Table;  // FilmTableCurves
+  return d;
+}
+NodeDesc developDesc() {  // log10, curves, DIR correction -> density
+  NodeDesc d = imageDesc(NodeType::FilmDevelop, "FilmDevelop", Footprint::Point, 3, 3, ParamMask{});
+  d.inputDomain[2] = Domain::Table;  // FilmTableCurves
+  return d;
+}
+NodeDesc grainDesc() {  // stateless hash noise + dye-cloud / grain blur
+  return imageDesc(NodeType::FilmGrain, "FilmGrain", Footprint::Window, 1, 1,
+                   pitch({"film_grain", "ctx.quality", "ctx.keepGrain", "ctx.frameIndex", "ctx.fullLongEdge"}));
+}
+NodeDesc printExposureDesc() {  // enlarger diffusion path: density -> linear paper exposure (identity without the filter)
+  NodeDesc d = imageDesc(NodeType::FilmPrintExposure, "FilmPrintExposure", Footprint::Point, 2, 2, pitch());
+  d.inputDomain[1] = Domain::Table;  // FilmTablePrintScan
+  return d;
+}
+NodeDesc enlargerBlurDesc() {  // enlarger diffusion filter: Gaussian mixtures of the linear paper exposure
+  return imageDesc(NodeType::FilmEnlargerBlur, "FilmEnlargerBlur", Footprint::Window, 1, 1, pitch());
+}
+NodeDesc printScanDesc() {  // tetrahedral 3-D LUT (print + scan)
+  NodeDesc d = imageDesc(NodeType::FilmPrintScan, "FilmPrintScan", Footprint::Point, 2, 2, ParamMask{});
+  d.inputDomain[1] = Domain::Table;
+  return d;
+}
+NodeDesc glareDesc() {  // decode to linear + blurred log-normal hash field
+  NodeDesc d = imageDesc(NodeType::FilmGlare, "FilmGlare", Footprint::Point, 2, 2, pitch({"filmPaper", "ctx.quality", "ctx.frameIndex"}));
+  d.inputDomain[1] = Domain::Table;
+  return d;
+}
+NodeDesc scanDesc() {  // scanner blur + unsharp mask in linear light, sRGB encode
+  NodeDesc d = imageDesc(NodeType::FilmScan, "FilmScan", Footprint::Window, 1, 1, pitch({"filmPaper", "ctx.quality", "film_skin", "filmSkinMask"}));  // the skin cap (film_skin.h) follows the scan
+  d.outSpace = Space::Display;
+  return d;
 }
 
 }  // namespace dapple::engine::filmnode

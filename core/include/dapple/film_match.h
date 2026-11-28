@@ -24,6 +24,7 @@
 // so the key is only pulled kFilmKeyPull of the way, and the result is limited to the stock's own exposure latitude: the
 // window of film EVs in which the scene's shadows (p2) stay above the toe of the stock's green density curve and its
 // highlights (p99.5) stay below the shoulder. See docs/engine/pipeline-architecture.md section 18.
+#include <atomic>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -73,8 +74,8 @@ constexpr float kFilmGreyCard = 0.184f;
 // eight showcase stocks between -1 and +1 EV, less towards the shoulder): the compensation is the display key divided by it.
 constexpr float kFilmSystemGamma = 1.15f;
 // Owner decision (option C): only this share of the scene-key compensation is applied (the film chain keeps depth, the highlights
-// of a high-key scene roll off in the paper). DAPPLE_FILM_SCENE_EV_SCALE=1 reproduces the previous default.
-constexpr float kFilmSceneKeyScale = 0.5f;
+// of a high-key scene roll off in the paper). 0.25 since 2026-11-16 (0.5 before: DAPPLE_FILM_SCENE_EV_SCALE=0.5 reproduces it, 1 the one before).
+constexpr float kFilmSceneKeyScale = 0.25f;
 constexpr float kFilmShadowFloorY = 0.004f;  // floor of a pixel's luminance in the metering average
 // Per-stock usability guarantee: the share of scene pixels that must fall inside the stock's [toe, shoulder]; a stock whose range
 // fits keeps the shared exposure, a narrow one is moved just enough (docs section 18). The user's film_latitude moves it.
@@ -83,7 +84,15 @@ constexpr float kFilmRangeFractionMin = 0.55f, kFilmRangeFractionMax = 0.98f;  /
 constexpr float kFilmShootEdgeFraction = 0.55f;  // film_shoot +-1: the EV where the in-range share drops to this
 constexpr float kFilmShootMaxEv = 3.f;           // ... never further than this from the automatic exposure
 constexpr float kFilmPrintDarkL = 30.f, kFilmPrintLightL = 85.f;  // film_print -1 / +1: median L* relative to the paper white
-constexpr float kFilmSafeMedianMin = 33.f, kFilmSafeMedianMax = 86.f;  // film_shoot never leaves this median for a slide
+// film_print +-1 moves the median at least this many L* units from the automatic one when the band end is closer or on the wrong side
+// (still limited by what the paper / scan can reach), so neither end of the print axis is ever dead.
+constexpr float kFilmPrintMinStepL = 8.f;
+// A film with no print (scan / slide): the automatic exposure stops at the lamp cap (clear film = display white); film_print +1 may lift the
+// scan exposure this many stops above the automatic value (film_print 0 is unchanged).
+constexpr float kFilmScanLiftEv = 1.f;
+// film_shoot on a scan holds the automatic median with the scan exposure: -1 maps to the film EV whose hold needs +kFilmScanCompUpEv,
+// +1 to the film EV whose hold needs -kFilmScanCompDownEv (the travel is bounded on both sides by the compensation it needs).
+constexpr float kFilmScanCompUpEv = 0.7f, kFilmScanCompDownEv = 0.7f;
 constexpr float kFilmMatteBlackY = 0.02f;                           // film_black -1: relative luminance of the lifted black
 
 // Which edge of the latitude window decided the result.
@@ -158,6 +167,9 @@ struct SceneStats {
   std::vector<float> logH0;               // sorted log10(Y / 0.184) of the pixels counted (unclipped; all when mostly clipped)
 };
 SceneStats sceneLumaStats(const ImageF& linear, const float gain[3]);
+// The same for a source picture as the film reads it: a display-referred source (JPEG / PNG / HEIC) goes through the inverse camera rendering first
+// (core/src/film_kernels.h DisplayInverse), the clipping fraction still counts the picture's own white.
+SceneStats sceneLumaStats(const SourceImage& src, const float gain[3]);
 
 // Latitude window of film EVs for the scene: p99.5 at or below shoulder - margin, p2 at or above toe + margin
 // (log10 H = log10(Y / 0.184) + EV * log10(2)). Returns false when the stock or the scene has no usable data.
@@ -199,10 +211,10 @@ float filmPrintConstantAt(const std::shared_ptr<const film::FilmLibrary>& lib, c
                           float deltaEv);
 
 // ---- film_wb: film white balance (胶片白平衡) ------------------------------------------------------------------------------
-// The scene illuminant (CIE xy) the current white balance declares white, and the degree of adaptation D = 1 - film_wb of the film's input.
+// The scene illuminant (CIE xy) the current white balance declares white, and the degree of adaptation D = 1 - (0.5 + 0.5 * film_wb) of the film's input.
 // The as-shot illuminant (EditParams::filmSceneX/Y, from the RAW) is put back and the user's white balance edit re-declares which colour is
 // neutral: the light is the as-shot light seen through the gain that the edit applies (a WB edit changes the assumed scene illuminant).
-// *D = 1 and *x = *y = 0 when film_wb is 0 or the scene illuminant is unknown: the film's own balance, exactly today's behaviour.
+// *D = 1 and *x = *y = 0 when film_wb is -1 or the scene illuminant is unknown: the scene light fully neutralised (film_wb 0 keeps half of the difference, +1 all of it).
 void filmInputAdaptation(const EditParams& p, double* x, double* y, double* D);
 void applyFilmWb(film::FilmParams& fp, const EditParams& p);
 // CIE xy of the stock's reference illuminant (profile info.reference_illuminant); false when unknown.
@@ -266,13 +278,17 @@ struct FilmPrintRange {
   float lWhite = 0.f, lBlack = 0.f;  // L* of paper white / black
   float yWhite = 0.f, yBlack = 0.f;  // relative luminance (1 = perfect white diffuser under the viewing light)
   float loL = 0.f, hiL = 0.f;        // usable range: black raised by kPaperBlackMarginD, white lowered by kPaperWhiteMarginD
+  bool scan = false;                 // no print: the scan of the film itself
   float maxPrintEv = kFilmMaxPrintEv;  // scan / projection (no print): the lamp may not lift the clear film above that white
 };
 FilmPrintRange filmPrintRange(const std::shared_ptr<const film::FilmLibrary>& lib, const std::string& film, const std::string& paper);
 
 // Stage B: the print EV (|ev| <= kFilmMaxPrintEv) at which printL(ev), the median L* of the print, equals `target` clamped into
 // `range`. Fills printEv / keyL / printL / paper range / printBound / printEvals of `info`.
-float solvePrintEv(const std::function<float(float)>& printL, float target, const FilmPrintRange& range, FilmMatchInfo* info = nullptr, float tolerance = 0.35f);
+float solvePrintEv(const std::function<float(float)>& printL, float target, const FilmPrintRange& range, FilmMatchInfo* info = nullptr, float tolerance = 0.35f, float startEv = 0.f);
+// Warm start of the print-pad solve (film_print != 0) for the background refresh of an interactive film drag: the thread-local start of the bracket, NaN = the
+// cold start at 0 that every settled frame and every export uses. Only the worker of the interactive match sets it (core/src/capi/film.cpp).
+float& filmPrintStartHint();
 
 // The paper-to-screen mapping of stage C (scanner white / black correction of the film model: the print's white and black
 // reference map to display white / black, the print exposure keeps mid-grey where it was) is on in the develop pipeline when
@@ -319,6 +335,7 @@ struct FilmMatchCache {
     std::string ctx;
     float fev = 0.f;
     std::vector<std::pair<float, float>> samples;
+    std::atomic<bool> superseded{false};  // a newer context was seeded: this one is never merged
   };
   std::shared_ptr<Seed> seed;
   std::string seededCtx;

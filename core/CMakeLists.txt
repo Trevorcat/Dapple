@@ -7,6 +7,9 @@ add_library(dapple_core STATIC
   src/local_adjust.cpp
   src/local_eval.cpp
   src/local_retouch.cpp
+  src/reshape.cpp
+  src/warp_field.cpp
+  src/warp_structure.cpp
   src/ai_masks.cpp
   src/ai_masks_build.cpp
   src/ai_masks_sky.cpp
@@ -23,7 +26,6 @@ add_library(dapple_core STATIC
   src/merge_io.cpp
   src/motion_photo.cpp
   src/pano.cpp
-  src/renderer.cpp
   src/sequence.cpp
   src/spatial.cpp
   src/hdr_field.cpp
@@ -32,6 +34,7 @@ add_library(dapple_core STATIC
   src/xmp_preset.cpp
   src/decoders/jpeg_decoder.cpp
   src/decoders/jpeg_dc.cpp
+  src/decoders/deband.cpp
   src/colour_space.cpp
   src/decoders/libraw_decoder.cpp
   src/decoders/dng_opcodes.cpp
@@ -40,6 +43,8 @@ add_library(dapple_core STATIC
   src/exposure_anchor.cpp
   src/film.cpp
   src/film_color.cpp
+  src/film_display_ref.cpp
+  src/film_skin.cpp
   src/film_model.cpp
   src/film_params.cpp
   src/film_match.cpp
@@ -55,12 +60,27 @@ add_library(dapple_core STATIC
   engine/graph/registry.cpp
   engine/graph/builder.cpp
   engine/exec/engine_session.cpp
+  engine/exec/host_tables.cpp
+  engine/exec/gpu_dispatch.cpp
+  engine/exec/result_cache.cpp
   engine/nodes/film/film_tables.cpp
   engine/nodes/film/film_cpu.cpp
   engine/nodes/film/film_frame.cpp
   engine/exec/cpu_executor.cpp
   engine/plan/planner.cpp
-  engine/nodes/main/cpu_nodes.cpp
+  engine/nodes/frame_blocks.cpp
+  engine/nodes/point/resolve.cpp
+  engine/nodes/point/bake.cpp
+  engine/nodes/point/cpu.cpp
+  engine/nodes/point/nodes.cpp
+  engine/nodes/film/film_glue.cpp
+  engine/nodes/vignette/vignette.cpp
+  engine/nodes/nr/nr.cpp
+  engine/nodes/grain/grain.cpp
+  engine/nodes/dehaze/dehaze.cpp
+  engine/nodes/detail/detail.cpp
+  engine/nodes/local/local.cpp
+  engine/nodes/resize/resize.cpp
   engine/nodes/demosaic/demosaic_cpu.cpp
   engine/nodes/demosaic/demosaic_session.cpp
   engine/video/video_frame_session.cpp
@@ -149,6 +169,9 @@ if(MSVC)
   target_compile_options(dapple_core PRIVATE /W4 /utf-8)
 else()
   target_compile_options(dapple_core PRIVATE -Wall -Wextra -Wno-unused-parameter -fno-math-errno)
+  if(DAPPLE_WERROR)
+    target_compile_options(dapple_core PRIVATE -Werror)
+  endif()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -158,7 +181,7 @@ endif()
 # ---------------------------------------------------------------------------
 # film_swatch.cpp (a C API function of its own) is compiled into the shared library itself: as a member of the static core nothing
 # references it, so the linker would drop it from libdapple.
-add_library(dapple SHARED src/c_api.cpp src/film_swatch.cpp engine/video/video_c_api.cpp engine/video/video_jni.cpp)
+add_library(dapple SHARED ${DAPPLE_CAPI_SOURCES} src/film_swatch.cpp engine/video/video_c_api.cpp engine/video/video_jni.cpp)
 target_include_directories(dapple PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(dapple PRIVATE dapple_core)
 target_compile_definitions(dapple PRIVATE DAPPLE_VERSION_STRING="${PROJECT_VERSION}")
@@ -173,6 +196,10 @@ if(MSVC)
   target_compile_options(dapple PRIVATE /W4 /utf-8)
 else()
   target_compile_options(dapple PRIVATE -Wall -Wextra -Wno-unused-parameter)
+  if(DAPPLE_WERROR)
+    # the presenter (core/engine/present, Android) builds Vulkan structs with the idiomatic { sType } initialiser
+    target_compile_options(dapple PRIVATE -Werror -Wno-missing-field-initializers)
+  endif()
 endif()
 if(ANDROID)
   target_link_libraries(dapple_core PUBLIC log)  # engine_session.cpp logs via __android_log_print (static consumers: tests, cli)

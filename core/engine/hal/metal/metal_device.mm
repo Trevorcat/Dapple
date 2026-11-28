@@ -179,10 +179,10 @@ class MetalDev final : public Device {
   void flush(BufferH, std::uint64_t, std::uint64_t) override {}
   void invalidate(BufferH, std::uint64_t, std::uint64_t) override {}
   std::unique_ptr<CommandList> begin() override;
-  void pinSlot(int s) override { pinned_ = s; }
   Status submit(CommandList&, FenceH*) override;
   Status wait(FenceH, std::uint64_t timeoutNs) override;
   bool poll(FenceH) override;
+  bool nextSlotBusy() override;
   Status waitAll() override;
   void waitIdle() override;
   const std::vector<PassTime>& passTimes(FenceH f) const override { return slots_[f.slot < kSlots ? f.slot : 0].times; }
@@ -233,7 +233,7 @@ class MetalDev final : public Device {
   std::unordered_map<int, MImage*> dummies_;
   std::mutex pipeMtx_;
   Slot slots_[kSlots];
-  int nextSlot_ = 0, pinned_ = -1;
+  int nextSlot_ = 0;
   std::atomic<std::uint64_t> nextId_{1};
   std::atomic<bool> lost_{false};
   std::atomic<double> gpuAccum_{0};
@@ -855,10 +855,6 @@ std::unique_ptr<CommandList> MetalDev::begin() {
   if (lost_) return nullptr;
   int idx = nextSlot_;
   nextSlot_ = (nextSlot_ + 1) % kSlots;
-  if (idx == pinned_) {
-    idx = nextSlot_;
-    nextSlot_ = (nextSlot_ + 1) % kSlots;
-  }
   Slot& s = slots_[idx];
   if (s.inFlight && waitSlot(s, 30ull * 1000 * 1000 * 1000) != Status::Ok) return nullptr;
   s.failed = false;
@@ -906,6 +902,14 @@ Status MetalDev::wait(FenceH f, std::uint64_t ns) {
   if (s.gen != f.gen) return Status::Ok;
   return waitSlot(s, ns);
 }
+bool MetalDev::nextSlotBusy() {
+  if (lost_) return false;
+  Slot& s = slots_[nextSlot_];
+  if (!s.inFlight) return false;
+  std::lock_guard<std::mutex> lk(s.m);
+  return s.outstanding != 0;
+}
+
 bool MetalDev::poll(FenceH f) {
   if (!f || f.slot >= std::uint32_t(kSlots)) return true;
   Slot& s = slots_[f.slot];

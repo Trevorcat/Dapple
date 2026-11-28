@@ -19,7 +19,8 @@
 #include "dapple/camera.h"
 #include "dapple/decoder.h"
 #include "dapple/edit_params.h"
-#include "dapple/renderer.h"
+#include "engine/nodes/point/point.h"
+#include "engine/exec/engine_session.h"
 #include "engine/exec/gpu_executor.h"
 #include "gpu_rig.h"
 #include "parity.h"
@@ -36,6 +37,22 @@ double msSince(Clock::time_point t0) { return std::chrono::duration<double, std:
 double median(std::vector<double> v) {
   std::sort(v.begin(), v.end());
   return v.empty() ? 0 : v[v.size() / 2];
+}
+
+// One frame of the baked variant on the CPU executor (a FrameJob without a SourceStore never goes to the GPU): malloc()ed RGBA8, or null.
+std::uint8_t* cpuFrame(engine::EngineSession& es, const EditParams& p, const CameraProfile& cam, const SourceImage& src, int n, const FastOptions& fo, int& w,
+                       int& h) {
+  engine::point::Params r = engine::point::resolve(p, cam, nullptr);
+  engine::FrameJob job{p, r, src, nullptr, cam, nullptr, {}, {}, {}};
+  job.request.bakeSize = n;
+  job.request.noise = fo.noise;
+  job.request.interactive = fo.spatial == SpatialQuality::Interactive;
+  job.fastOptions = fo;
+  engine::FrameResult res;
+  if (!es.renderFrame(job, res)) return nullptr;
+  w = res.w;
+  h = res.h;
+  return res.rgba;
 }
 
 void report(const char* what, const DeStats& s) {
@@ -195,24 +212,23 @@ int gpuBench(const std::vector<std::string>& args) {
     Rig rig(be, cs.src, cam);  // the engine session of this photo: Planner -> GpuExecutor
     for (std::size_t vi = variantFrom; vi < 3; ++vi) {
       const Variant& v = variants[vi];
-      Renderer r(v.spatialParams ? prmSp : prm, cam, nullptr);
+      engine::point::Params r = engine::point::resolve(v.spatialParams ? prmSp : prm, cam, nullptr);
       FastOptions fo;
       fo.spatial = v.q;
       fo.noise = v.noise;
-      t0 = Clock::now();
-      const auto lut = r.bake(cs.src, latticeN);
-      const double bakeMs = msSince(t0);
       int cw = 0, ch = 0;
       std::uint8_t* cpu = nullptr;
       const int cpuRep = npx > 8000000 ? 2 : std::min(repeat, 5);
       std::vector<double> cpuT;
-      for (int i = 0; i < cpuRep; ++i) {
+      engine::EngineSession cpuEs;  // the CPU executor of the same engine (no store: the frame never goes to the GPU)
+      double bakeMs = 0;
+      for (int i = 0; i < cpuRep + 1; ++i) {  // the first frame builds the tables, the next ones hit them
         std::free(cpu);
         t0 = Clock::now();
-        cpu = r.renderBakedRgba(cs.src, *lut, fo, cw, ch);
-        cpuT.push_back(msSince(t0));
+        cpu = cpuFrame(cpuEs, v.spatialParams ? prmSp : prm, cam, cs.src, latticeN, fo, cw, ch);
+        (i == 0 ? bakeMs : cpuT.emplace_back()) = msSince(t0);
       }
-      std::printf("  --- %s ---\n      CPU baked path (all cores): %.1f ms/frame (lattice bake %.1f ms)\n", v.name, median(cpuT), bakeMs);
+      std::printf("  --- %s ---\n      CPU baked path (all cores): %.1f ms/frame (first frame with the tables %.1f ms)\n", v.name, median(cpuT), bakeMs);
       // first frame: resident upload + lattice upload + pipeline creation
       int gw = 0, gh = 0;
       GpuStats st0;
@@ -233,7 +249,7 @@ int gpuBench(const std::vector<std::string>& args) {
         GpuStats st;
         g = rig.render(v.spatialParams ? prmSp : prm, r, cs.src, fo, latticeN, gw, gh, &st, err);
         if (!g) break;
-        wall.push_back(st.wallMs - st.uploadMs);
+        wall.push_back(st.wallMs - st.prepMs - st.turnWaitMs - st.uploadMs);
         gpuT.push_back(st.gpuMs);
         rb.push_back(st.readbackMs);
         recT.push_back(st.recordMs);
@@ -275,7 +291,7 @@ int gpuBench(const std::vector<std::string>& args) {
     if (&cs == &cases.back() || cs.name.rfind("full", 0) == 0) {
       // preview from the resident full-resolution source: GPU Lanczos downscale to 1600 px
       if (W > 1700) {
-        Renderer r(prmSp, cam, nullptr);
+        engine::point::Params r = engine::point::resolve(prmSp, cam, nullptr);
         FastOptions fo;
         fo.spatial = SpatialQuality::Interactive;
         fo.noise = false;
@@ -288,7 +304,7 @@ int gpuBench(const std::vector<std::string>& args) {
         std::free(o);
         for (int i = 0; i < repeat && o; ++i) {
           o = rig.render(prmSp, r, cs.src, fo, latticeN, gw, gh, &st, err, 1600);
-          wall.push_back(st.wallMs - st.uploadMs);
+          wall.push_back(st.wallMs - st.prepMs - st.turnWaitMs - st.uploadMs);
           std::free(o);
         }
         std::printf("  --- preview 1600 px from the resident full source (Lanczos-3 on the GPU) ---\n      first frame (incl. resize pass): %.1f ms; later frames: %.2f ms (%dx%d)\n", firstMs, median(wall), gw, gh);
@@ -311,9 +327,8 @@ int gpuBench(const std::vector<std::string>& args) {
     const int W = src->linear.width, H = src->linear.height;
     std::printf("\n================ tiled export: %dx%d (%.1f MP), tile %d + halo ================\n", W, H, double(W) * H / 1e6, tile);
     Rig rig(be, *src, cam);
-    Renderer r(prmSp, cam, nullptr);
+    engine::point::Params r = engine::point::resolve(prmSp, cam, nullptr);
     FastOptions fo;
-    const auto lut = r.bake(*src, latticeN);
     for (const bool stream : {true, false}) {
       if (!stream && std::uint64_t(W) * H > 40000000ull) continue;
       std::uint64_t sum = 0;
@@ -353,7 +368,8 @@ int gpuBench(const std::vector<std::string>& args) {
     if (std::uint64_t(W) * H <= 30000000ull) {
       int cw = 0, ch = 0;
       t0 = Clock::now();
-      std::uint8_t* cpu = r.renderBakedRgba(*src, *lut, fo, cw, ch);
+      engine::EngineSession cpuEs;
+      std::uint8_t* cpu = cpuFrame(cpuEs, prmSp, cam, *src, latticeN, fo, cw, ch);
       std::printf("  CPU full-frame reference: %.0f ms\n", msSince(t0));
       std::vector<std::uint8_t> img(std::size_t(cw) * ch * 4);
       auto sink2 = [&](int x, int y, int w, int h, const std::uint8_t* rgba, std::size_t stride) {

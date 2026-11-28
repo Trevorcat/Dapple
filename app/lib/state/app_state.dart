@@ -30,9 +30,13 @@ import '../services/ftp_ingest.dart';
 import '../services/usb_ingest.dart';
 import '../services/ingest.dart';
 import '../services/ingest_log.dart';
+import '../services/library_prune.dart';
 import '../services/live_bridge.dart';
+import '../services/merge_check.dart';
 import '../services/merge_engine.dart';
+import '../services/ai_masks.dart' show AiMasks;
 import '../services/session_cache.dart';
+import '../services/skin_planes.dart';
 import '../services/memory_policy.dart';
 import '../services/tool_models.dart';
 
@@ -87,6 +91,17 @@ class AppState extends ChangeNotifier {
   late final Directory merged;
   late final Directory liveDir;
   late final SharedPreferences _prefs;
+
+  /// The first-use hint on the pads (one line, "can be dragged") has been touched away once on this install. The demo has none.
+  late bool padHintSeen = isDemo;
+  void markPadHintSeen() {
+    padHintSeen = true;
+    if (isDemo) return;
+    try {
+      unawaited(_prefs.setBool('padHintSeen', true));
+    } catch (_) {}
+  }
+
 
   final Map<String, Photo> _photos = {};
   AppSettings settings = AppSettings();
@@ -194,6 +209,8 @@ class AppState extends ChangeNotifier {
   MediaAccess mediaAccess = MediaAccess.full;
   bool get mediaLimited => mediaPermitted && mediaAccess == MediaAccess.limited;
   bool get mediaBlocked => !mediaPermitted && mediaAccess == MediaAccess.blocked;
+  /// iOS "仅添加": saving works, reading does not. Not a refusal: the way forward is the system Settings, the line says what is allowed.
+  bool get mediaAddOnly => !mediaPermitted && mediaAccess == MediaAccess.addOnly;
 
   /// True once a library scan has finished since the app started (the empty state must not claim "no new photos" before that).
   bool scanDone = false;
@@ -339,7 +356,7 @@ class AppState extends ChangeNotifier {
   String get connLine {
     if (usbCardActive) return usb.cardLine;
     // the action says what to do (允许访问 / 打开设置): the line only states what happened, or nothing (audit C)
-    if (needsMediaPermission) return mediaBlocked ? '已被系统拒绝' : '';
+    if (needsMediaPermission) return mediaBlocked ? '已被系统拒绝' : (mediaAddOnly ? '只能存入照片，读不到相册' : '');
     switch (connState) {
       case ConnState.disconnected:
         return '最后收到第 ${_photos.length} 张';
@@ -365,7 +382,7 @@ class AppState extends ChangeNotifier {
   /// Label of the card's action button or null.
   String? get connAction {
     if (usbCardActive) return usb.cardAction;
-    if (needsMediaPermission) return mediaBlocked ? '打开设置' : '允许访问';
+    if (needsMediaPermission) return mediaBlocked || mediaAddOnly ? '打开设置' : '允许访问';
     switch (connState) {
       case ConnState.interrupted:
         return '重试';
@@ -400,7 +417,7 @@ class AppState extends ChangeNotifier {
           // Wireless transfer works (camera FTP ingest, see the settings section): only the gallery permission can be (re)granted here.
           if (!mediaPermitted) {
             await requestPermission();
-            if (!mediaPermitted && !mediaBlocked) showToast('需要允许访问照片');
+            if (!mediaPermitted && !mediaBlocked && !mediaAddOnly) showToast('需要允许访问照片');
           } else {
             showToast('等待相机');
           }
@@ -620,10 +637,10 @@ class AppState extends ChangeNotifier {
     final user = ph.edit.toWire(defaultLook: settings.defaultLookId, defaultToneStrength: settings.toneStrength);
     final out = <String, dynamic>{};
     final corr = ph.correction;
-    if (settings.autoProcess && corr != null) {
+    if (settings.autoProcess && ph.edit.auto && corr != null) {
       corr.forEach((k, v) {
-        // `exposure` means EV in the legacy schema but a -100..100 slider in chapter 6: do not mix.
-        if (k != 'exposure') out[k] = v;
+        // The correction JSON (toJson) already carries `exposure` in wire units (EV x 20, the field scale), like every other key.
+        out[k] = v;
       });
     }
     user.forEach((k, v) {
@@ -652,6 +669,7 @@ class AppState extends ChangeNotifier {
     }
     pickerSource = PickerIngestSource(inbox);
     _prefs = await SharedPreferences.getInstance();
+    padHintSeen = _prefs.getBool('padHintSeen') ?? false;
     settings = AppSettings(
       defaultLookId: _prefs.getString('defaultLook2') ?? 'std',
       defaultBaseId: _prefs.getString('defaultBase'),
@@ -678,6 +696,7 @@ class AppState extends ChangeNotifier {
     if (nativeOk) unawaited(MemoryPolicy.start(this)); // device memory class -> engine, onTrimMemory, image cache bound (42.9)
     await _loadFilm();
     await _loadLibrary();
+    await pruneMissingSources(); // before the repair: a missing thumbnail of a dead entry would queue it for development
     _repairPaths();
     await _loadDetection();
     ready = true;
@@ -817,7 +836,7 @@ class AppState extends ChangeNotifier {
   /// The card's / settings row's action: the system prompt while it can be shown, the app's Settings page once the user has refused.
   Future<void> requestPermission() async {
     if (!permissionPlatform || isDemo) return;
-    if (mediaBlocked) {
+    if (mediaBlocked || mediaAddOnly) {
       await mediaPerm.openSettings(); // the state is re-read when the app resumes
       return;
     }
@@ -884,6 +903,7 @@ class AppState extends ChangeNotifier {
       await _prefs.setInt('ingestSince', since);
       scanDone = true;
       notifyListeners();
+      unawaited(pruneMissingSources());
     } catch (e) {
       debugPrint('scan failed: $e');
     } finally {
@@ -992,6 +1012,60 @@ class AppState extends ChangeNotifier {
     });
   }
 
+  /// A photo that cannot be opened in the editor (its original is gone, or cannot be decoded): the entry and its thumbnail go, the phone's
+  /// own files are not touched. Unlike [removeFromLibrary] there is nothing to undo: the picture cannot be shown any more.
+  void removeUnopenable(Photo ph) {
+    if (_photos.remove(ph.id) == null) return;
+    unawaited(sessions.close(ph.id));
+    _tryDelete(ph.previewPath);
+    changed();
+    showToast('已移除「${ph.title}」');
+  }
+
+  bool _pruning = false;
+
+  /// Takes the entries whose source file no longer exists out of the library, with their thumbnails. One batch, looked up off the UI
+  /// thread ([missingSourceIds]); an entry goes only when the answer is a certain "no such file" in a folder that exists. Entries that are
+  /// still arriving, queued or developing (an import in progress), the photo the editor has open, non-photo kinds, ids of camera uploads, and every case where the
+  /// lookup fails for another reason (permission, card out) stay. Returns the number removed.
+  Future<int> pruneMissingSources() async {
+    if (isDemo || _pruning) return 0;
+    _pruning = true;
+    try {
+      bool candidate(Photo ph) =>
+          (ph.status == PhotoStatus.done || ph.status == PhotoStatus.failed) &&
+          ph.kind == PhotoKind.photo &&
+          ph.path != null &&
+          !ph.id.startsWith('ftp:arr:') &&
+          !ph.id.startsWith('usb:arr:');
+      final probes = <SourceProbe>[
+        for (final ph in _photos.values.where(candidate))
+          (id: ph.id, paths: [ph.path!, p.join(inbox.path, p.basename(ph.path!))]),
+      ];
+      final dead = await missingSourceIds(probes);
+      if (dead.isEmpty || importing) return 0; // an import started meanwhile: the next pass decides
+      var n = 0;
+      for (final id in dead) {
+        final ph = _photos[id];
+        if (ph == null || !candidate(ph) || sessions.current == id) continue; // changed while the batch ran / open in the editor right now
+        _photos.remove(id);
+        _tryDelete(ph.previewPath);
+        unawaited(sessions.close(id));
+        n++;
+      }
+      if (n > 0) {
+        ingestLog('library: $n photo(s) whose source file is gone were removed');
+        changed();
+      }
+      return n;
+    } catch (e) {
+      debugPrint('prune library failed: $e');
+      return 0;
+    } finally {
+      _pruning = false;
+    }
+  }
+
   /// Debug builds only (DebugOpen `{"purgeCaptures":true}`): removes every in-app capture (`cap:` ids) and its private files from the library.
   /// The library has no delete action; this is how test shots are cleaned up on a device.
   int purgeCaptures() {
@@ -1089,6 +1163,13 @@ class AppState extends ChangeNotifier {
 
   /// Tests: puts a bare photo with [id] into the library.
   @visibleForTesting
+  /// Tests: the folders a non-demo app reads and writes (library file, inbox), without the platform's path provider.
+  @visibleForTesting
+  void useFoldersForTest(Directory docs) {
+    _docs = docs;
+    inbox = Directory(p.join(docs.path, 'inbox'));
+  }
+
   void simulatePhotoForTest(Object idOrPhoto) {
     final ph = idOrPhoto is Photo ? idOrPhoto : Photo(id: idOrPhoto as String, name: idOrPhoto, addedMs: 1, status: PhotoStatus.done);
     _photos[ph.id] = ph;
@@ -1213,6 +1294,21 @@ class AppState extends ChangeNotifier {
 
   String previewPathFor(Photo ph) => p.join(previews.path, '${safeFileStem(ph.id)}.jpg');
 
+  /// A stale or missing automatic correction (older algorithm) is recomputed on the open session [s] of [ph]. True when it changed.
+  Future<bool> refreshCorrection(Photo ph, DappleSession s) async {
+    if (isDemo || ph.correctionV == kAutoVersion) return false;
+    try {
+      final auto = await s.auto(settings.toneStrength / 100);
+      ph.correction = (auto['correction'] as Map?)?.cast<String, dynamic>();
+      ph.correctionV = kAutoVersion;
+      changed();
+      return true;
+    } catch (e) {
+      debugPrint('refreshCorrection: $e');
+      return false;
+    }
+  }
+
   Future<void> _develop(Photo ph) async {
     ph.status = PhotoStatus.developing;
     changed(save: false);
@@ -1235,6 +1331,7 @@ class AppState extends ChangeNotifier {
       if (ts > 0 && ph.takenMs == null) ph.takenMs = ts * 1000;
       final auto = await s.auto(settings.toneStrength / 100);
       ph.correction = (auto['correction'] as Map?)?.cast<String, dynamic>();
+      ph.correctionV = kAutoVersion;
       final an = await s.analyze();
       if (an != null) ph.nearest = an['nearest'] as String?;
       final out = previewPathFor(ph);
@@ -1393,7 +1490,7 @@ class AppState extends ChangeNotifier {
   /// Does the clip of [ph] go through the node graph? (the still has an edit, the automatic correction applies, or a destination crop is asked for)
   bool liveEdited(Photo ph, {String? cropOverride}) => liveClipEdited(
       userEdited: jsonEncode(ph.edit.toJson()) != jsonEncode(freshEdit.toJson()),
-      autoCorrectionApplied: settings.autoProcess && (ph.correction?.isNotEmpty ?? false),
+      autoCorrectionApplied: settings.autoProcess && ph.edit.auto && (ph.correction?.isNotEmpty ?? false),
       cropOverride: cropOverride);
 
   /// The Motion Photo export: the edited still ([exportStill]) + the clip trimmed with [LiveBridge.trim] (with the still's edit when the still is
@@ -1475,6 +1572,8 @@ class AppState extends ChangeNotifier {
     final tag = jsonEncode([params, le, settings.jpegQuality, if (hdr) 'uhdr', if (wideGamut) 'p3', 'meta1', strip]).hashCode.toRadixString(16);
     final out = p.join(exports.path, '${p.basenameWithoutExtension(ph.name)}_dapple_$tag.jpg');
     if (await File(out).exists()) return out;
+    final skin = SkinPlanes.wanted(params);
+    if (skin) await AiMasks.instance.prepare().then<void>((_) {}, onError: (_) {});
     final src = await _resolveWithOriginal(ph);
     if (le == 0 || le > 4096) await MemoryPolicy.beforeExport(ph.id); // full size: the sessions the export does not use go first (42.9)
     try {
@@ -1484,6 +1583,7 @@ class AppState extends ChangeNotifier {
           outLongEdge: le,
           quality: settings.jpegQuality,
           hdr: hdr,
+          skinPlanes: skin,
           exportJson: exportMetaJson(original: src.original, stripLocation: strip, wideGamut: wideGamut),
           outPath: out);
     } finally {
@@ -1762,6 +1862,36 @@ class AppState extends ChangeNotifier {
     notifyListeners();
     unawaited(_runMerge(j));
     return j;
+  }
+
+  /// Tests: replaces the plausibility check of [checkMergeDraft].
+  @visibleForTesting
+  Future<MergeVerdict> Function(MergeDraft d)? mergeCheckOverride;
+
+  /// EV of a frame from its group badge ("+1 EV", "−2 EV"); null when it has none.
+  static double? evOfBadge(String? badge) {
+    final m = RegExp(r'^([+−-]?)(\d+(?:\.\d+)?) EV$').firstMatch(badge ?? '');
+    if (m == null) return null;
+    final v = double.parse(m.group(2)!);
+    return m.group(1) == '+' || m.group(1) == '' ? v : -v;
+  }
+
+  /// Before a merge: do the checked frames look like a bracket (HDR) or an overlapping sequence (panorama)? Small previews only; a frame
+  /// without a preview, the demo and a failing probe all count as "fine" (the check can only warn, never block).
+  Future<MergeVerdict> checkMergeDraft(MergeDraft d) async {
+    if (mergeCheckOverride != null) return mergeCheckOverride!(d);
+    if (isDemo) return MergeVerdict.ok;
+    try {
+      final probes = <FrameProbe?>[];
+      for (final s in d.checked) {
+        final ph = _photos[s.photoId];
+        final path = ph?.previewPath;
+        probes.add(path == null ? null : await loadProbe(path, ev: ph!.kind == PhotoKind.bracket ? evOfBadge(ph.badge) : null));
+      }
+      return checkFrames(d.kind.engineKind, probes);
+    } catch (_) {
+      return MergeVerdict.ok;
+    }
   }
 
   void cancelJob(ToolJob j) {

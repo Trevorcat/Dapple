@@ -8,7 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 
-#include "dapple/renderer.h"
+#include "engine/nodes/point/point.h"
 #include "engine/nodes/film/film_nodes.h"
 #include "engine/nodes/demosaic/demosaic_session.h"
 #include "mem_probe.h"
@@ -142,6 +142,18 @@ bool openLazy(int W, int H, std::string* why, std::size_t extraBytes, bool film)
   return need > budget;
 }
 
+// fn(a, b) for row ranges [a, b) of [0, n), on the pool's workers (a memory copy of many rows: one core does not saturate a phone's memory bandwidth)
+template <class F>
+void parallelRows(int n, F&& fn) {
+  constexpr int kChunk = 16;
+  const int chunks = (n + kChunk - 1) / kChunk;
+  if (chunks <= 1) {
+    if (n > 0) fn(0, n);
+    return;
+  }
+  parallelFor(chunks, [&](int c) { fn(c * kChunk, std::min(n, (c + 1) * kChunk)); });
+}
+
 // ---- BandSource ----------------------------------------------------------------------------------------------------------------------------
 BandSource::BandSource(std::shared_ptr<const MosaicImage> mosaic) : m_(std::move(mosaic)) {
   if (!m_) return;
@@ -160,6 +172,9 @@ void BandSource::dropCache() {
 }
 void BandSource::keep(const ImageF& win, int y0, int ya, int yb) {
   if (cacheBudget_ == 0 || win.width != W_ || yb <= ya) return;
+  // the render starts at the top and the cache ends up holding the top rows that fit: a band that starts below the line the budget allows is never kept
+  // (copying it only to evict it again cost 430 ms of a 61 MP analysis pass on a phone)
+  if (ya >= int(cacheBudget_ / (std::size_t(W_) * 3 * sizeof(float)))) return;
   // only rows not cached yet (the blocks stay disjoint)
   for (const Block& b : cache_) {
     if (b.y0 <= ya && ya < b.y1) ya = b.y1;
@@ -202,6 +217,7 @@ bool BandSource::fromCache(int x0, int y0, int x1, int y1) {
     y = hit->y1;
   }
   ImageF().data.swap(win_.data);
+  bandOk_ = false;
   win_ = ImageF(x1 - x0, y1 - y0);
   parallelFor(y1 - y0, [&](int k) {
     const int y = y0 + k;
@@ -215,27 +231,106 @@ bool BandSource::fromCache(int x0, int y0, int x1, int y1) {
   return true;
 }
 
+const float* BandSource::blockRows(int y0, int y1) const {
+  for (const Block& b : cache_)
+    if (b.y0 <= y0 && y1 <= b.y1) return b.px.data() + std::size_t(y0 - b.y0) * W_ * 3;
+  return nullptr;
+}
+
+bool BandSource::demosaicRows(int ya, int yb, float* dst) {
+  if (cancelCur_ && cancelCur_->load(std::memory_order_relaxed) != cancelMine_) return false;
+  const auto t0 = Clock::now();
+  bool fb = false;
+  // the CPU node spawns its own threads (all cores by default): follow the pool's limit when one is set (dapple_perf_configure), its per-thread
+  // scratch (X-Trans: ~8 MB a thread) is part of the export's peak
+  const ThreadPool& pool = ThreadPool::instance();
+  const int threads = pool.limit() < pool.size() ? std::max(1, pool.limit()) : 0;
+  const std::size_t pitch = std::size_t(W_) * 3;
+  if (!demosaic::demosaicOrientedRegionInto(*m_, 0, ya, W_, yb, gpu_, dst, pitch, &fb, threads)) return false;
+  fellBack_ |= fb;
+  if (shadow_) shadowChromaFloorRows(dst, W_, yb - ya, pitch);
+  ++windows_;
+  countRows(ya, yb);
+  px_ += std::uint64_t(W_) * std::uint64_t(yb - ya);
+  ms_ += msSince(t0);
+  return true;
+}
+
+bool BandSource::band(int b0, int b1) {
+  const auto tBand = Clock::now();
+  const double ms0 = ms_;
+  const std::size_t pitch = std::size_t(W_) * 3;
+  // rows the previous band shares with this one move to the top (a walk down the picture: the halo rows of the next row of tiles)
+  const std::size_t need = std::size_t(b1 - b0) * pitch;
+  int kept = 0;
+  if (need > win_.data.capacity()) {
+    ImageF().data.swap(win_.data);  // growing: the old buffer goes first (never two bands alive); its rows are demosaiced again
+  } else if (bandOk_ && win_.width == W_ && b0 >= rowsY0_ && b0 < rowsY0_ + win_.height) {
+    kept = std::min(rowsY0_ + win_.height, b1) - b0;
+    if (b0 > rowsY0_) {
+      // the kept rows move up by `shift` rows: when the source and the destination do not overlap the rows are copied by all the workers
+      const int shift = b0 - rowsY0_;
+      float* base = win_.data.data();
+      if (kept <= shift) {
+        parallelRows(kept, [&](int a, int b) { std::memcpy(base + std::size_t(a) * pitch, base + std::size_t(a + shift) * pitch, std::size_t(b - a) * pitch * sizeof(float)); });
+      } else {
+        std::memmove(base, win_.row(shift), std::size_t(kept) * pitch * sizeof(float));
+      }
+    }
+  }
+  bandOk_ = false;
+  // one buffer for every band of the export: the allocation (and its pages) is reused, the window is never freed and made again
+  win_.width = W_, win_.height = b1 - b0;
+  win_.data.resize(need);
+  rowsY0_ = b0;
+  bool demosaiced = false;
+  for (int y = b0 + kept; y < b1;) {
+    const Block* hit = nullptr;
+    for (const Block& b : cache_)
+      if (b.y0 <= y && y < b.y1) hit = &b;
+    if (hit) {  // cached rows (the analysis pass made them)
+      const int e = std::min(b1, hit->y1);
+      const float* from = hit->px.data() + std::size_t(y - hit->y0) * pitch;
+      float* to = win_.row(y - b0);
+      parallelRows(e - y, [&](int a, int b) { std::memcpy(to + std::size_t(a) * pitch, from + std::size_t(a) * pitch, std::size_t(b - a) * pitch * sizeof(float)); });
+      y = e;
+      continue;
+    }
+    int e = b1;
+    for (const Block& b : cache_)
+      if (b.y0 > y && b.y0 < e) e = b.y0;
+    if (!demosaicRows(y, e, win_.row(y - b0))) return false;
+    demosaiced = true;
+    y = e;
+  }
+  if (!demosaiced && kept < b1 - b0) ++cacheHits_;
+  peakBytes_ = std::max(peakBytes_, win_.data.size() * sizeof(float));
+  bandOk_ = true;
+  copyMs_ += std::max(0.0, msSince(tBand) - (ms_ - ms0));
+  return true;
+}
+
 const ImageF* BandSource::window(int x0, int y0, int x1, int y1) {
   if (!m_ || x0 < 0 || y0 < 0 || x1 > W_ || y1 > H_ || x1 <= x0 || y1 <= y0) return nullptr;
   if (cancelCur_ && cancelCur_->load(std::memory_order_relaxed) != cancelMine_) return nullptr;
+  if (x0 == 0 && x1 == W_) return band(y0, y1) ? &win_ : nullptr;  // full-width rows (the analysis pass, the CPU render's bands): the rolling band
   if (fromCache(x0, y0, x1, y1)) {
-    rowsY0_ = y0;
     peakBytes_ = std::max(peakBytes_, win_.data.size() * sizeof(float));
     return &win_;
   }
   const auto t0 = Clock::now();
   bool fb = false;
   ImageF().data.swap(win_.data);  // the previous window goes before the next one is made (never two bands alive)
-  // the CPU node spawns its own threads (all cores by default): follow the pool's limit when one is set (dapple_perf_configure), its per-thread
-  // scratch (X-Trans: ~8 MB a thread) is part of the export's peak
+  bandOk_ = false;
   const ThreadPool& pool = ThreadPool::instance();
   const int threads = pool.limit() < pool.size() ? std::max(1, pool.limit()) : 0;
   win_ = demosaic::demosaicOrientedRegionOn(*m_, x0, y0, x1, y1, gpu_, &fb, threads);
   fellBack_ |= fb;
   if (win_.width != x1 - x0 || win_.height != y1 - y0) return nullptr;
   if (shadow_) shadowChromaFloor(win_);
-  rowsY0_ = y0;  // rows() reuses a full-width window
   ++windows_;
+  countRows(y0, y1);
+  px_ += std::uint64_t(x1 - x0) * std::uint64_t(y1 - y0);
   ms_ += msSince(t0);
   peakBytes_ = std::max(peakBytes_, win_.data.size() * sizeof(float));
   return &win_;
@@ -246,21 +341,37 @@ std::uint64_t BandSourceStore::next() {
   return n.fetch_add(1);
 }
 const float* BandSource::rows(int x0, int y0, int x1, int y1, std::size_t& pitchFloats) {
-  // tiles of a row of tiles share their rows: one full-width band serves them all (one demosaic call instead of one per tile). A narrow rect
-  // (a quarter turn: a row of output tiles reads a column of the source) is read as it is.
-  const bool inBand = win_.width == W_ && y0 >= rowsY0_ && y1 <= rowsY0_ + win_.height && !win_.data.empty();
-  if (!inBand && 2 * (x1 - x0) < W_) {
+  if (!m_ || x0 < 0 || y0 < 0 || x1 > W_ || y1 > H_ || x1 <= x0 || y1 <= y0) return nullptr;
+  // a walk along rows (the next tile of the same row of tiles, or the first tile of the next row): bands; a walk down a column (a quarter turn reads a
+  // column of the source per row of output tiles): a window per rect
+  const bool alongRows = 2 * (x1 - x0) >= W_ || (y0 == lastY0_ && y1 == lastY1_) || (y0 > lastY0_ && x0 < lastX0_);
+  lastX0_ = x0, lastY0_ = y0, lastY1_ = y1;
+  pitchFloats = std::size_t(W_) * 3;
+  if (bandOk_ && y0 >= rowsY0_ && y1 <= rowsY0_ + win_.height) return win_.row(y0 - rowsY0_) + std::size_t(x0) * 3;
+  if (!alongRows) {
     if (!window(x0, y0, x1, y1)) return nullptr;
     pitchFloats = std::size_t(x1 - x0) * 3;
     return win_.data.data();
   }
-  if (!inBand) {
-    const int b1 = std::min(H_, std::max(y1, y0 + kBandRows));
-    if (!window(0, y0, W_, b1)) return nullptr;
+  // the walk goes down the picture: cached blocks above it are not read again
+  for (auto it = cache_.begin(); it != cache_.end() && !retain_;)
+    if (it->y1 <= y0) {
+      cacheBytes_ -= it->px.size() * sizeof(float);
+      it = cache_.erase(it);
+    } else {
+      ++it;
+    }
+  if (const float* p = blockRows(y0, y1)) {
+    if (!win_.data.empty()) release();  // the analysis pass's last band is not read again: the peak stays the cache's
+    ++cacheHits_;
+    return p + std::size_t(x0) * 3;
   }
-  if (x0 < 0 || x1 > W_) return nullptr;
-  pitchFloats = std::size_t(W_) * 3;
-  return win_.data.data() + std::size_t(y0 - rowsY0_) * pitchFloats + std::size_t(x0) * 3;
+  if (2 * (x1 - x0) < W_ && fromCache(x0, y0, x1, y1)) {  // a tile across two cached blocks: a copy of the tile, not a band next to the full cache
+    pitchFloats = std::size_t(x1 - x0) * 3;
+    return win_.data.data();
+  }
+  if (!band(y0, std::min(H_, std::max(y1, y0 + kBandRows)))) return nullptr;
+  return win_.row(0) + std::size_t(x0) * 3;
 }
 
 const float* BandSourceStore::window(int x0, int y0, int w, int h, std::size_t& pitchFloats) { return src_.rows(x0, y0, x0 + w, y0 + h, pitchFloats); }
@@ -274,7 +385,7 @@ SourceImage sizeOnly(const SourceImage& meta, int W, int H) {
   return s;
 }
 
-bool renderBands(engine::EngineSession& es, const EditParams& params, const Renderer& renderer, const SourceImage& virt, BandSource& bs, int tile, bool hasProxy,
+bool renderBands(engine::EngineSession& es, const EditParams& params, const engine::point::Params& point, const SourceImage& virt, BandSource& bs, int tile, bool hasProxy,
                  const std::function<void(int, int)>& onSize, const std::function<bool(int, int, const std::uint8_t*)>& rows, std::string* err) {
   engine::EngineSession::ExactOptions o;
   o.mode = engine::ExecMode::TiledExport;
@@ -287,7 +398,7 @@ bool renderBands(engine::EngineSession& es, const EditParams& params, const Rend
     return w;
   };
   int fw = 0, fh = 0;
-  renderer.fastSize(virt, RenderRegion{}, fw, fh);  // the frame of the exact render (geometry applied)
+  engine::point::fastSize(point, virt, RenderRegion{}, fw, fh);  // the frame of the exact render (geometry applied)
   bool begun = false;
   o.rows = [&](int y0, int n, const std::uint8_t* rgb) {
     if (!begun) {
@@ -298,7 +409,7 @@ bool renderBands(engine::EngineSession& es, const EditParams& params, const Rend
   };
   Image8 sizeOut;
   std::string e;
-  const bool ok = es.renderExact(params, renderer, virt, o, sizeOut, &e);
+  const bool ok = es.renderExact(params, point, virt, o, sizeOut, &e);
   if (!ok && err) *err = srcFailed && e == "cancelled" ? "streaming export: a source window could not be read" : e;
   return ok;
 }
@@ -371,17 +482,17 @@ bool analyse(BandSource& src, const SourceImage& meta, const Wants& want, Analys
     for (int le : want.longEdges) addRz(le);
     // modern end-point samples
     int gw = 0, gh = 0;
-    Renderer::modernGridSize(W, H, gw, gh);
+    engine::point::modernGridSize(W, H, gw, gh);
     ImageF grid(gw, gh);
     std::vector<int> gridRowY(static_cast<std::size_t>(gh)), gridColX(static_cast<std::size_t>(gw));
     for (int j = 0; j < gh; ++j) {
       int x, y;
-      Renderer::modernGridPixel(W, H, 0, j, x, y);
+      engine::point::modernGridPixel(W, H, 0, j, x, y);
       gridRowY[std::size_t(j)] = y;
     }
     for (int i = 0; i < gw; ++i) {
       int x, y;
-      Renderer::modernGridPixel(W, H, i, 0, x, y);
+      engine::point::modernGridPixel(W, H, i, 0, x, y);
       gridColX[std::size_t(i)] = x;
     }
     // raster guide
@@ -404,28 +515,47 @@ bool analyse(BandSource& src, const SourceImage& meta, const Wants& want, Analys
         gacc.emplace_back(std::size_t(s.first) * s.second * 3, 0.0);
       }
     }
+    auto l2 = std::make_shared<engine::ReducedL2>();  // the level-2 box reduction (the last pass's rows win: it sees the floored picture)
+    l2->init(W, H);
     std::vector<float> luma;
     if (decide) luma.reserve(std::size_t(W / 4 + 1) * std::size_t(H / 4 + 1));
 
     int K = 2;
     for (const RowResizer& r : rz) K = std::max(K, r.footprint());
-    const int B = std::max(512, K);  // one demosaic call per 512 rows (fewer GPU round trips)
+    const int B = (std::max(512, K) + 3) / 4 * 4;  // one demosaic call per 512 rows (fewer GPU round trips)
     // bottom to top when the rows may be kept for the render (it starts at the top); the raster guide's area sums need top to bottom
     const bool up = !gc && pass == 0;
     const int nb = (H + B - 1) / B;
     for (int bi = 0; bi < nb; ++bi) {
       const int y0 = (up ? nb - 1 - bi : bi) * B, y1 = std::min(H, y0 + B);
       const int b0 = up ? y0 : std::max(0, y0 - K), b1 = up ? std::min(H, y1 + K) : y1;  // the footprint overlap below (up) / above (down)
+      auto tl = Clock::now();
+      auto lap = [&](double& acc) {
+        const auto n = Clock::now();
+        acc += std::chrono::duration<double, std::milli>(n - tl).count();
+        tl = n;
+      };
       const ImageF* buf = src.window(0, b0, W, b1);
       if (!buf) return fail("cancelled");
+      lap(out.msWindow);
       src.keep(*buf, b0, y0, y1);
+      lap(out.msKeep);
       // shadow-floor decision samples: every 4th row / column (before the floor)
       if (decide)
         for (int y = (y0 + 3) / 4 * 4; y < y1; y += 4) {
           const float* p = buf->row(y - b0);
           for (int x = 0; x < W; x += 4) luma.push_back(shadowChromaLuma(p + 3 * x));
         }
+      lap(out.msLuma);
+      {  // the level-2 reduction: block rows are independent (disjoint rows of the output), 64 rows per task
+        const int chunk = 64, nch = (y1 - y0 + chunk - 1) / chunk;
+        parallelFor(nch, [&](int k) {
+          const int ra = y0 + k * chunk, rb = std::min(y1, ra + chunk);
+          engine::reduceL2Rows(buf->row(ra - b0), std::size_t(W) * 3, W, ra, rb, *l2);
+        });
+      }
       for (RowResizer& r : rz) r.feed(*buf, b0, b1);
+      lap(out.msFeed);
       for (int j = 0; j < gh; ++j) {
         const int y = gridRowY[std::size_t(j)];
         if (y < y0 || y >= y1) continue;
@@ -460,6 +590,7 @@ bool analyse(BandSource& src, const SourceImage& meta, const Wants& want, Analys
           });
         }
       }
+      lap(out.msGrid);
       if (progress && !progress(float(bi + 1) / float(nb) * (pass == 0 ? 1.f : 0.5f))) return fail("cancelled");
     }
     for (const RowResizer& r : rz)
@@ -480,6 +611,7 @@ bool analyse(BandSource& src, const SourceImage& meta, const Wants& want, Analys
       out.reduced.emplace_back(edges[k], s);
     }
     out.grid = mkSrc(std::move(grid));
+    out.l2 = l2;
     if (gc) {
       for (std::size_t gi = 0; gi < gc->grids.size(); ++gi) {
         local::GuideCapture::Grid& g = gc->grids[gi];
