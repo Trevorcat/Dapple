@@ -40,7 +40,7 @@ Bundle ids `com.lumi.dapple.00008020` (XR) and `com.lumi.dapple.26d2a524` (X); f
 
 ## Stubbed / missing
 
-Wireless camera transfer (the wired one is done, see "Camera on the cable"), codec layer (VideoToolbox), Live Photo tools: designs with the API mapping in `swift-designs.md`. The Dart stubs (`app/lib/platform/ios_services.dart`) fail gracefully. Haptics go through Flutter.
+Codec layer (VideoToolbox), Live Photo tools: designs with the API mapping in `swift-designs.md`. The Dart stubs (`app/lib/platform/ios_services.dart`) fail gracefully. Haptics go through Flutter.
 
 ## Camera capture (done 2026-11-13)
 

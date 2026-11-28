@@ -70,7 +70,8 @@ class FtpService : Service() {
         val port = intent?.getIntExtra("port", 2121) ?: 2121
         val user = intent?.getStringExtra("user") ?: "dapple"
         val pass = intent?.getStringExtra("pass") ?: ""
-        val root = File(intent?.getStringExtra("root") ?: File(filesDir, "ftp_inbox").path)
+        val originals = CameraOriginals(this)
+        val root = originals.root
         if (pass.isEmpty()) {
             FtpBus.lastError = "password is empty"
             stopSelf()
@@ -93,10 +94,10 @@ class FtpService : Service() {
                 override fun onUploadProgress(name: String, bytes: Long) {
                     FtpBus.emit(mapOf("type" to "progress", "name" to name, "bytes" to bytes))
                 }
-                override fun onUploadDone(file: File) {
+                override fun onUploadDone(requested: String, file: File) {
                     uploadingName = null
                     received++
-                    FtpBus.emit(mapOf("type" to "done", "name" to file.name, "path" to file.path, "size" to file.length()))
+                    FtpBus.emit(mapOf("type" to "done", "name" to requested, "path" to file.path, "size" to file.length()))
                     update()
                 }
                 override fun onUploadFailed(name: String) {
@@ -105,7 +106,7 @@ class FtpService : Service() {
                     update()
                 }
                 override fun onLog(line: String) { android.util.Log.i("DappleFtp", line) }
-            })
+            }) { file, input, progress -> originals.receive(file, input, progress).file }
             s.start()
             server = s
             FtpBus.port = port

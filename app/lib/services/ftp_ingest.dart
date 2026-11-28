@@ -96,7 +96,8 @@ class ChannelFtpBackend implements FtpBackend {
     return [
       for (final r in rows ?? const <Map>[])
         IncomingFile(
-          id: 'ftp:${r['name']}',
+          id: 'ftp:${r['uri'] ?? r['name']}',
+          uri: r['uri'] as String?,
           name: r['name'] as String,
           addedMs: (r['modifiedMs'] as num).toInt(),
           path: r['path'] as String,
@@ -107,6 +108,10 @@ class ChannelFtpBackend implements FtpBackend {
 
   @override
   Stream<FtpEvent> get events => _ftpEvents.receiveBroadcastStream().map((e) => FtpEvent.fromMap(e as Map));
+
+  Future<List<String>> legacyFiles() async => await _ftp.invokeListMethod<String>('legacyFiles') ?? [];
+  Future<List<Map>> migrateLegacy(List<String> paths) async =>
+      await _ftp.invokeListMethod<Map>('migrateLegacy', {'paths': paths}) ?? [];
 }
 
 /// Camera uploads over FTP: the foreground service writes finished files (never partial ones) into its inbox;
@@ -121,9 +126,10 @@ class FtpIngestSource implements IngestSource {
   String get label => '相机无线接收';
 
   @override
-  Future<List<IncomingFile>> scan({int limit = 100, int sinceSec = 0}) async {
+  Future<List<IncomingFile>> scan({int? limit, int sinceSec = 0}) async {
     final all = await backend.listInbox();
-    return all.where((f) => f.addedMs ~/ 1000 >= sinceSec).take(limit).toList();
+    final files = all.where((f) => f.addedMs ~/ 1000 >= sinceSec);
+    return (limit == null ? files : files.take(limit)).toList();
   }
 
   @override
@@ -152,7 +158,7 @@ FtpAddress? preferredAddress(List<FtpAddress> l) {
     if (a.isHotspot) return a;
   }
   for (final a in l) {
-    if (a.iface.startsWith('wlan')) return a;
+    if (a.iface.startsWith('wlan') || a.iface == 'en0') return a;
   }
   return l.first;
 }

@@ -34,11 +34,15 @@ const EventChannel _mediaEvents = EventChannel('dapple/media_events');
 
 /// Thin access to the Kotlin side (MediaStore).
 class MediaBridge {
-  static List<Map<String,String?>> _rows(List<Photo> photos) =>
-      [for (final ph in photos) {'uri':ph.uri,'name':ph.name,'path':ph.path}];
+  static List<Map<String,String?>> _rows(List<Photo> photos, {bool includePairs = false}) =>
+      [for (final ph in photos) ...[
+        {'uri':ph.uri,'name':ph.name,'path':ph.path},
+        if (includePairs && ph.pairedJpegUri != null && ph.pairedJpeg != null)
+          {'uri':ph.pairedJpegUri,'name':File(ph.pairedJpeg!).uri.pathSegments.last,'path':ph.pairedJpeg},
+      ]];
   static Future<String> libraryRequest(String operation, List<Photo> photos, bool on) async {
     if (photos.any((ph) => ph.uri?.startsWith('content://media/') != true)) return 'unsupported';
-    return await _media.invokeMethod<String>('libraryRequest', {'operation':operation, 'rows':_rows(photos),'on':on}) ?? 'cancelled';
+    return await _media.invokeMethod<String>('libraryRequest', {'operation':operation, 'rows':_rows(photos, includePairs: true),'on':on}) ?? 'cancelled';
   }
   static Future<Map<String,String>> libraryStates(List<Photo> photos) async =>
       await _media.invokeMapMethod<String,String>('libraryStates', {'rows':_rows(photos)}) ?? {};

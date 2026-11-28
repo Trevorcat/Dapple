@@ -31,6 +31,7 @@ import '../services/usb_ingest.dart';
 import '../services/ingest.dart';
 import '../services/ingest_log.dart';
 import '../services/library_prune.dart';
+import '../services/originals_layout.dart';
 import '../services/live_bridge.dart';
 import '../services/merge_check.dart';
 import '../services/merge_engine.dart';
@@ -128,7 +129,7 @@ class AppState extends ChangeNotifier {
 
   /// False where the platform has no video layer (iOS today): the 视频 → 动态照片 entry is not offered. Demo / tests: true.
   late bool videoLayer = isDemo ? true : PlatformServices.current.video.available;
-  FtpBackend ftpBackend = ChannelFtpBackend();
+  FtpBackend ftpBackend = PlatformServices.current.wirelessTransfer;
   late final FtpIngestSource ftpSource = FtpIngestSource(ftpBackend);
   StreamSubscription<FtpEvent>? _ftpSub;
 
@@ -667,10 +668,12 @@ class AppState extends ChangeNotifier {
 
   // ---------------------------------------------------------------- init / persistence (real mode)
   Future<void> init() async {
-    _docs = await getApplicationDocumentsDirectory();
-    _cache = await getTemporaryDirectory();
-    inbox = Directory(p.join(_docs.path, 'inbox'));
-    previews = Directory(p.join(_docs.path, 'previews'));
+    final documents = await getApplicationDocumentsDirectory();
+    _docs = Platform.isIOS ? await getApplicationSupportDirectory() : documents;
+    _cache = Platform.isIOS ? await getApplicationCacheDirectory() : await getTemporaryDirectory();
+    if (Platform.isIOS) await prepareIosOriginals(documents, _docs, _cache);
+    inbox = Directory(p.join(documents.path, Platform.isIOS ? 'Originals' : 'inbox'));
+    previews = Directory(p.join(Platform.isIOS ? _cache.path : _docs.path, 'previews'));
     exports = Directory(p.join(_cache.path, 'exports'));
     merged = Directory(p.join(_docs.path, 'merged'));
     liveDir = Directory(p.join(_docs.path, 'live'));
@@ -705,6 +708,19 @@ class AppState extends ChangeNotifier {
     if (!nativeOk) nativeError = '原生库未加载';
     if (nativeOk) unawaited(MemoryPolicy.start(this)); // device memory class -> engine, onTrimMemory, image cache bound (42.9)
     await _loadFilm();
+    final ftp = ftpBackend;
+    if (Platform.isAndroid && ftp is ChannelFtpBackend) {
+      try {
+        final legacy = Directory(p.join(documents.parent.path, 'files', 'ftp_inbox'));
+        final files = await ftp.legacyFiles();
+        final protected = files.isEmpty ? const <String>{} : await originalsInTrash(_libFile);
+        for (final path in files.where((f) => !protected.contains(f))) {
+          await relinkAndroidOriginals(_libFile, await ftp.migrateLegacy([path]), legacy);
+        }
+      } catch (e) {
+        ingestLog('旧版 FTP 原片保留在收件箱，下次启动重试：$e');
+      }
+    }
     await _loadLibrary();
     filters.addAll(LibraryFilter.values.where((v) => (_prefs.getStringList('libraryFilters') ?? []).contains(v.name)));
     cameraFilter = _prefs.getString('libraryCamera');
@@ -2273,7 +2289,7 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> initFtp() async {
-    if (isDemo || !Platform.isAndroid) return;
+    if (isDemo || !(Platform.isAndroid || Platform.isIOS)) return;
     _ftpSub ??= ftpBackend.events.listen(_onFtpEvent, onError: (_) {});
     await refreshFtpStatus();
     if (settings.ftpEnabled && !ftpRunning) await setFtpEnabled(true, persist: false);
@@ -2379,7 +2395,7 @@ class AppState extends ChangeNotifier {
 
   /// Adds everything the service finished receiving that the library does not know yet.
   Future<void> scanFtpInbox() async {
-    if (isDemo || !Platform.isAndroid) return;
+    if (isDemo || !(Platform.isAndroid || Platform.isIOS)) return;
     try {
       ingestFtpFiles(await ftpSource.scan());
     } catch (e) {
@@ -2393,28 +2409,34 @@ class AppState extends ChangeNotifier {
     var added = false;
     for (final f in files) {
       if (_trash.containsKey(f.id)) continue;
-      if (_photos.values.any((e) => e.id == f.id || e.pairedJpeg == f.path)) continue;
+      if (_photos.values.any((e) => e.id == f.id || (f.path != null && (e.path == f.path || e.pairedJpeg == f.path)))) continue;
       final stem = pairStem(f.name);
+      bool sameShot(Photo other) => _isWireless(other.id) && pairStem(other.name) == stem &&
+          (other.uri == null) == (f.uri == null) &&
+          (other.path == null || f.path == null || p.dirname(other.path!) == p.dirname(f.path!));
       if (isJpegName(f.name)) {
-        final raw = _photos.values.where((e) => _isWireless(e.id) && isRawName(e.name) && pairStem(e.name) == stem);
+        final raw = _photos.values.where((e) => sameShot(e) && isRawName(e.name) && e.pairedJpeg == null);
         if (raw.isNotEmpty) {
           final r = raw.first;
           r.pairedJpeg = f.path;
+          r.pairedJpegUri = f.uri;
           if (r.status != PhotoStatus.done) r.previewPath = f.path;
           added = true;
           continue;
         }
       }
       String? pair;
+      String? pairUri;
       if (isRawName(f.name)) {
-        final jpg =
-            _photos.values.where((e) => _isWireless(e.id) && isJpegName(e.name) && pairStem(e.name) == stem).toList();
+        final jpg = _photos.values.where((e) => sameShot(e) && isJpegName(e.name)).take(1).toList();
         for (final j in jpg) {
           pair = j.path;
+          pairUri = j.uri;
           _photos.remove(j.id);
         }
       }
-      final ph = Photo(id: f.id, name: f.name, addedMs: f.addedMs, path: f.path, pairedJpeg: pair, previewPath: pair);
+      final ph = Photo(id: f.id, name: f.name, addedMs: f.addedMs, path: f.path, uri: f.uri,
+          pairedJpeg: pair, pairedJpegUri: pairUri, previewPath: pair);
       if (frozen) _held.add(f.id);
       _photos[f.id] = _withDefaultBase(ph);
       added = true;

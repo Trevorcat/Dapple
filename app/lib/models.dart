@@ -59,6 +59,7 @@ class Photo {
     this.nearest,
     this.takenMs,
     this.pairedJpeg,
+    this.pairedJpegUri,
     this.liveSrc,
     this.liveStartMs,
     this.liveCoverMs,
@@ -73,7 +74,7 @@ class Photo {
   final int addedMs;
 
   /// content:// URI (MediaStore) when the file is not directly readable.
-  final String? uri;
+  String? uri;
 
   /// Real file path (imported copy, or MediaStore DATA path when readable).
   String? path;
@@ -123,6 +124,7 @@ class Photo {
 
   /// RAW+JPEG pair: the camera JPEG that arrived with this RAW (kept, never listed on its own).
   String? pairedJpeg;
+  String? pairedJpegUri;
 
   /// Motion Photo (kind == live) provenance, so it can be regenerated: source video (MediaStore URI, or a path),
   /// clip start / cover time in ms, mute flag, and the generator revision that wrote the still and clip
@@ -209,6 +211,7 @@ class Photo {
         'nearest': nearest,
         'takenMs': takenMs,
         'pairedJpeg': pairedJpeg,
+        if (pairedJpegUri != null) 'pairedJpegUri': pairedJpegUri,
         if (kind == PhotoKind.live) ...{'liveSrc': liveSrc, 'liveStartMs': liveStartMs, 'liveCoverMs': liveCoverMs, 'liveMute': liveMute, 'liveGen': liveGen, 'liveSource': liveSource, 'liveInfo': liveInfo},
         if (kind != PhotoKind.photo) ...{'kind': kind.name, 'badge': badge},
       };
@@ -237,6 +240,7 @@ class Photo {
         nearest: j['nearest'] as String?,
         takenMs: (j['takenMs'] as num?)?.toInt(),
         pairedJpeg: j['pairedJpeg'] as String?,
+        pairedJpegUri: j['pairedJpegUri'] as String?,
         liveSrc: j['liveSrc'] as String?,
         liveStartMs: (j['liveStartMs'] as num?)?.toInt(),
         liveCoverMs: (j['liveCoverMs'] as num?)?.toInt(),

@@ -40,7 +40,7 @@ class MainActivity : FlutterActivity() {
     private val extensions = listOf("arw", "raf", "dng", "jpg", "jpeg", "heic", "heif")
 
     // Only camera-ish locations (DCIM / Pictures) are ingested; chat apps and screenshots are skipped.
-    private val excluded = listOf("%/Screenshots/%", "%/WeiXin/%", "%/WeChat/%", "%/Tencent/%", "%/MicroMsg/%", "%/Download/%")
+    private val excluded = listOf("%/Screenshots/%", "%/WeiXin/%", "%/WeChat/%", "%/Tencent/%", "%/MicroMsg/%", "%/Download/%", "%/DCIM/Dapple/Originals/%")
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -252,9 +252,7 @@ class MainActivity : FlutterActivity() {
                         .putExtra("port", call.argument<Int>("port") ?: 2121)
                         .putExtra("user", call.argument<String>("user") ?: "dapple")
                         .putExtra("pass", call.argument<String>("pass") ?: "")
-                        .putExtra("root", ftpRoot().path)
                     try {
-                        ftpRoot().mkdirs()
                         startForegroundService(i)
                         result.success(true)
                     } catch (e: Exception) {
@@ -268,14 +266,20 @@ class MainActivity : FlutterActivity() {
                 "status" -> result.success(
                     mapOf(
                         "running" to FtpBus.running, "clients" to FtpBus.clients, "port" to FtpBus.port,
-                        "error" to FtpBus.lastError, "root" to ftpRoot().path, "addresses" to FtpBus.addresses(),
+                        "error" to FtpBus.lastError, "root" to originals.root.path, "addresses" to FtpBus.addresses(),
                     )
                 )
-                "listInbox" -> {
-                    val files = (ftpRoot().walkTopDown().filter { it.isFile && !it.name.startsWith(".") }.toList())
-                        .sortedBy { it.lastModified() }
-                        .map { mapOf("name" to it.name, "path" to it.path, "size" to it.length(), "modifiedMs" to it.lastModified()) }
-                    result.success(files)
+                "listInbox", "legacyFiles", "migrateLegacy" -> io.execute {
+                    try {
+                        val rows = when (call.method) {
+                            "migrateLegacy" -> originals.migrateLegacy(call.argument<List<String>>("paths").orEmpty())
+                            "legacyFiles" -> originals.legacyFiles().map { it.path }
+                            else -> originals.rows().map { it.map() } + originals.legacyFiles().map {
+                                mapOf("path" to it.path, "name" to it.name, "size" to it.length(), "modifiedMs" to it.lastModified())
+                            }
+                        }
+                        main.post { result.success(rows) }
+                    } catch (e: Exception) { main.post { result.error("originals", e.message, null) } }
                 }
                 else -> result.notImplemented()
             }
@@ -307,7 +311,7 @@ class MainActivity : FlutterActivity() {
         })
     }
 
-    private fun ftpRoot() = File(filesDir, "ftp_inbox")
+    private val originals by lazy { CameraOriginals(this) }
 
     private fun queryFiles(limit: Int, sinceSec: Long): List<Map<String, Any?>> {
         val base = MediaStore.Files.getContentUri("external")

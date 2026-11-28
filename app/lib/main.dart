@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -37,6 +38,9 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState s) {
     if (s == AppLifecycleState.resumed && state.ready) {
       state.refreshPermission().then((_) => state.scan());
+      if (Platform.isIOS) state.initFtp();
+    } else if (Platform.isIOS && s == AppLifecycleState.paused && state.ready) {
+      state.setFtpEnabled(false, persist: false);
     }
   }
 
