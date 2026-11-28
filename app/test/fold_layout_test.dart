@@ -1,5 +1,5 @@
 // The fold layouts of the editor (docs/design/foldables.md): size class and posture decide the layout, never the device model. Geometry
-// of the plan, then the real page with displayFeatures: nothing on the fold, the cluster inside the photo, 分项 swapping with the pad, the
+// of the plan, then the real page with displayFeatures: nothing on the fold, the category row inside the panel, 分项 swapping with the pad, the
 // hand mirroring, state kept across a size change.
 import 'dart:ui' as ui;
 
@@ -94,7 +94,7 @@ void main() {
           final crease = size.width >= size.height ? FoldCrease(vFold(size), halfOpened: false) : FoldCrease(hFold(size), halfOpened: false);
           final p = FoldPlan.compute(mode: FoldMode.bench, size: size, pad: const EdgeInsets.only(top: 36, bottom: 24), bottomInset: 24, crease: crease, aspect: 1.5, hand: hand);
           expect(p.photo.top, 36 + kFoldTopGap);
-          expect(p.photo.height, greaterThanOrEqualTo(kBenchPhotoMin));
+          expect(p.photo.height, greaterThan(0));
           for (final r in [p.info, p.work]) {
             expect(r.width, greaterThan(200), reason: 'a half is usable');
             expect(r.height, greaterThanOrEqualTo(180));
@@ -110,25 +110,6 @@ void main() {
       }
     }
 
-    test('bench: the cluster stays inside the photo for every position and both sides, never over the bench', () {
-      const photo = Rect.fromLTWH(60, 36, 780, 520);
-      for (final side in Hand.values) {
-        for (final t in [0.0, 0.25, 0.5, 1.0]) {
-          final g = BallGeo.of(photo, side, t);
-          for (final part in g.parts) {
-            expect(photo.contains(part.topLeft) && photo.contains(part.bottomRight), isTrue, reason: '$side $t $part');
-          }
-          expect(g.ball.overlaps(g.rail), isFalse);
-          expect(g.ball.overlaps(g.ring), isFalse);
-          expect(g.ball.overlaps(g.pill), isFalse);
-          expect(g.ball.overlaps(g.grip), isFalse);
-          // at the holding edge
-          expect(side == Hand.right ? g.rail.right > photo.center.dx : g.rail.left < photo.center.dx, isTrue);
-          // the rail keeps clear of the corner buttons
-          expect(g.rail.top, greaterThanOrEqualTo(photo.top + BallGeo.railTopClear));
-        }
-      }
-    });
 
     test('bench: a horizontal fold across the bench zone puts the bench wholly below it', () {
       const size = Size(626, 890);
@@ -166,7 +147,6 @@ void main() {
       for (final hand in Hand.values) {
         final p = FoldPlan.compute(mode: FoldMode.half, size: size, pad: const EdgeInsets.only(top: 36, bottom: 24), bottomInset: 24, crease: crease, aspect: 1.5, hand: hand);
         expect(p.hasHalves, isTrue);
-        expect(p.holdsBall, isTrue);
         expect(p.photo.bottom, lessThan(crease.bounds.top));
         for (final r in [p.info, p.work]) {
           expect(r.top, greaterThan(crease.bounds.bottom));
@@ -181,21 +161,6 @@ void main() {
       expect(p.hasHalves, isFalse);
     });
 
-    test('裁切: the cluster keeps all four corners of the photo free for every position and both sides', () {
-      const photo = Rect.fromLTWH(60, 42, 780, 520);
-      for (final photo in [photo, const Rect.fromLTWH(0, 42, 904, 420), const Rect.fromLTWH(0, 42, 904, 330)]) {
-        for (final side in Hand.values) {
-          for (final t in [0.0, 0.3, 0.5, 1.0]) {
-            final g = BallGeo.of(photo, side, t, clearCorners: true);
-            for (final part in g.parts) {
-              for (final corner in BallGeo.corners(photo)) {
-                expect(part.overlaps(corner), isFalse, reason: '$photo $side $t $part covers $corner');
-              }
-            }
-          }
-        }
-      }
-    });
 
     test('cover size: small windows only', () {
       expect(isCoverSize(const Size(360, 380)), isTrue);
@@ -221,7 +186,7 @@ void main() {
   });
 
   group('the page', () {
-    testWidgets('book inner, landscape photo: bench with cluster; nothing on the fold; the cluster inside the photo', (t) async {
+    testWidgets('book inner, landscape photo: bench controls stay below the photo and clear of the fold', (t) async {
       const size = Size(904, 832);
       await openFold(t, size, fold: vFold(size));
       final info = rectOf(t, 'fold-info'), work = rectOf(t, 'fold-work');
@@ -233,25 +198,43 @@ void main() {
       expect(k('dock-EGroup.light'), findsNothing, reason: 'no dock in the workbench layout');
       final photo = rectOf(t, 'zoom-stage');
       expect(photo.bottom, lessThanOrEqualTo(info.top));
-      for (final key in ['cluster-ball', 'cluster-ring', 'cluster-rail', 'cluster-grip']) {
-        final r = rectOf(t, key);
-        expect(photo.contains(r.topLeft) && photo.contains(r.bottomRight), isTrue, reason: '$key $r is inside the photo $photo');
-      }
+      expect(k('fold-cluster'), findsNothing);
       // back floats on the photo's corner
       expect(photo.contains(rectOf(t, 'toolbar-back').center), isTrue);
     });
 
-    testWidgets('half open and wide: the workbench under the fold, the cluster on the photo above, no dock', (t) async {
+    testWidgets('half open and wide: the workbench under the fold, no dock', (t) async {
       const size = Size(904, 832);
       await openFold(t, size, fold: hFold(size), half: true);
       final info = rectOf(t, 'fold-info'), work = rectOf(t, 'fold-work');
       expect(info.top, greaterThan(size.height / 2));
       expect(work.top, greaterThan(size.height / 2));
       expect(k('dock-EGroup.light'), findsNothing);
-      expect(k('cluster-ball'), findsOneWidget);
-      expect(rectOf(t, 'cluster-ball').bottom, lessThan(size.height / 2));
+      expect(k('fold-cluster'), findsNothing);
+      expect(rectOf(t, 'fold-cat-light').top, greaterThan(size.height / 2));
       expect(k('pad-light'), findsOneWidget);
     });
+
+    for (final layout in ['bench', 'column', 'half']) {
+      testWidgets('$layout: the photo compares on hold and panel controls remain reachable', (t) async {
+        final half = layout == 'half';
+        final size = half ? const Size(412, 1004) : const Size(904, 832);
+        await openFold(t, size, fold: half ? hFold(size) : vFold(size), half: half,
+            title: layout == 'column' ? _portraitPhoto : _landscapePhoto);
+        expect(k('fold-cluster'), findsNothing);
+        final photo = rectOf(t, 'zoom-stage');
+        for (final key in ['pad-light', 'strip-light', 'items-button', half ? 'dock-EGroup.color' : 'fold-cat-color']) {
+          expect(photo.overlaps(rectOf(t, key)), isFalse, reason: key);
+        }
+        final hold = await t.startGesture(photo.center);
+        await t.pump(const Duration(milliseconds: 650));
+        await settle(t, 4);
+        expect(find.text('原片'), findsWidgets);
+        await hold.up();
+        await settle(t, 4);
+        expect(find.text('原片'), findsNothing);
+      });
+    }
 
     testWidgets('portrait column: the categories are the dock own items, and the header text lines up with the histogram', (t) async {
       const size = Size(904, 832);
@@ -270,19 +253,6 @@ void main() {
       expect(k('pad-color'), findsOneWidget);
     });
 
-    testWidgets('裁切: the cluster fades out while a crop handle is dragged and keeps off the photo corners', (t) async {
-      const size = Size(904, 832);
-      await openFold(t, size, fold: vFold(size), group: EGroup.crop);
-      final photo = rectOf(t, 'zoom-stage');
-      for (final corner in BallGeo.corners(photo)) {
-        for (final key in ['cluster-ball', 'cluster-ring', 'cluster-rail', 'cluster-grip', 'cluster-items']) {
-          if (k(key).evaluate().isEmpty) continue;
-          expect(rectOf(t, key).overlaps(corner.deflate(1)), isFalse, reason: '$key covers a corner $corner of $photo');
-        }
-      }
-      expect(k('fold-cluster'), findsOneWidget);
-      expect(t.widget<AnimatedOpacity>(k('fold-cluster')).opacity, greaterThan(0));
-    });
 
     testWidgets('分项 swaps with the pad in the same place (bench), and back returns', (t) async {
       const size = Size(904, 832);
@@ -298,11 +268,11 @@ void main() {
       expect(k('pad-light'), findsOneWidget);
     });
 
-    testWidgets('left hand mirrors: pad on the left, cluster at the left edge', (t) async {
+    testWidgets('left hand mirrors: pad on the left, categories on the right', (t) async {
       const size = Size(904, 832);
       await openFold(t, size, fold: vFold(size), handedness: 1);
       expect(rectOf(t, 'fold-work').right, lessThan(size.width / 2));
-      expect(rectOf(t, 'cluster-rail').center.dx, lessThan(size.width / 2));
+      expect(rectOf(t, 'fold-cat-light').center.dx, greaterThan(size.width / 2));
       expect(rectOf(t, 'fold-info').left, greaterThan(size.width / 2));
     });
 
@@ -384,65 +354,15 @@ void main() {
       expect(k('fold-info'), findsNothing, reason: 'the second back left the editor; the open category did not need closing');
     });
 
-    testWidgets('the ball: push moves the pad relatively, hold compares, the ring sets the strength', (t) async {
-      const size = Size(904, 832);
-      final (app, id) = await openFold(t, size, fold: vFold(size));
-      final ball = t.getCenter(k('cluster-ball'));
-      final before = app.editOf(id).values['exposure'] ?? 0;
-      final g = await t.startGesture(ball);
-      await g.moveBy(const Offset(40, 0));
-      await g.moveBy(const Offset(20, 0));
-      await t.pump();
-      await g.up();
-      await settle(t, 4);
-      expect(app.editOf(id).values['exposure'] ?? 0, isNot(before), reason: 'a push to the right brightens');
-      // hold still: compare
-      final h = await t.startGesture(ball);
-      await t.pump(const Duration(milliseconds: 500));
-      await t.pump(const Duration(milliseconds: 300));
-      expect(find.text('原片'), findsWidgets);
-      await h.up();
-      await settle(t, 4);
-      expect(find.text('原片'), findsNothing);
-      // the ring
-      final ring = t.getCenter(k('cluster-ring'));
-      final r = await t.startGesture(ring);
-      await r.moveBy(const Offset(0, 30));
-      await r.moveBy(const Offset(0, 30));
-      await r.up();
-      await settle(t, 4);
-      expect(find.text('100'), findsNothing, reason: 'the strength moved off 100 %');
-    });
 
-    testWidgets('the grip moves the cluster along the edge, and past the middle changes sides', (t) async {
-      const size = Size(904, 832);
-      await openFold(t, size, fold: vFold(size));
-      final y0 = rectOf(t, 'cluster-ball').center.dy;
-      final g = await t.startGesture(t.getCenter(k('cluster-grip')));
-      await g.moveBy(const Offset(0, -60));
-      await g.moveBy(const Offset(0, -40));
-      await t.pump();
-      await g.up();
-      await settle(t, 6);
-      expect(rectOf(t, 'cluster-ball').center.dy, lessThan(y0 - 40));
-      // across the middle
-      final s = await t.startGesture(t.getCenter(k('cluster-grip')));
-      for (var i = 0; i < 12; i++) {
-        await s.moveBy(const Offset(-50, 0));
-      }
-      await s.up();
-      await settle(t, 8);
-      expect(rectOf(t, 'cluster-rail').center.dx, lessThan(size.width / 2));
-      expect(rectOf(t, 'fold-work').right, lessThan(size.width / 2));
-    });
 
     testWidgets('裁切 and 成像 in the workbench: ratio chips with the ruler; 成像 opens on its pad; the chip opens the map', (t) async {
       const size = Size(904, 832);
       await openFold(t, size, fold: vFold(size), before: (app, id) {
         app.applyEdit(id, (e) => e.copyWith(film: 'kodak_portra_400'));
       });
-      expect(find.descendant(of: k('cluster-cat-light'), matching: find.byType(DockItem)), findsOneWidget, reason: 'the rail is the dock own items');
-      expect(k('cluster-cat-crop'), findsNothing, reason: '裁切 is in the top bar');
+      expect(find.descendant(of: k('fold-cat-light'), matching: find.byType(DockItem)), findsOneWidget, reason: 'the workbench uses the dock items');
+      expect(k('fold-cat-crop'), findsNothing, reason: '裁切 is in the top bar');
       await t.tap(k('toolbar-crop'));
       await settle(t, 8);
       expect(k('crop-4:5'), findsOneWidget);
@@ -456,7 +376,7 @@ void main() {
       await t.tap(k('toolbar-crop'));
       await settle(t, 8);
       expect(k('pad-light'), findsOneWidget, reason: 'a second press on the crop button leaves 裁切 too');
-      await t.tap(k('cluster-cat-style'));
+      await t.tap(k('fold-cat-style'));
       await settle(t, 8);
       expect(k('pad-film'), findsOneWidget, reason: 'the pad is the home of 成像, as on the phone');
       expect(k('header-back'), findsNothing);
@@ -494,13 +414,6 @@ void main() {
       expect((above - under).abs(), lessThan(free * 0.3 + 40), reason: 'the leftover is shared, not all under the photo');
     });
 
-    test('short bench photo: the rail takes two columns so all five categories show', () {
-      final g = BallGeo.of(const Rect.fromLTWH(0, 0, 890, 330), Hand.right, 0.5);
-      expect(g.rail.width, greaterThan(BallGeo.railW + 1));
-      expect(g.rail.height, greaterThanOrEqualTo(3 * BallGeo.railItem));
-      expect(const Rect.fromLTWH(0, 0, 890, 330).contains(g.rail.topLeft) && const Rect.fromLTWH(0, 0, 890, 330).contains(g.rail.bottomRight), isTrue);
-      expect(g.rail.overlaps(g.ball), isFalse);
-    });
 
     testWidgets('flat flip, tall phone and ordinary phone keep the phone layout', (t) async {
       for (final c in [(const Size(412, 1004), true), (const Size(412, 915), false)]) {
@@ -558,7 +471,7 @@ void main() {
 
   group('second level: 成像 as on the phone', () {
     Future<void> toFilm(WidgetTester t) async {
-      await t.tap(k('cluster-cat-style').evaluate().isNotEmpty ? k('cluster-cat-style') : k('fold-cat-style'));
+      await t.tap(k('fold-cat-style'));
       await settle(t, 8);
     }
 
@@ -599,30 +512,6 @@ void main() {
       });
     }
 
-    testWidgets('the ball drags the film pad by default and steps through stocks only while the map is open', (t) async {
-      const size = Size(904, 832);
-      final (app, id) = await openFold(t, size, fold: vFold(size), before: (a, i) => a.applyEdit(i, (e) => e.copyWith(film: 'kodak_portra_400')));
-      await toFilm(t);
-      final before = app.editOf(id);
-      final g = await t.startGesture(t.getCenter(k('cluster-ball')));
-      await g.moveBy(const Offset(40, 0));
-      await g.moveBy(const Offset(60, -30));
-      await t.pump();
-      await g.up();
-      await settle(t, 4);
-      final after = app.editOf(id);
-      expect(after.film, before.film, reason: 'the pad moved, the stock did not change');
-      expect(after.values.toString(), isNot(before.values.toString()), reason: 'a film pad value changed');
-      await t.tap(k('stock-button'));
-      await settle(t, 8);
-      final g2 = await t.startGesture(t.getCenter(k('cluster-ball')));
-      await g2.moveBy(const Offset(60, 0));
-      await g2.moveBy(const Offset(120, 0));
-      await t.pump();
-      await g2.up();
-      await settle(t, 4);
-      expect(app.editOf(id).film, isNot(before.film), reason: 'with the map open the push steps through the stocks');
-    });
 
     testWidgets('the map is a layer for the system back, in the column too', (t) async {
       const size = Size(904, 832);

@@ -15,13 +15,6 @@ import 'local_panel.dart' show LocalHeader, LocalToolStrip, localToolsShown, too
 import 'pad_dock.dart' show DockItem, padDockH, padDockOrder;
 import 'pad_panel.dart';
 
-/// Selects the category [g] in a fold layout: the controls are always open there, so a second tap on the selected one changes nothing.
-/// 成像 opens on its pad like on the phone; the film map is a layer the stock chip opens.
-void foldSelect(EditorController ctl, EGroup g) {
-  if (ctl.wm.focused?.group != g) ctl.showCategory(g);
-  foldSync(ctl);
-}
-
 /// A fold layout always has a category open (the first one when nothing is).
 void foldSync(EditorController ctl) {
   if (ctl.wm.focused == null) ctl.showCategory(EGroup.light);
@@ -99,7 +92,7 @@ class _HistPainter extends CustomPainter {
 }
 
 /// The five categories as the dock's own items (icon over word, [DockItem]) in one row, for the column: the same item as the phone's
-/// dock and the cluster's rail, a tap behaves as on the phone; only the press-and-hold popup is left out (it has no place to rise from
+/// dock and the workbench's category row, a tap behaves as on the phone; only the press-and-hold popup is left out (it has no place to rise from
 /// here: the pad is on the card).
 class FoldCatGrid extends StatelessWidget {
   const FoldCatGrid({super.key, required this.ctl});
@@ -146,7 +139,7 @@ class FoldInfo extends StatelessWidget {
           final headerH = PanelHeader.heightOf(textScale: textScale, side: true, subTappable: true, lines: lines);
           final room = cons.maxHeight - headerH - Sp.s;
           if (headerOnly) return Padding(padding: const EdgeInsets.only(top: Sp.s), child: header);
-          if (room - Sp.s < 56) return SingleChildScrollView(physics: const ClampingScrollPhysics(), child: Padding(padding: const EdgeInsets.only(top: Sp.s), child: header));
+          if (room < Sp.m + Sp.xs + 24) return SingleChildScrollView(physics: const ClampingScrollPhysics(), child: Padding(padding: const EdgeInsets.only(top: Sp.s), child: header));
           return Column(children: [
             Expanded(child: Padding(padding: const EdgeInsets.fromLTRB(Sp.l, Sp.m, Sp.l, 0), child: HistogramCard(ctl: ctl))),
             const SizedBox(height: Sp.xs),
@@ -194,7 +187,10 @@ class FoldBench extends StatelessWidget {
         // both cards keep the full height of the bench in every category (a card shrunk to its title row would leave a blank strip under it)
         final info = plan.info;
         return Stack(children: [
-          card(const ValueKey('fold-info'), info, FoldInfo(ctl: ctl, textScale: textScale, linesWidth: plan.info.width - 2 * Sp.l)),
+          card(const ValueKey('fold-info'), info, Column(children: [
+            FoldCatGrid(ctl: ctl),
+            Expanded(child: FoldInfo(ctl: ctl, textScale: textScale, linesWidth: plan.info.width - 2 * Sp.l)),
+          ])),
           card(const ValueKey('fold-work'), plan.work, FoldWork(ctl: ctl)),
         ]);
       },
@@ -217,7 +213,7 @@ class FoldColumn extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.c;
     final r = plan.controls;
-    // the same gesture as the cluster's grip: drag the column's top handle toward the other side to move it there
+    // drag the column's top handle toward the other side to move it there
     Widget withHandle(Widget child) {
       var dx = 0.0;
       return Stack(children: [

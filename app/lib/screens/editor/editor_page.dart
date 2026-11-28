@@ -28,7 +28,6 @@ import '../../widgets/controls.dart';
 import '../../widgets/icons.dart';
 import '../../widgets/photo_art.dart';
 import '../publish/publish_page.dart';
-import 'fold_cluster.dart';
 import 'fold_panels.dart';
 import 'pad_dock.dart';
 import 'pad_panel.dart';
@@ -99,13 +98,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
   late final SpringValue _t = SpringValue(this, initial: 1);
   double _lastAspect = 0;
 
-  /// The fold layout of this build (docs/design/foldables.md), the fold the window reports, the cluster's place along the holding edge.
   FoldPlan _plan = FoldPlan.none;
-  final ValueNotifier<double> _ballT = ValueNotifier(0.5);
-
-  /// True while a crop handle is being dragged: the one-thumb cluster fades out so it never covers the handles (the crop frame's drag
-  /// sets it; the photo's own crop today is the ratio chips and the ruler, which have no handles).
-  final ValueNotifier<bool> _cropHandleDrag = ValueNotifier(false);
   bool _lastPortrait = false, _lastPortraitKnown = false;
   bool menuOpen = false;
 
@@ -182,8 +175,6 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
     zoom.dispose();
     _t.dispose();
     _geoRev.dispose();
-    _ballT.dispose();
-    _cropHandleDrag.dispose();
     _panelRect.dispose();
     ctl.dispose();
     wm.dispose();
@@ -422,7 +413,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
         collapsed: w.collapsed);
   }
 
-  /// The fold layouts: the photo region from the plan (the workbench, the column and the cluster are their own widgets); below the fold the
+  /// The fold layouts: the photo region from the plan (the workbench and the column are their own widgets); below the fold the
   /// ordinary panel and dock are laid into the area under it.
   _PanelGeo _foldGeo(FoldPlan p) {
     final e = _env!;
@@ -445,18 +436,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
     return _PanelGeo(region: region, panel: panel, dock: dock, place: PanelPlace.bottom, open: w != null, group: w?.group, collapsed: false);
   }
 
-  /// The grip moved the cluster by [dy] along the edge.
-  void _slideCluster(double dy) {
-    final pr = _photoRect();
-    if (pr.isEmpty) return;
-    final (lo, hi) = BallGeo.range(pr);
-    if (hi > lo) _ballT.value = (_ballT.value + dy / (hi - lo)).clamp(0.0, 1.0);
-  }
-
-  /// The grip was let go at [gx]: past the middle of the photo the cluster changes sides.
-  void _dropCluster(double gx) => _setHand(gx < _photoRect().center.dx ? Hand.left : Hand.right);
-
-  /// A hand side chosen by hand (the grip past the middle, the column's button): kept for the session and the next editor; the passive
+  /// A hand side chosen by hand (the column handle): kept for the session and the next editor; the passive
   /// inference stops moving it.
   void _setHand(Hand side) {
     ctl.handPinned = true;
@@ -753,16 +733,6 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
       // the workbench under a landscape photo, the column beside a portrait one
       if (fp.mode == FoldMode.bench || fp.hasHalves) FoldBench(ctl: ctl, plan: fp, textScale: textScale),
       if (fp.mode == FoldMode.column) FoldColumn(ctl: ctl, plan: fp, textScale: textScale, hand: wm.side, onSwap: () => _setHand(otherHand(wm.side))),
-      // the one-thumb cluster: over the photo only
-      if (fp.holdsBall)
-        AnimatedBuilder(
-          animation: Listenable.merge([_t, _ballT, wm]),
-          builder: (context, _) {
-            final pr = _photoRect();
-            if (pr.isEmpty) return const SizedBox.shrink();
-            return Positioned.fill(child: FoldCluster(ctl: ctl, geo: BallGeo.of(pr, wm.side, _ballT.value, clearCorners: wm.focused?.group == EGroup.crop, itemH: padDockH(textScale)), onSlide: _slideCluster, onDrop: _dropCluster, hidden: _cropHandleDrag));
-          },
-        ),
       // 2 readout: counters and the original pill; for a 2D value driven by the photo, the live readout too
       ListenableBuilder(
         listenable: ctl.readout,

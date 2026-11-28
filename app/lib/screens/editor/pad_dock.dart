@@ -1,5 +1,5 @@
 // The category dock (guidelines 15.2.2): five items, 光线 颜色 成像 质地 局部, each a static line icon over its word. The same item
-// ([DockItem]) stands in every layout: the phone's dock, the fold column's row and the one-thumb cluster's rail. A category changed from
+// ([DockItem]) stands in every layout: the phone's dock, the fold column and workbench rows. A category changed from
 // its default carries a small accent dot at the icon's corner; 局部 shows its number of areas there instead. Nothing on the item moves
 // while a value is dragged. A tap opens the panel; on the phone's dock a press-and-hold (or starting to drag on the item) pops the pad
 // up above the dock and the drag moves the value relative to where it started; releasing closes the popup. 裁切 is not a category:
@@ -22,7 +22,7 @@ import 'pad_widgets.dart';
 /// The dock's categories, in order.
 const List<EGroup> padDockOrder = [EGroup.light, EGroup.color, EGroup.style, EGroup.effects, EGroup.local];
 
-/// The word of a category (裁切 included: the cluster's ball names the open tool).
+/// The word of a category.
 String dockLabel(EGroup g) => g == EGroup.crop ? '裁切' : (g == EGroup.local ? '局部' : PadCatX.ofGroup(g)!.label);
 
 /// The icon of a dock category (guidelines 8): sun, drop, three circles, a square of grain from fine to coarse, a frame with one part
@@ -82,12 +82,9 @@ String? dockDimReason(EditorController ctl, EGroup g) {
 }
 
 class DockItem extends StatefulWidget {
-  const DockItem({super.key, required this.ctl, required this.group, this.holdToAdjust = true, this.onTap});
+  const DockItem({super.key, required this.ctl, required this.group, this.holdToAdjust = true});
   final EditorController ctl;
   final EGroup group;
-
-  /// Called on every touch that ends as a tap, before the category opens (the cluster wakes up on it).
-  final VoidCallback? onTap;
 
   /// False where the hold popup has no place to rise from (the fold layouts' column): a tap still opens the category.
   final bool holdToAdjust;
@@ -150,7 +147,6 @@ class _DockItemState extends State<DockItem> {
     if (wasHolding) {
       ctl.holdEnd();
     } else if (!cancelled) {
-      widget.onTap?.call();
       final why = dockDimReason(ctl, widget.group);
       ctl.openCategory(widget.group);
       // after the switch: a tab change clears the previous page's toast
