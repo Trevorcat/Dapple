@@ -399,72 +399,6 @@ Result<std::shared_ptr<SourceImage>> materializeWorking(const FrameJob& job, int
   return image;
 }
 
-// Two-level bounded area reduction for the HDR field: canonical -> working
-// (g1) -> min(working,512) (g2), without materializing the whole working
-// image. g2's rows are produced from a sliding source band; each needed g1
-// row is computed once and cached for the g2 row that consumes it.
-Result<std::shared_ptr<SourceImage>> materializeHdrProxy(const FrameJob& job, int width, int height) {
-  if (!job.store || width <= 0 || height <= 0) return fail("HDR proxy has no canonical source");
-  const auto g1 = ::dapple::resize::geom(job.store->width(), job.store->height(), std::max(width, height));
-  if (g1.dw != width || g1.dh != height) return fail("HDR working geometry mismatch");
-  const auto g2 = ::dapple::resize::geom(width, height, 512);
-  auto image = std::make_shared<SourceImage>();
-  image->meta = job.tableGuide ? job.tableGuide->meta : ShotMetadata{};
-  image->sceneReferred = job.store->sceneReferred();
-  image->linear = ImageF(g2.dw, g2.dh);
-  std::map<int, ImageF> workingRows;
-  ImageF band;
-  int bandFirst = 0, bandLast = 0;
-  std::string failure;
-  auto ensureRow = [&](int workingRow) -> const float* {
-    if (auto found = workingRows.find(workingRow); found != workingRows.end()) return found->second.row(0);
-    int first = 0, last = 0;
-    ::dapple::resize::rowSpan(g1, workingRow, first, last);
-    if (first < bandFirst || last > bandLast) {
-      bandFirst = first;
-      bandLast = std::min(job.store->height(), std::max(last, first + 64));
-      auto rows = job.store->readRows(bandFirst, bandLast - bandFirst);
-      if (!rows) { failure = rows.error().message; return nullptr; }
-      band = std::move(*rows);
-    }
-    ImageF row(1, width);
-    if (g1.copy) {
-      std::copy_n(band.row(workingRow - bandFirst), std::size_t(width) * 3, row.row(0));
-    } else {
-      ::dapple::resize::row(g1, workingRow, [&](int sourceRow) { return band.row(sourceRow - bandFirst); }, row.row(0));
-    }
-    auto [it, inserted] = workingRows.emplace(workingRow, std::move(row));
-    return it->second.row(0);
-  };
-  std::size_t peakCachedRows = 0;
-  for (int y = 0; y < g2.dh; ++y) {
-    int first = 0, last = 0;
-    ::dapple::resize::rowSpan(g2, y, first, last);
-    for (int r = first; r < last; ++r)
-      if (!ensureRow(r)) return fail(failure.empty() ? "HDR proxy working row unavailable" : failure);
-    if (g2.copy) {
-      std::copy_n(ensureRow(y), std::size_t(g2.dw) * 3, image->linear.row(y));
-    } else {
-      ::dapple::resize::row(g2, y, [&](int r) { return ensureRow(r); }, image->linear.row(y));
-    }
-    // Retain only rows overlapping the next output row's footprint. This is
-    // the bounded-row cache: never the whole working image.
-    int nextFirst = first;
-    if (y + 1 < g2.dh) {
-      int nextLast = last;
-      ::dapple::resize::rowSpan(g2, y + 1, nextFirst, nextLast);
-    } else {
-      nextFirst = last;
-    }
-    for (auto it = workingRows.begin(); it != workingRows.end() && it->first < nextFirst;)
-      it = workingRows.erase(it);
-    peakCachedRows = std::max(peakCachedRows, workingRows.size());
-    if (workingRows.size() > 64)
-      return fail("HDR proxy working row cache exceeded its local bound");
-  }
-  (void)peakCachedRows;
-  return image;
-}
 }  // namespace
 
 std::pair<int,int> FrameJob::workingExtent() const {
@@ -686,24 +620,27 @@ bool EngineSession::renderFrame(FrameJob& job, FrameResult& out) {
   // Single-image HDR reads a bounded field. Preserve the sampling chain: when
   // the working image is smaller than the canonical store, the field comes
   // from store -> working -> min(working, 512), never from a fresh store->512
-  // resample that bypasses working.
+  // resample that bypasses working. SourceStore owns both implementations; the
+  // engine only chooses the host boundary, never a device capability branch.
   if (job.params.hdr!=0 && !savedHdrProxy) {  // an explicit caller proxy always wins
-    const int nativeEdge=std::max(job.store?job.store->width():frameW,job.store?job.store->height():frameH);
     const int workingEdge=std::max(frameW,frameH);
+    const int guideEdge=std::max(1,std::min(512,workingEdge));
     if (job.hostWorking) {
       auto proxy=std::make_shared<SourceImage>();
       proxy->meta=job.hostWorking->meta;
       proxy->sceneReferred=job.hostWorking->sceneReferred;
       proxy->linear=workingEdge<=512 ? job.hostWorking->linear : resizeToLongEdge(job.hostWorking->linear,512);
       job.ownedHdrProxy=std::move(proxy);
-    } else if (workingEdge<nativeEdge && workingEdge>512) {
-      // strict two-level area chain, bounded rows only
-      auto proxy=materializeHdrProxy(job,frameW,frameH);
+    } else if (job.store) {
+      // strict two-level area chain; the device store keeps both passes on the GPU.
+      // The proxy is read-only here: an existing cache/guide may be shared, so its
+      // metadata stays owned by the source. HDR binding takes the source metadata
+      // from the actual host/table guide, not from proxy->meta.
+      auto proxy=job.store->guideFromWorking(workingEdge,guideEdge);
       if(!proxy){out.error=proxy.error().message;return false;}
       job.ownedHdrProxy=std::move(*proxy);
     } else {
-      const int edge=std::max(1,std::min(512,workingEdge));
-      auto proxy=frameGuide(job,edge);
+      auto proxy=frameGuide(job,guideEdge);
       if(!proxy){out.error=proxy.error().message;return false;}
       job.ownedHdrProxy=std::move(*proxy);
     }

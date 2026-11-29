@@ -12,6 +12,7 @@
 #include "capi/session.h"
 #include "parity.h"
 #include "decoders/raw_preparation.h"
+#include "src/image/resize_rows.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -70,6 +71,18 @@ struct Frame {
     engine::FrameJob job{params, point, guide, &guide, camera, nullptr, {}, {}, {}};
     job.store=&store;job.hostWorking=nullptr;job.tableGuide=&guide;
     job.workingWidth=store.width();job.workingHeight=store.height();
+    job.request.bakeSize = 33; job.fastOptions.spatial = SpatialQuality::Off;
+    return session.renderFrame(job, result);
+  }
+  bool renderHdr(engine::SourceStore& store, const SourceImage& guide, engine::FrameResult& result,
+                 int workW = 64, int workH = 64, bool cpuOnly = false) {
+    EditParams params; params.hdr = 50;
+    const auto& camera = cameras.resolve("", "");
+    auto point = engine::point::resolve(params, camera, nullptr);
+    engine::point::setToneProxy(point, &guide);
+    engine::FrameJob job{params, point, guide, &guide, camera, nullptr, {}, {}, {}};
+    job.store=&store;job.hostWorking=nullptr;job.tableGuide=&guide;
+    job.workingWidth=workW;job.workingHeight=workH;job.cpuOnly=cpuOnly;
     job.request.bakeSize = 33; job.fastOptions.spatial = SpatialQuality::Off;
     return session.renderFrame(job, result);
   }
@@ -178,6 +191,7 @@ void contractTests(const std::shared_ptr<eg::Context>& context) {
   auto stale = std::make_shared<engine::DeviceImageLease>(*lease); ++stale->epoch;
   eg::DeviceSourceStore staleStore(stale, {}); Frame frame(context); engine::FrameResult staleResult;
   check(!frame.render(staleStore, **guide, staleResult) && !staleResult.error.empty(), "stale lease without recoverable backing fails inside the frame executor");
+  check(!staleStore.guideFromWorking(64, 32), "stale lease cannot produce a two-level guide");
   eg::ContextOptions options; options.selfTest = false; options.device.allowSoftware = true;
   std::string foreignError; auto foreignContext = eg::Context::create(options, foreignError);
   check(bool(foreignContext), "independent explicit test Context for foreign ownership rejection");
@@ -185,6 +199,7 @@ void contractTests(const std::shared_ptr<eg::Context>& context) {
     auto foreign = std::make_shared<engine::DeviceImageLease>(*lease); foreign->context = foreignContext; foreign->epoch = foreignContext->epoch();
     eg::DeviceSourceStore foreignStore(foreign, {}); Frame receiver(context); engine::FrameResult result;
     check(!receiver.render(foreignStore, **guide, result) && !result.error.empty(), "foreign Context lease without a valid source binding is rejected");
+    check(!foreignStore.guideFromWorking(64, 32), "foreign Context lease cannot produce a two-level guide");
   }
   for (auto status : {engine::Status::Unsupported, engine::Status::Cancelled, engine::Status::OutOfMemory}) {
     Frame injected(context); FailureExecutor failure(context->caps(), status); injected.session.useGpuExecutor(&failure, false);
@@ -304,6 +319,152 @@ void genericReadiness(const std::shared_ptr<eg::Context>& context){
   dapple_free_image(&before);dapple_free_image(&repeatBefore);dapple_free_image(&after);
 }
 
+void twoLevelGuideTests(const std::shared_ptr<eg::Context>& context) {
+  // Non-integer, non-power-of-two two-level geometry: 4093 -> 1729 -> 512.
+  constexpr int W = 4093, H = 1024, WORK = 1729, GUIDE = 512;
+  SourceImage host; host.sceneReferred = true; host.linear = ImageF(W, H);
+  for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) {
+    float v = 0.05f + 0.9f * float((x * 7 + y * 13) % 1024) / 1023.f;
+    if (((x / 97) + (y / 53)) % 11 == 0) v = 8.f;            // highlight
+    if (((x / 61) + (y / 37)) % 13 == 0) v = -0.5f;          // negative
+    if (((x / 211) + (y / 89)) % 7 == 0) v *= 0.02f;         // large dynamic range
+    for (int c = 0; c < 3; ++c) host.linear.row(y)[x * 3 + c] = v * float(c + 1) / 3.f;
+  }
+  engine::MemorySourceStore cpuStore(host);
+  auto cpu = cpuStore.guideFromWorking(WORK, GUIDE);
+  check(bool(cpu), "default two-level guide produced");
+  if (!cpu) return;
+  const auto cpuReference = resizeToLongEdge(resizeToLongEdge(host.linear, WORK), GUIDE);
+  check((*cpu)->linear.width == cpuReference.width && (*cpu)->linear.height == cpuReference.height,
+        "default guide dimensions follow two-level area geometry");
+  double cpuRefError = 0;
+  for (std::size_t i = 0; i < cpuReference.data.size(); ++i)
+    cpuRefError = std::max(cpuRefError, std::abs(double(cpuReference.data[i]) - (*cpu)->linear.data[i]));
+  check(cpuRefError <= 1e-6, "default guide matches the original two-level CPU area reference");
+  std::printf("TWO_LEVEL_GUIDE cpu %dx%d -> %dx%d refError=%.12g\n", W, H, (*cpu)->linear.width,
+              (*cpu)->linear.height, cpuRefError);
+
+  auto transfers = std::make_shared<engine::SourceTransfers>();
+  auto uploaded = eg::merge::upload(context, host.linear, true, transfers);
+  check(bool(uploaded), "two-level guide device fixture upload"); if (!uploaded) return;
+  eg::DeviceSourceStore store(*uploaded, ShotMetadata{}, {}, engine::SourceRange{});
+  const auto initialUploads = transfers->sourceUploads.load();
+  auto gpu = store.guideFromWorking(WORK, GUIDE);
+  check(bool(gpu), "device two-level guide produced");
+  if (!gpu) return;
+  check((*gpu)->linear.width == cpuReference.width && (*gpu)->linear.height == cpuReference.height,
+        "device guide preserves the two-level area geometry");
+  double maxAbs = 0; double sum = 0;
+  for (std::size_t i = 0; i < cpuReference.data.size(); ++i) {
+    const double d = std::abs(double(cpuReference.data[i]) - (*gpu)->linear.data[i]);
+    maxAbs = std::max(maxAbs, d); sum += d;
+  }
+  const double mean = cpuReference.data.empty() ? 0 : sum / cpuReference.data.size();
+  const auto finalBytes = std::uint64_t((*gpu)->linear.width) * (*gpu)->linear.height * 16;
+  check(transfers->guideReadbacks == 1, "device two-level guide reads back exactly once");
+  check(transfers->guideReadbackBytes == finalBytes, "device guide readback is bounded to the final guide extent");
+  check(transfers->sourceReadbacks == 0 && transfers->hostWindowReads == 0 && transfers->hostMaterializations == 0,
+        "device two-level guide never reads rows/full RGB");
+  check(transfers->sourceUploads == initialUploads, "device two-level guide does not re-upload the source");
+  check(maxAbs <= 2e-3, "device two-level guide matches the CPU area reference within FP32 two-pass tolerance");
+  std::printf("TWO_LEVEL_GUIDE gpu maxAbs=%.12g mean=%.12g guideReadbacks=%llu guideBytes=%llu uploads=%llu\n",
+              maxAbs, mean, (unsigned long long)transfers->guideReadbacks.load(),
+              (unsigned long long)transfers->guideReadbackBytes.load(),
+              (unsigned long long)transfers->sourceUploads.load());
+  // Same-size second level: working 512 -> guide 512 is the identity, so only the first
+  // reduction is needed and still only one bounded readback happens.
+  auto same = store.guideFromWorking(512, 512);
+  check(bool(same), "same-size two-level guide borrowed without a second reduction");
+  if (same) {
+    check((*same)->linear.width == 512 && (*same)->linear.height == 128,
+          "same-size guide keeps the working area geometry");
+    check(transfers->guideReadbacks == 2, "same-size guide still reads back only the final guide");
+  }
+  // Known-budget-limited source: the same query must still return the correct guide via the
+  // bounded banded preparation, and the band transfers must be visible rather than hidden.
+  environment("DAPPLE_EXPORT_BUDGET_MB", "1");
+  const auto guideReadsBefore = transfers->guideReadbacks.load();
+  const auto archiveReadsBefore = transfers->archiveReadbacks.load();
+  auto limited = store.guideFromWorking(1729, 512);
+  environment("DAPPLE_EXPORT_BUDGET_MB", "");
+  check(bool(limited), "budget-limited two-level guide falls back to banded preparation");
+  if (limited) {
+    check((*limited)->linear.width == cpuReference.width && (*limited)->linear.height == cpuReference.height,
+          "budget fallback keeps the two-level geometry");
+    double fallbackError = 0;
+    for (std::size_t i = 0; i < cpuReference.data.size(); ++i)
+      fallbackError = std::max(fallbackError, std::abs(double(cpuReference.data[i]) - (*limited)->linear.data[i]));
+    check(fallbackError <= 1e-6, "budget fallback keeps the original CPU two-level pixels");
+    check(transfers->guideReadbacks == guideReadsBefore, "budget fallback does not claim a GPU guide readback");
+    check(transfers->archiveReadbacks > archiveReadsBefore, "budget fallback accounts its banded source reads");
+    std::printf("TWO_LEVEL_GUIDE budget-fallback maxAbs=%.12g archiveReads=+%llu\n", fallbackError,
+                (unsigned long long)(transfers->archiveReadbacks.load() - archiveReadsBefore));
+  }
+}
+
+void engineTwoLevelGuideTest(const std::shared_ptr<eg::Context>& context) {
+  auto source = recipe(CfaKind::Bayer, 0, false); std::string why;
+  auto producer = dm::gpuBackend()->deviceSource(dm::makeDesc(*source.mosaic), {0, 0, 96, 96}, {}, false, why);
+  check(bool(producer), "engine guide producer");
+  if (!producer) return;
+  eg::DeviceSourceStore store(producer->deviceImage(), source.meta.meta);
+  auto guide = store.guide(64);
+  check(bool(guide), "engine guide fixture");
+  if (!guide) return;
+  const auto readsBefore = store.transfers()->guideReadbacks.load();
+  Frame frame(context); engine::FrameResult result;
+  check(frame.renderHdr(store, **guide, result), "EngineSession renders single-image HDR through the store guide");
+  check(result.rgba && result.w == 64 && result.h == 64, "HDR guide render keeps the working extent");
+  check(store.transfers()->guideReadbacks == readsBefore + 1,
+        "EngineSession asks the store for exactly one two-level guide");
+  check(store.transfers()->sourceReadbacks == 0 && store.transfers()->hostMaterializations == 0,
+        "engine two-level guide uses no full-frame host readback");
+  std::free(result.rgba);
+}
+
+void twoLevelFrameTest(const std::shared_ptr<eg::Context>& context) {
+  // Actual frame at a non-integer working size: 4093 -> 1729 -> 512. The GPU frame reads no
+  // host working image; its only source is DeviceSourceStore::guideFromWorking.
+  constexpr int W = 4093, H = 1024;
+  SourceImage host; host.sceneReferred = true; host.linear = ImageF(W, H);
+  for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) {
+    float v = 0.05f + 0.9f * float((x * 7 + y * 13) % 1024) / 1023.f;
+    if (((x / 97) + (y / 53)) % 11 == 0) v = 8.f;
+    if (((x / 61) + (y / 37)) % 13 == 0) v = -0.5f;
+    if (((x / 211) + (y / 89)) % 7 == 0) v *= 0.02f;
+    for (int c = 0; c < 3; ++c) host.linear.row(y)[x * 3 + c] = v * float(c + 1) / 3.f;
+  }
+  const auto working = ::dapple::resize::geom(W, H, 1729);
+  check(working.dw == 1729, "frame working extent is the requested long edge");
+  engine::MemorySourceStore cpuStore(host);
+  auto guide = cpuStore.guideFromWorking(1729, 512);
+  check(bool(guide), "frame CPU guide fixture"); if (!guide) return;
+  Frame cpuFrame(context); engine::FrameResult cpu;
+  check(cpuFrame.renderHdr(cpuStore, **guide, cpu, working.dw, working.dh, true),
+        "CPU HDR frame with the strict two-level guide");
+  auto transfers = std::make_shared<engine::SourceTransfers>();
+  auto uploaded = eg::merge::upload(context, host.linear, true, transfers);
+  check(bool(uploaded), "frame GPU source upload"); if (!uploaded) return;
+  eg::DeviceSourceStore gpuStore(*uploaded, ShotMetadata{}, {}, engine::SourceRange{});
+  Frame gpuFrame(context); engine::FrameResult gpu;
+  check(gpuFrame.renderHdr(gpuStore, **guide, gpu, working.dw, working.dh, false),
+        "GPU HDR frame with no host working image");
+  check(gpu.executor != "cpu", "two-level frame actually executed on the GPU");
+  check(gpuStore.transfers()->guideReadbacks >= 1, "two-level frame consumed a device guide");
+  check(cpu.rgba && gpu.rgba && cpu.w == working.dw && cpu.h == working.dh && gpu.w == working.dw && gpu.h == working.dh,
+        "two-level frame outputs use the working extent");
+  if (cpu.rgba && gpu.rgba && cpu.w == gpu.w && cpu.h == gpu.h) {
+    const auto difference = gpu::compareRgba8(gpu.rgba, cpu.rgba, std::size_t(cpu.w) * cpu.h);
+    check(difference.mean <= .5 && difference.p99 <= 2.0,
+          "GPU two-level-guide HDR frame matches the CPU chain within the RGBA envelope");
+    std::printf("TWO_LEVEL_FRAME %dx%d -> %dx%d mean=%.12g p99=%.12g max=%.12g\n", W, H, cpu.w, cpu.h,
+                difference.mean, difference.p99, difference.max);
+  }
+  check(gpuStore.transfers()->sourceReadbacks == 0 && gpuStore.transfers()->hostMaterializations == 0,
+        "GPU two-level frame uses no full working source/host materialization");
+  std::free(cpu.rgba); std::free(gpu.rgba);
+}
+
 void fileTests(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     if(auto layout=probeRawPreparation(argv[i]);layout)
@@ -409,7 +570,10 @@ int main(int argc, char** argv) {
   if (!context) { std::printf("GPU unavailable: %s\n", why.c_str()); return 77; }
   if(argc>1&&std::strcmp(argv[1],"--readiness-only")==0)genericReadiness(context);
   else if(argc>1&&std::strcmp(argv[1],"--files-only")==0)fileTests(argc-1,argv+1);
-  else {canonicalTests(context); contractTests(context); targetTests(context); lifetimeTest(context); genericReadiness(context); fileTests(argc, argv);}
+  else if(argc>1&&std::strcmp(argv[1],"--guide-only")==0)twoLevelGuideTests(context);
+  else if(argc>1&&std::strcmp(argv[1],"--engine-guide-only")==0)engineTwoLevelGuideTest(context);
+  else if(argc>1&&std::strcmp(argv[1],"--frame-guide-only")==0)twoLevelFrameTest(context);
+  else {canonicalTests(context); contractTests(context); targetTests(context); lifetimeTest(context); twoLevelGuideTests(context); engineTwoLevelGuideTest(context); twoLevelFrameTest(context); genericReadiness(context); fileTests(argc, argv);}
   dm::gpuBackend()->trim();
   std::printf("%d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;

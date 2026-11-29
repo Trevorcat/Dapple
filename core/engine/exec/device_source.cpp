@@ -8,6 +8,7 @@
 #include "src/pipeline/export_stream.h"
 #include "src/image/resize_rows.h"
 #include <cstring>
+#include <cstdio>
 #include <stdexcept>
 #include <optional>
 #include <cmath>
@@ -96,6 +97,23 @@ Result<SourceImage> readHost(const DeviceImageLease& lease, const ShotMetadata& 
 }
 }
 
+// Single eligibility rule shared by allocation and the guide preflight. It returns the texel
+// bytes only when the existing device limits admit the image; callers do not invent thresholds.
+Result<std::uint64_t> deviceImageBytes(const hal::DeviceCaps& caps,int width,int height,hal::Format format){
+  if(width<=0||height<=0)return fail("invalid device image extent");
+  if(format!=hal::Format::RGBA32F&&format!=hal::Format::RGBA16F&&format!=hal::Format::R32F)
+    return fail("invalid device source extent/format");
+  if(std::uint64_t(width)>UINT64_MAX/std::uint64_t(height))return fail("device source size overflow");
+  const auto pixels=std::uint64_t(width)*std::uint64_t(height);
+  if(pixels>UINT64_MAX/hal::bytesPerTexel(format))return fail("device source size overflow");
+  const auto bytes=pixels*hal::bytesPerTexel(format);
+  if(std::uint32_t(width)>caps.maxImage2D||std::uint32_t(height)>caps.maxImage2D||
+     !caps.format[int(format)].sampled||!caps.format[int(format)].storageWrite||
+     bytes>std::min<std::uint64_t>(std::uint64_t(double(caps.deviceLocalBytes)*.35),1536ull<<20))
+    return fail("device source extent/format unsupported");
+  return bytes;
+}
+
 Result<std::shared_ptr<const DeviceImageLease>> allocateDeviceImage(
     const std::shared_ptr<Context>& context, int width, int height, hal::Format format,
     bool sceneReferred, std::shared_ptr<SourceTransfers> transfers) {
@@ -110,10 +128,8 @@ Result<std::shared_ptr<const DeviceImageLease>> allocateDeviceImage(
   DeviceTurn turn(context->gate(), DeviceGate::Prio::Background, "device source allocation");
   auto& core = context->core(); auto& dev = core.dev();
   const auto& caps = dev.caps();
-  if (std::uint32_t(width) > caps.maxImage2D || std::uint32_t(height) > caps.maxImage2D ||
-      !caps.format[int(format)].sampled || !caps.format[int(format)].storageWrite ||
-      bytes > std::min<std::uint64_t>(std::uint64_t(double(caps.deviceLocalBytes) * .35), 1536ull << 20))
-    return fail("device source extent/format unsupported");
+  auto eligible = deviceImageBytes(caps, width, height, format);
+  if (!eligible) return std::unexpected(eligible.error());
   auto owner = std::make_shared<ImageOwner>(); owner->context = context; owner->core = &core;
   if (dev.createImage({format, std::uint32_t(width), std::uint32_t(height), 1}, &owner->image) != hal::Status::Ok)
     return fail(dev.lastError());
@@ -467,6 +483,104 @@ Result<std::shared_ptr<SourceImage>> DeviceSourceStore::guide(int longEdge) {
     if(!runtimeEnabled())return windowGuide(*this,longEdge,metadata_);
     return deviceGuide(*lease_,longEdge,metadata_);
   });
+}
+
+Result<std::shared_ptr<SourceImage>> DeviceSourceStore::guideFromWorking(int workingEdge, int guideEdge) {
+  if (!contextOwnsLease()) return fail("device source lease belongs to another Context");
+  if (workingEdge <= 0 || guideEdge <= 0 || guideEdge > 2048)
+    return fail("invalid two-level device guide extent");
+  if (lease_->epoch != lease_->context->epoch())
+    if (auto backing = recovery()) return backing->guideFromWorking(workingEdge, guideEdge);
+  if (!runtimeEnabled()) return SourceStore::guideFromWorking(workingEdge, guideEdge);
+  const auto g1 = ::dapple::resize::geom(width(), height(), workingEdge);
+  const auto g2 = ::dapple::resize::geom(g1.dw, g1.dh, guideEdge);
+  const auto fallback = [&](const char* why) -> Result<std::shared_ptr<SourceImage>> {
+    // A constrained source still has its bounded banded two-level preparation. This is the same
+    // source stage, not a different render pipeline; readRows() accounts every band readback as
+    // archive bytes, so a constrained run is not reported as zero-readback.
+    std::fprintf(stderr, "TWO_LEVEL_GUIDE fallback: %s (working=%d guide=%d)\n", why, workingEdge, guideEdge);
+    return SourceStore::guideFromWorking(workingEdge, guideEdge);
+  };
+  // Eligibility and byte estimates use the same device rule as allocateDeviceImage(). caps is
+  // read under an existing DeviceTurn; no private limits are invented here.
+  std::uint64_t guideHBytes = 0, h1Bytes = 0, workBytes = 0, h2Bytes = 0, finalBytes = 0;
+  bool eligible = true;
+  {
+    DeviceTurn turn(lease_->context->gate(), DeviceGate::Prio::Background, "two-level guide eligibility");
+    const auto& caps = lease_->context->core().dev().caps();
+    auto measure = [&](int w, int h, std::uint64_t& out) {
+      auto bytes = deviceImageBytes(caps, w, h, hal::Format::RGBA32F);
+      if (!bytes) { eligible = false; return; }
+      out = *bytes;
+    };
+    // g1.copy needs one direct guide pass; the two-level path needs h1/work/h2/final.
+    measure(g2.dw, height(), guideHBytes);
+    measure(g1.dw, height(), h1Bytes);
+    measure(g1.dw, g1.dh, workBytes);
+    measure(g2.dw, g1.dh, h2Bytes);
+    measure(g2.dw, g2.dh, finalBytes);
+  }
+  if (!eligible) return fallback("device extent/format limit");
+  const auto fitsStage = [](std::initializer_list<std::uint64_t> parts) -> bool {
+    std::uint64_t total = 0;
+    for (std::uint64_t part : parts) {
+      if (part > UINT64_MAX - total) return false;
+      total += part;
+    }
+    const auto budget = xstream::gpuBudget().bytes;
+    return budget && xstream::fitsAdditional(budget, total);
+  };
+  // The working level already is the native image: one existing bounded device guide is the
+  // correct geometry and stays inside the guide cap. A constrained budget falls back to the
+  // banded two-level path instead of failing the HDR frame.
+  if (g1.copy) {
+    if (!g2.copy) {
+      if (!fitsStage({guideHBytes, finalBytes})) return fallback("guide budget");
+      return guide(guideEdge);
+    }
+    auto host = readHost(*lease_, metadata_, true);
+    if (!host) return std::unexpected(host.error());
+    return std::make_shared<SourceImage>(std::move(*host));
+  }
+  // Native -> working horizontal, then vertical. h1 + working are the first live set.
+  if (!fitsStage({h1Bytes, workBytes})) return fallback("working stage budget");
+  auto h1 = allocateDeviceImage(lease_->context, g1.dw, height(), hal::Format::RGBA32F,
+                                sceneReferred(), lease_->transfers);
+  if (!h1) return std::unexpected(h1.error());
+  if (auto pass = sourcePass(*lease_, **h1, "source_box_h"); !pass) return std::unexpected(pass.error());
+  auto work = allocateDeviceImage(lease_->context, g1.dw, g1.dh, hal::Format::RGBA32F,
+                                  sceneReferred(), lease_->transfers);
+  if (!work) return std::unexpected(work.error());
+  if (auto pass = sourcePass(**h1, **work, "source_box_v"); !pass) return std::unexpected(pass.error());
+  h1->reset();  // the horizontal plane is dead before the second level starts
+  // Guide == working: the second level is the identity, so read back the working image only.
+  if (g2.dw == g1.dw && g2.dh == g1.dh) {
+    auto host = readHost(**work, metadata_, true);
+    if (!host) return std::unexpected(host.error());
+    work->reset();
+    if (auto collected = drainContext(lease_->context); !collected) return std::unexpected(collected.error());
+    return std::make_shared<SourceImage>(std::move(*host));
+  }
+  // h2 is the next new live image (working is already owned); check it on its own.
+  if (!fitsStage({h2Bytes})) { work->reset(); return fallback("guide stage budget"); }
+  auto h2 = allocateDeviceImage(lease_->context, g2.dw, g1.dh, hal::Format::RGBA32F,
+                                sceneReferred(), lease_->transfers);
+  if (!h2) return std::unexpected(h2.error());
+  if (auto pass = sourcePass(**work, **h2, "source_box_h"); !pass) return std::unexpected(pass.error());
+  work->reset();
+  // final image + its one readback buffer are the last live set; h2 is already owned and is not
+  // charged a second time by gpuBudget().
+  if (!fitsStage({finalBytes, finalBytes})) { h2->reset(); return fallback("final guide budget"); }
+  auto finalImage = allocateDeviceImage(lease_->context, g2.dw, g2.dh, hal::Format::RGBA32F,
+                                        sceneReferred(), lease_->transfers);
+  if (!finalImage) return std::unexpected(finalImage.error());
+  if (auto pass = sourcePass(**h2, **finalImage, "source_box_v"); !pass) return std::unexpected(pass.error());
+  // The only RGB readback is the final bounded guide; no readRows/full-frame window is used.
+  auto host = readHost(**finalImage, metadata_, true);
+  if (!host) return std::unexpected(host.error());
+  h2->reset(); finalImage->reset();
+  if (auto collected = drainContext(lease_->context); !collected) return std::unexpected(collected.error());
+  return std::make_shared<SourceImage>(std::move(*host));
 }
 
 namespace {

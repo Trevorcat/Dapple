@@ -141,6 +141,11 @@ class SourceStore {
   }
   virtual bool hasGuide() const { return false; }
   virtual Result<std::shared_ptr<SourceImage>> guide(int) { return fail("source has no bounded guide capability"); }
+  // Strict two-level area guide: canonical -> workingEdge (long edge) -> guideEdge (long edge).
+  // The default implementation reads only the canonical rows needed for one output row at a
+  // time; device stores override it to keep both reductions on the GPU. Same-size requests may
+  // borrow the existing bounded guide.
+  virtual Result<std::shared_ptr<SourceImage>> guideFromWorking(int workingEdge, int guideEdge);
   // Explicit full-host boundary. Never called by metadata or device lease
   // lookup, and never while a caller holds a device turn/store mutex.
   virtual Result<std::shared_ptr<const SourceImage>> materializeHost() {

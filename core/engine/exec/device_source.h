@@ -46,6 +46,7 @@ class DeviceSourceStore final : public SourceStore {
   const ReducedL2* reducedL2() override { return nullptr; }
   bool hasGuide() const override { return true; }
   Result<std::shared_ptr<SourceImage>> guide(int longEdge) override;
+  Result<std::shared_ptr<SourceImage>> guideFromWorking(int workingEdge, int guideEdge) override;
   Result<std::shared_ptr<const SourceImage>> materializeHost() override;
   Result<ImageF> readRows(int y,int rows) override;
 

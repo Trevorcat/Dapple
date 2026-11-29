@@ -63,6 +63,7 @@ add_library(dapple_core STATIC
   engine/graph/registry.cpp
   engine/graph/builder.cpp
   engine/exec/engine_session.cpp
+  engine/exec/source_store.cpp
   engine/exec/host_tables.cpp
   engine/exec/gpu_dispatch.cpp
   engine/exec/result_cache.cpp
