@@ -79,6 +79,8 @@ struct InteractiveFrame {
     job.request.bakeSize = 33; job.request.interactive = true;
     job.fastOptions.spatial = dapple::SpatialQuality::Interactive;
     job.store = store.get();
+    job.source = dapple::engine::frameSourceSpec(*store, job.source.workingWidth, job.source.workingHeight,
+                                         job.source.region, job.hostWorking != nullptr, job.source.analysisEdge);
     dapple::engine::FrameResult result;
     const bool ok = session.renderFrame(job, result) && result.rgba && result.executor != "cpu";
     std::printf("INTERACTIVE executor=%s size=%dx%d error=%s\n", result.executor.c_str(), result.w, result.h, result.error.c_str());

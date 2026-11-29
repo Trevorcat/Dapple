@@ -445,7 +445,8 @@ Result<FocusResult> mergeFocus(const std::vector<std::filesystem::path>& files, 
     } catch (...) { return 0; }  // admission is advisory; original ordered loader reports any error
   };
   auto result=run(int(files.size()),names,loader,options,control,estimate);
-  if(!result)return std::unexpected(result.error());return FocusResult{std::move(result->image),std::move(result->report)};
+  if(!result)return std::unexpected(result.error());
+  return FocusResult{std::move(result->image),std::move(result->report)};
 }
 
 Result<FocusResult> mergeFocusImages(std::vector<SourceImage> frames, const FocusOptions& options, const MergeControl& control) {
@@ -460,7 +461,8 @@ Result<FocusResult> mergeFocusImages(std::vector<SourceImage> frames, const Focu
     return image;
   };
   auto result=run(int(frames.size()),names,loader,options,control);
-  if(!result)return std::unexpected(result.error());return FocusResult{std::move(result->image),std::move(result->report)};
+  if(!result)return std::unexpected(result.error());
+  return FocusResult{std::move(result->image),std::move(result->report)};
 }
 namespace mergeutil {
 void installFocusImageOpsFactory(FocusImageOpsFactory factory){imageOpsFactory.store(factory,std::memory_order_release);}
@@ -475,7 +477,8 @@ Result<SourceResult<FocusReport>> mergeFocusSource(const std::vector<std::filesy
   std::vector<std::string> names;for(const auto& file:files)names.push_back(pathToUtf8(file));
   Loader noHost=[](int)->Result<SourceImage>{return fail("device focus unexpectedly requested a complete host input");};
   auto result=run(int(files.size()),names,noHost,options,control,{},ops.get(),&files);
-  if(!result)return std::unexpected(result.error());return SourceResult<FocusReport>{std::move(result->device),std::move(result->report)};
+  if(!result)return std::unexpected(result.error());
+  return SourceResult<FocusReport>{std::move(result->device),std::move(result->report)};
 }
 Result<SourceResult<FocusReport>> mergeFocusSources(const std::vector<Source>& sources,const FocusOptions& options,const MergeControl& control){
   const auto factory=imageOpsFactory.load(std::memory_order_acquire);auto ops=factory?factory():nullptr;
@@ -483,7 +486,8 @@ Result<SourceResult<FocusReport>> mergeFocusSources(const std::vector<Source>& s
   std::vector<std::string> names;for(std::size_t i=0;i<sources.size();++i)names.push_back("source:"+std::to_string(i));
   Loader noHost=[](int)->Result<SourceImage>{return fail("device focus unexpectedly requested a complete host input");};
   auto result=run(int(sources.size()),names,noHost,options,control,{},ops.get(),nullptr,&sources);
-  if(!result)return std::unexpected(result.error());return SourceResult<FocusReport>{std::move(result->device),std::move(result->report)};
+  if(!result)return std::unexpected(result.error());
+  return SourceResult<FocusReport>{std::move(result->device),std::move(result->report)};
 }
 } // namespace mergeutil
 }  // namespace dapple

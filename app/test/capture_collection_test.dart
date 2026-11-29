@@ -83,8 +83,9 @@ void main() {
     final restored = state(); populate(restored); await restored.loadDetectionForTest();
     expect(restored.captureCollections, isEmpty);
     expect(jsonDecode(File('${dir.path}/detected1.json').readAsStringSync())['ungrouped'], ['0', '1', '2']);
-    app.toast!.onAction!();
-    await Future<void>.delayed(const Duration(milliseconds: 20));
+    final undo = app.toast!.onAction!();
+    expect(undo, isA<Future<void>>(), reason: 'undo completes after its collection state is persisted');
+    await undo;
     await restored.loadDetectionForTest();
     expect(app.captureCollections, hasLength(1));
     expect(restored.captureCollections, hasLength(1));

@@ -1,5 +1,9 @@
 #include "session.h"
 
+using namespace dapple;
+using namespace capi;
+namespace fs = std::filesystem;
+
 namespace {
 
 const char* supportName(Support s) {

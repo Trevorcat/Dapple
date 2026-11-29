@@ -10,6 +10,8 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <system_error>
+#include <new>
 #include <vector>
 
 #include "sysperf.h"
@@ -127,13 +129,25 @@ class ThreadPool {
     if (const char* env = std::getenv("DAPPLE_THREADS")) n = std::max(1, std::atoi(env));
     if (const char* env = std::getenv("DAPPLE_SPIN_US")) spinUs_ = std::clamp(std::atoi(env), 0, 1000);
     if (bg_) n = std::max(2, n / 2);
-    threads_ = n - 1;
-    limit_.store(n);
-    for (int i = 0; i < threads_; ++i)
-      std::thread([this, i] {
-        if (bg_) sys::utilityQos();  // the background pool (table bakes) works on the efficiency cores under load on Apple
-        loop(i);
-      }).detach();
+    threads_ = 0;
+    for (int i = 0; i < n - 1; ++i) {
+      try {
+        std::thread([this, i] {
+          if (bg_) sys::utilityQos();
+          loop(i);
+        }).detach();
+      } catch (const std::system_error&) {
+        break;
+      } catch (const std::bad_alloc&) {
+        break;
+      }
+      ++threads_;
+    }
+    // Already-started workers retain this owner. Resource exhaustion must not
+    // unwind it beneath them; keep the admitted workers and let the caller
+    // execute the remaining work (including the zero-worker case).
+    limit_.store(threads_ + 1);
+
   }
 
   void work(bool worker) {

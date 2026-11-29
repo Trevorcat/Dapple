@@ -1,5 +1,9 @@
 #include "session.h"
 
+using namespace dapple;
+using namespace capi;
+namespace fs = std::filesystem;
+
 namespace {
 
 // The bright rendition of an edit: the same params with the exposure lowered by H (point::resolve clamps exposure to -5, so H is cut to what is left).

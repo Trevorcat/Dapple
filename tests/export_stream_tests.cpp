@@ -1053,7 +1053,7 @@ static int testGpuOom() {
     engine::EngineSession session;session.useGpuExecutor(&gpu,false);
     engine::FrameJob job{params,resolved,source,nullptr,cam(),nullptr};job.store=&store;
     job.request.bakeSize=17;job.fastOptions.spatial=SpatialQuality::Off;
-    job.workingWidth=64;job.workingHeight=48;
+    job.source=engine::frameSourceSpec(store,64,48,{},false,64);
     int sinks=0;job.outputTarget.sink=[&](int,int,int,int,const std::uint8_t*,std::size_t){++sinks;return true;};
     gpu.outcome=status;gpu.partial=status==engine::Status::Unsupported;gpu.calls=0;
     engine::FrameResult result;
@@ -1067,7 +1067,7 @@ static int testGpuOom() {
   engine::EngineSession session;session.useGpuExecutor(&gpu,false);
   engine::FrameJob job{params,resolved,source,nullptr,cam(),nullptr};job.store=&store;
   job.request.bakeSize=17;job.fastOptions.spatial=SpatialQuality::Off;
-  job.workingWidth=64;job.workingHeight=48;gpu.outcome=engine::Status::Unsupported;gpu.partial=false;
+  job.source=engine::frameSourceSpec(store,64,48,{},false,64);gpu.outcome=engine::Status::Unsupported;gpu.partial=false;
   int sizeCalls=0;job.onOutputSize=[&](int,int){++sizeCalls;};
   engine::FrameResult result;
   CHECK(session.renderFrame(job,result));

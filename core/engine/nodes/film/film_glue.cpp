@@ -162,7 +162,7 @@ bool CpuFrame::streamFilm(std::uint8_t* rgba) {
   };
   auto fetchTramp = [](void* u, int y, float* row) { (*static_cast<decltype(fetchRowFn)*>(u))(y, row); };
   const bool resampled = m.b.geo.useGeo;  // geometry, region or a reshaping field
-  return lease->renderRows(m.in, w, h, gainEv, resampled ? fetchTramp : nullptr, &fetchRowFn, tramp, &sink);
+  return lease->renderRows(m.in, w, h, gainEv, resampled ? +fetchTramp : nullptr, &fetchRowFn, tramp, &sink);
 }
 
 bool CpuFrame::runFilm(ImageF& F, const local::AuxTarget* aux) {

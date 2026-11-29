@@ -30,6 +30,9 @@ namespace {
 
 using namespace dapple;
 using namespace dapple::engine;
+namespace fs = std::filesystem;
+using capi::cameras;
+using capi::loadLut;
 
 int g_failures = 0;
 #define CHECK(cond)                                                                   \
@@ -1350,11 +1353,11 @@ void testFilmEase() {
     std::this_thread::sleep_for(std::chrono::milliseconds(15));  // the background solves land in between
     float ev, pev, tev, tpev;
     {
-      std::lock_guard<std::mutex> lk(s->keyMtx);
-      ev = s->filmUsed.ev, pev = s->filmUsed.pev;
-      const auto it = s->stockLast.find("kodak_portra_400");
-      tev = it != s->stockLast.end() ? it->second.filmEv : ev;
-      tpev = it != s->stockLast.end() ? it->second.printEv : pev;
+      std::lock_guard<std::mutex> lk(s->film.keyMtx);
+      ev = s->film.filmUsed.ev, pev = s->film.filmUsed.pev;
+      const auto it = s->film.stockLast.find("kodak_portra_400");
+      tev = it != s->film.stockLast.end() ? it->second.filmEv : ev;
+      tpev = it != s->film.stockLast.end() ? it->second.printEv : pev;
     }
     if (i > 0) {
       const float step = std::fabs(ev - prevEv) + std::fabs(pev - prevPev);

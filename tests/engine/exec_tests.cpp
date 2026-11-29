@@ -549,8 +549,7 @@ void testResolvedDraft() {
     job.store = &store;
     job.hostWorking = host;
     job.tableGuide = &preShrunk;
-    job.workingWidth = 64;
-    job.workingHeight = 48;
+    job.source = frameSourceSpec(store, 64, 48, {}, false, 64);
     job.resizeSharpen = resizeSharpen;
     job.cpuOnly = true;
     job.request.bakeSize = 33;
@@ -709,6 +708,18 @@ void testSourcePreparation() {
   guide->sceneReferred = full.sceneReferred;
   guide->linear = resizeToLongEdge(full.linear, 80);
   const auto spec = frameSourceSpec(store, 160, 120, RenderRegion{}, false, 80);
+
+  // Host adapters publish the same explicit contract as store-backed jobs.
+  {
+    EditParams p;
+    auto point = engine::point::resolve(p, cam(), nullptr);
+    FrameJob host(p, point, full, guide.get(), cam(), nullptr);
+    CHECK(host.source.canonicalWidth == 160 && host.source.canonicalHeight == 120);
+    CHECK(host.source.workingWidth == 160 && host.source.workingHeight == 120);
+    CHECK(host.source.completeWorking && host.source.sceneReferred == full.sceneReferred);
+    CHECK(host.source.analysisEdge == 160);
+  }
+
 
   {
     EditParams p;

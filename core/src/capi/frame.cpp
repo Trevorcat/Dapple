@@ -4,6 +4,10 @@
 #include "engine/exec/device_source.h"
 #endif
 
+using namespace dapple;
+using namespace capi;
+namespace fs = std::filesystem;
+
 static std::string toneJson(const ToneAnalysis& a) {
   std::string j = "{\"histogram\":[";
   for (std::size_t i = 0; i < a.histogram.size(); ++i) j += (i ? "," : "") + n(a.histogram[i]);
@@ -152,7 +156,6 @@ static bool renderFrame(DappleSession* s,const char* paramsJson,const char* lutP
   const double rendererMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
   engine::FrameJob job{params,point,*s->camera,lut.get()};
   job.hostWorking=nullptr;job.tableGuide=guide->get();job.proxy=proxy->get();job.store=store.get();
-  job.workingWidth=specification.dw;job.workingHeight=specification.dh;
   // One structured source contract for both executors: canonical identity and
   // scene, explicit working extent (with the region's parent geometry), and
   // the analysis guide's own extent. `completeWorking` is false: the engine

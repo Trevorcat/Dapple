@@ -7,6 +7,10 @@
 #include <malloc.h>
 #endif
 
+using namespace dapple;
+using namespace capi;
+namespace fs = std::filesystem;
+
 static thread_local int tlExportFilm = -1;  // dapple_export_intent: the next FULL open on this thread exports an edit with (1) / without (0) a film stock
 
 // Streaming export (section 42): the FULL open of a mosaic RAW whose whole-frame export would not fit the device (xstream::openLazy) keeps the cached

@@ -1,6 +1,10 @@
 #include "session.h"
 #include "../support/json_lite.h"
 
+using namespace dapple;
+using namespace capi;
+namespace fs = std::filesystem;
+
 namespace capi {
 
 // 1 when the export options ask for Display P3 ("colorSpace":"p3"), else 0.

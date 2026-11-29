@@ -63,13 +63,16 @@ struct Rig {
     job.request.noise = fo.noise;
     job.fastOptions = fo;
     job.store = &store;
+    job.source = engine::frameSourceSpec(store, job.source.workingWidth, job.source.workingHeight,
+                                         {}, true, job.source.analysisEdge);
     job.resizeSharpen = resizeSharpen;
     if (srcLongEdge > 0) {
       const int edge=std::max(store.width(),store.height());
       const double scale=edge>srcLongEdge?double(srcLongEdge)/edge:1.;
-      job.workingWidth=std::max(1,int(std::lround(store.width()*scale)));
-      job.workingHeight=std::max(1,int(std::lround(store.height()*scale)));
-      if(cpuSrc.linear.width!=job.workingWidth||cpuSrc.linear.height!=job.workingHeight)job.hostWorking=nullptr;
+      job.source.workingWidth=std::max(1,int(std::lround(store.width()*scale)));
+      job.source.workingHeight=std::max(1,int(std::lround(store.height()*scale)));
+      if(cpuSrc.linear.width!=job.source.workingWidth||cpuSrc.linear.height!=job.source.workingHeight)job.hostWorking=nullptr;
+      job.source.completeWorking=job.hostWorking!=nullptr;
     }
     engine::FrameResult res;
     if (!es.renderFrame(job, res)) return err = res.error.empty() ? "render failed" : res.error, nullptr;
@@ -88,6 +91,8 @@ struct Rig {
     job.request.noise = fo.noise;
     job.fastOptions = fo;
     job.store = &store;
+    job.source = engine::frameSourceSpec(store, job.source.workingWidth, job.source.workingHeight,
+                                         {}, true, job.source.analysisEdge);
     job.gpuTarget = &ext;
     engine::FrameResult res;
     if (!es.renderFrame(job, res)) return err = res.error.empty() ? "render failed" : res.error, false;
@@ -105,6 +110,8 @@ struct Rig {
     engine::FrameJob job{p,r,working?*working:full,nullptr,cam,lut};
     job.tableGuide=&full;
     job.store=exportStore?exportStore:&store;
+    job.source=engine::frameSourceSpec(*job.store,job.source.workingWidth,job.source.workingHeight,
+                                      {},true,std::max(full.linear.width,full.linear.height));
     job.request.bakeSize=latticeN;
     job.request.fastAnalysis=false;
     job.request.noise=true;

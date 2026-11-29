@@ -7,6 +7,10 @@
 #include <os/log.h>
 #endif
 
+using namespace dapple;
+using namespace capi;
+namespace fs = std::filesystem;
+
 namespace capi {
 
 std::mutex& sessionRegistryMutex() {
@@ -191,7 +195,7 @@ DappleSession::~DappleSession() {
   // unbounded on purpose: a timeout that fell through would free the session
   // under a running worker. The wait itself holds no session lock.
   activity.closeAndWait([&] {
-    filmAsync.stop();
+    film.async.stop();
     hint.bump();
   });
   hint.finish();

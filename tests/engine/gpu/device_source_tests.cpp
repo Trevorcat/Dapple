@@ -70,7 +70,7 @@ struct Frame {
     engine::point::setToneProxy(point, &guide);
     engine::FrameJob job{params, point, guide, &guide, camera, nullptr, {}, {}, {}};
     job.store=&store;job.hostWorking=nullptr;job.tableGuide=&guide;
-    job.workingWidth=store.width();job.workingHeight=store.height();
+    job.source=engine::frameSourceSpec(store,store.width(),store.height(),{},false,std::max(guide.linear.width,guide.linear.height));
     job.request.bakeSize = 33; job.fastOptions.spatial = SpatialQuality::Off;
     return session.renderFrame(job, result);
   }
@@ -82,7 +82,7 @@ struct Frame {
     engine::point::setToneProxy(point, &guide);
     engine::FrameJob job{params, point, guide, &guide, camera, nullptr, {}, {}, {}};
     job.store=&store;job.hostWorking=nullptr;job.tableGuide=&guide;
-    job.workingWidth=workW;job.workingHeight=workH;job.cpuOnly=cpuOnly;
+    job.source=engine::frameSourceSpec(store,workW,workH,{},false,std::max(guide.linear.width,guide.linear.height));job.cpuOnly=cpuOnly;
     job.request.bakeSize = 33; job.fastOptions.spatial = SpatialQuality::Off;
     return session.renderFrame(job, result);
   }

@@ -1,10 +1,10 @@
 // Wire contract between the UI slider table and the real native schema
-// (dapple_params_schema_json). Two ways to supply the native side, checked in this order:
+// (dapple_params_schema_json). Explicit overrides are checked in this order:
 //   DAPPLE_PARAMS_SCHEMA=<json file>  schema dumped from a device/host build
 //   DAPPLE_LIB=<libdapple>            host build loaded through dart:ffi
-// A variable that is set but does not point at an existing file is a hard failure. Only the
-// complete absence of both lets a standalone Flutter environment skip. tools/check-all.sh always
-// exports a schema dumped by the freshly built native executable, so the gate cannot skip.
+// Without either variable, use .dart_tool/dapple/params-schema.json, generated locally by
+// tools/params-schema (see README.md). Missing inputs always fail; this test never skips.
+// CI and tools/check-all.sh supply a schema from freshly compiled native code.
 //
 // The native schema already reports wire units (lo * scale, exposure: EV * 20), the same units
 // EditState stores and sends. UI ranges are strict native ranges except the named, intentional
@@ -21,29 +21,34 @@ import 'package:flutter_test/flutter_test.dart';
 const narrowerUiRanges = <String, ({double min, double max, String reason})>{};
 
 void main() {
-  final schemaPath = Platform.environment['DAPPLE_PARAMS_SCHEMA'];
+  final explicitSchemaPath = Platform.environment['DAPPLE_PARAMS_SCHEMA'];
   final lib = Platform.environment['DAPPLE_LIB'];
-  final schemaRequested = schemaPath != null && schemaPath.isNotEmpty;
-  final libRequested = lib != null && lib.isNotEmpty;
+  final schemaRequested = explicitSchemaPath != null || lib == null;
+  final schemaPath = explicitSchemaPath ?? '.dart_tool/dapple/params-schema.json';
+  final libRequested = lib != null;
   final haveSchemaFile = schemaRequested && File(schemaPath).existsSync();
   final haveLib = libRequested && File(lib).existsSync();
 
-  Map<String, dynamic>? nativeSchema() {
+  Map<String, dynamic> nativeSchema() {
     if (schemaRequested) {
-      expect(haveSchemaFile, isTrue, reason: 'DAPPLE_PARAMS_SCHEMA does not exist: $schemaPath');
+      expect(haveSchemaFile, isTrue, reason: 'Native params schema is missing: $schemaPath. '
+          'From the repository root run: cmake -S tools/params-schema -B build/params-schema; '
+          'cmake --build build/params-schema --config Release. '
+          'Or set DAPPLE_PARAMS_SCHEMA / DAPPLE_LIB to a freshly built native artifact.');
       return jsonDecode(File(schemaPath).readAsStringSync()) as Map<String, dynamic>;
     }
     if (libRequested) {
       expect(haveLib, isTrue, reason: 'DAPPLE_LIB does not exist: $lib');
-      return DappleSession.paramsSchema();
+      final schema = DappleSession.paramsSchema();
+      expect(schema, isNotNull, reason: 'Could not load native params schema from DAPPLE_LIB: $lib');
+      return schema!;
     }
-    return null;
+    throw StateError('No native params schema configured');
   }
 
   test('every slider key is unique and matches the native wire default/range', () {
     final schema = nativeSchema();
-    expect(schema, isNotNull, reason: 'DappleBindings.loadError?.toString()');
-    final sliders = (schema!['sliders'] as List).cast<Map<String, dynamic>>();
+    final sliders = (schema['sliders'] as List).cast<Map<String, dynamic>>();
 
     final native = <String, Map<String, dynamic>>{};
     for (final s in sliders) {
@@ -82,5 +87,5 @@ void main() {
       expect(spec.min, lessThanOrEqualTo(spec.def), reason: '${spec.key}: UI min > default');
       expect(spec.def, lessThanOrEqualTo(spec.max), reason: '${spec.key}: UI default > max');
     }
-  }, skip: (schemaRequested || libRequested) ? false : 'set DAPPLE_PARAMS_SCHEMA or DAPPLE_LIB to the real native schema');
+  });
 }

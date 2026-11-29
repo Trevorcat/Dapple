@@ -50,7 +50,7 @@ class Toast {
   final int id;
   final String message;
   final String? actionLabel;
-  final VoidCallback? onAction;
+  final FutureOr<void> Function()? onAction;
   Duration get duration => Duration(milliseconds: actionLabel != null ? 4000 : 2400);
 }
 
@@ -236,7 +236,7 @@ class AppState extends ChangeNotifier {
 
   // ---------------------------------------------------------------- toasts
   Toast? toast;
-  void showToast(String message, {String? actionLabel, VoidCallback? onAction}) {
+  void showToast(String message, {String? actionLabel, FutureOr<void> Function()? onAction}) {
     toast = Toast(message, actionLabel: actionLabel, onAction: onAction);
     notifyListeners();
   }
@@ -1850,17 +1850,24 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  Future<void> _saveDetection() async {
-    if (isDemo) return;
-    try {
-      await _detectFile.writeAsString(jsonEncode({
-        'version': 2,
-        'scanned': _detectScanned.toList(),
-        'dismissed': _dismissed.toList(),
-        'ungrouped': _ungrouped.toList(),
-        'groups': detected.map((g) => g.toJson()).toList(),
-      }));
-    } catch (_) {}
+  Future<void> _detectionWrite = Future<void>.value();
+
+  Future<void> _saveDetection() {
+    if (isDemo) return Future<void>.value();
+    // Snapshot each change before queueing it. Completing a save also means all
+    // earlier writes finished, so a slower prior save cannot overwrite undo.
+    final contents = jsonEncode({
+      'version': 2,
+      'scanned': _detectScanned.toList(),
+      'dismissed': _dismissed.toList(),
+      'ungrouped': _ungrouped.toList(),
+      'groups': detected.map((g) => g.toJson()).toList(),
+    });
+    return _detectionWrite = _detectionWrite.then((_) async {
+      try {
+        await _detectFile.writeAsString(contents);
+      } catch (_) {}
+    });
   }
 
   /// Groups shown as cards on the home screen, newest first.
@@ -1907,11 +1914,11 @@ class AppState extends ChangeNotifier {
     _ungrouped.addAll(added);
     _refreshCollectionBadges();
     await _saveDetection();
-    showToast('已取消集合，原照片保留', actionLabel: '撤销', onAction: () {
+    showToast('已取消集合，原照片保留', actionLabel: '撤销', onAction: () async {
       _ungrouped.removeAll(added);
       _refreshCollectionBadges();
-      unawaited(_saveDetection());
       notifyListeners();
+      await _saveDetection();
     });
     notifyListeners();
   }

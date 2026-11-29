@@ -401,11 +401,14 @@ Result<std::shared_ptr<SourceImage>> materializeWorking(const FrameJob& job, int
 
 }  // namespace
 
-std::pair<int,int> FrameJob::workingExtent() const {
-  if (source.workingWidth > 0 && source.workingHeight > 0) return {source.workingWidth,source.workingHeight};
-  if (workingWidth > 0 && workingHeight > 0) return {workingWidth,workingHeight};
-  if (hostWorking) return {hostWorking->linear.width,hostWorking->linear.height};
-  return store ? std::pair{store->width(),store->height()} : std::pair{0,0};
+FrameSourceSpec frameSourceSpec(const SourceImage& host) {
+  FrameSourceSpec spec;
+  spec.canonicalWidth = spec.workingWidth = host.linear.width;
+  spec.canonicalHeight = spec.workingHeight = host.linear.height;
+  spec.sceneReferred = host.sceneReferred;
+  spec.completeWorking = true;
+  spec.analysisEdge = std::max(host.linear.width, host.linear.height);
+  return spec;
 }
 
 // Both executors bind the same working specification. HDR is bound after the tone table is available.
@@ -548,6 +551,8 @@ bool EngineSession::renderExact(const EditParams& params,const engine::point::Pa
   ResultCache privateCache;
   FrameJob job{params,point,src,opt.hasProxy?point.toneProxy:nullptr,*point.camera,point.lut};
   job.store=opt.sessionCache?nullptr:&source;
+  if (job.store) job.source=frameSourceSpec(*job.store,src.linear.width,src.linear.height,{},true,
+                                           std::max(src.linear.width,src.linear.height));
   job.request.exact=true;
   job.request.noise=true;
   job.request.bakeSize=65;
@@ -589,6 +594,10 @@ bool EngineSession::renderFrame(FrameJob& job, FrameResult& out) {
     return false;
   }
   const auto [frameW,frameH]=job.workingExtent();
+  if (!job.source.hasCanonical() || frameW <= 0 || frameH <= 0) {
+    out.error="frame requires an explicit source specification";
+    return false;
+  }
   // Reshape is geometry-only (resolveFrame no longer needs pixels). It must
   // not force a full host download before the GPU binding; the CPU fallback
   // still reads the same store inside renderFull when execution needs pixels.

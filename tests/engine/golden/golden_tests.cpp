@@ -41,6 +41,8 @@
 namespace {
 
 using namespace dapple;
+namespace fs = std::filesystem;
+using capi::cameras;
 
 // ---- hashing ------------------------------------------------------------------------------------------------------------
 struct Fnv {

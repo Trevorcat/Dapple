@@ -40,6 +40,31 @@ libraries. This is what the Android build uses (the shared target `dapple`
 becomes `libdapple.so`; the NDK, Android SDK and Gradle also live under
 `tools/`).
 
+## Flutter tests and the native parameter contract
+
+Flutter tests require a schema generated from the current native parameter implementation.
+With a host C++23 compiler and CMake 3.20+ installed, run from the repository root:
+
+```sh
+cmake -S tools/params-schema -B build/params-schema -DCMAKE_BUILD_TYPE=Release
+cmake --build build/params-schema --config Release
+cd app
+flutter pub get
+flutter analyze --no-pub
+flutter test --no-pub
+```
+
+This small host build uses the real `core/src/params/edit_params_schema.cpp` and its headers;
+it downloads no engine dependencies and needs no Android SDK or GPU. On Windows, run
+from a Visual Studio developer shell, or select a host compiler and Ninja with CMake.
+Rebuild it after changing native parameter definitions. The output is generated under
+`app/.dart_tool/dapple/params-schema.json`, never a checked-in fixture. Missing schema
+fails ordinary `flutter test` with setup instructions. `DAPPLE_PARAMS_SCHEMA` can point
+to a freshly dumped schema from another build; `DAPPLE_LIB` can select a host library.
+An explicitly selected input that cannot be loaded also fails. CI generates the native
+schema afresh before running the full Flutter suite, so native/UI range or default drift
+fails the pull request. `tools/check-all.sh` supplies its own freshly built native schema.
+
 ## CLI
 
 ```

@@ -279,6 +279,8 @@ bool pipelineSelfTest(const std::shared_ptr<Context>& ctx, std::string& report) 
     job.request.bakeSize = 33;
     job.fastOptions = fo;
     job.store = &store;
+    job.source = engine::frameSourceSpec(store, job.source.workingWidth, job.source.workingHeight,
+                                         job.source.region, job.hostWorking != nullptr, job.source.analysisEdge);
     FrameResult res;
     const bool rendered = es.renderFrame(job, res);
     if (!cpu || !rendered || !res.rgba || res.w != w || res.h != h) {
@@ -352,6 +354,8 @@ double warmFilm(const std::shared_ptr<Context>& ctx, std::string& note, bool* wr
     fo.coarseFilm = t.active && std::string(t.active) != "film_strength";
     job.fastOptions = fo;
     job.store = &store;
+    job.source = engine::frameSourceSpec(store, job.source.workingWidth, job.source.workingHeight,
+                                         job.source.region, job.hostWorking != nullptr, job.source.analysisEdge);
     FrameResult res;
     if (!es.renderFrame(job, res)) note += (note.empty() ? "" : "; ") + res.error;
     if (wrong && !t.grain && t.q == SpatialQuality::Interactive && !res.rgba)
@@ -591,6 +595,8 @@ void measureFilmV3(const std::shared_ptr<Context>& ctx, const char* stock, std::
       job.request.bakeSize = 33;
       job.fastOptions = fo;
       job.store = &store;
+      job.source = engine::frameSourceSpec(store, job.source.workingWidth, job.source.workingHeight,
+                                           job.source.region, job.hostWorking != nullptr, job.source.analysisEdge);
       FrameResult res;
       const auto t0 = Clk::now();
       const bool ok = es.renderFrame(job, res);
@@ -628,6 +634,8 @@ void measureFilmV3(const std::shared_ptr<Context>& ctx, const char* stock, std::
       job.request.interactive = true;
       job.fastOptions = fo;
       job.store = &istore;
+      job.source = engine::frameSourceSpec(istore, job.source.workingWidth, job.source.workingHeight,
+                                           job.source.region, job.hostWorking != nullptr, job.source.analysisEdge);
       FrameResult res;
       const auto t0 = Clk::now();
       const bool ok = es.renderFrame(job, res);

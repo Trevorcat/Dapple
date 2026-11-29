@@ -9,6 +9,10 @@
 #include "engine/nodes/merge/merge_plane.h"
 #endif
 
+using namespace dapple;
+using namespace capi;
+namespace fs = std::filesystem;
+
 namespace {
 
 Result<std::unique_ptr<DappleSession>> adoptMergeSource(mergeutil::Source source) {

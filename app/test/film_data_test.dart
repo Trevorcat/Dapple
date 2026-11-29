@@ -85,7 +85,10 @@ void main() {
     });
 
     test('no trademark in the UI sources (licence attribution aside)', () {
-      final bad = RegExp(r'Kodak|Fujifilm|Portra(?!it)|Ektar|Velvia|Provia|Kodachrome|Ektachrome|富士|柯达', caseSensitive: false);
+      final bad = RegExp(r'\b(?:Kodak|Fujifilm|Portra(?!it)|Ektar|Velvia|Provia|Kodachrome|Ektachrome)\b|富士|柯达', caseSensitive: false);
+      expect(bad.hasMatch('exportRange'), isFalse);
+      expect(bad.hasMatch('Portra 400'), isTrue);
+      expect(bad.hasMatch('Kodak'), isTrue);
       final hits = <String>[];
       for (final f in Directory('lib').listSync(recursive: true).whereType<File>().where((f) => f.path.endsWith('.dart'))) {
         if (f.path.endsWith('film_names.dart') || f.path.endsWith('film_fixture.dart')) continue;

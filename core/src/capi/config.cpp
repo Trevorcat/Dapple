@@ -1,5 +1,9 @@
 #include "session.h"
 
+using namespace dapple;
+using namespace capi;
+namespace fs = std::filesystem;
+
 // ---- optional GPU backend (core/gpu): runtime flag + status ----
 int32_t dapple_gpu_set_enabled(int32_t mode) {
 #ifdef DAPPLE_HAVE_GPU

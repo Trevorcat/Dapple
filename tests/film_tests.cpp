@@ -2199,6 +2199,7 @@ void testDevelopFilmIntegration() {
 
 void testFilmCApi() {
   auto lib = library();
+  CHECK(lib != nullptr);
   if (!lib) return;
   film::setLibrary(nullptr);
   {
@@ -2206,7 +2207,9 @@ void testFilmCApi() {
     CHECK(none && std::string(none).find("\"loaded\":false") != std::string::npos);
     dapple_free_string(none);
   }
-  const fs::path pack = kData / "dapple.dfp";
+  const char* envPack = std::getenv("DAPPLE_TEST_PACK");
+  const fs::path pack = envPack ? fs::path(envPack) : kData / "dapple.dfp";
+  CHECK(fs::exists(pack));
   if (!fs::exists(pack)) return;
   const std::string path = pack.string();
   CHECK(dapple_film_load_pack("definitely/not/there.dfp") == DAPPLE_ERROR);

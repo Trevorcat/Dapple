@@ -1,5 +1,9 @@
 #include "session.h"
 
+using namespace dapple;
+using namespace capi;
+namespace fs = std::filesystem;
+
 // ---- local adjustments (docs/engine/pipeline-architecture.md section 40) ----------------------------------------------------------------
 int32_t dapple_mask_raster_set(const char* id, int32_t w, int32_t h, const uint8_t* bytes, int32_t stride) {
   return guarded(

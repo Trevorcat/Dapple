@@ -1,5 +1,9 @@
 #include "session.h"
 
+using namespace dapple;
+using namespace capi;
+namespace fs = std::filesystem;
+
 namespace {
 
 // What the AI service needs of a session: the photo's identity (hash of the decoded scene-linear picture) and its neutral rendition: default

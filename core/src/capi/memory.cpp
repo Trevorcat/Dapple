@@ -7,6 +7,10 @@
 #include <TargetConditionals.h>
 #endif
 
+using namespace dapple;
+using namespace capi;
+namespace fs = std::filesystem;
+
 static char* memoryJsonImpl();
 char* dapple_memory_json(void) { return guarded([&]() -> char* { return memoryJsonImpl(); }, nullptr); }
 static char* memoryJsonImpl() {

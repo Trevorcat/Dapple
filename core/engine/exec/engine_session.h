@@ -5,6 +5,7 @@
 // nodes through the ResultCache (host_tables.cpp; the assembled bake in kBakeSlot), then plans the same graph and runs it on the GPU executor
 // where it supports the plan (gpu_dispatch.cpp), otherwise the CPU executor on that same graph. The C layer keeps everything in front of it (parsing, LUT, scaled
 // source, proxy). The session's ResultCache also holds the GPU executor's device copies (device slots) under one budget.
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -73,6 +74,8 @@ struct FrameSourceSpec {
 // resolved working extent and region; this does not allocate pixels.
 FrameSourceSpec frameSourceSpec(const SourceStore& store, int workingWidth, int workingHeight,
                                 const RenderRegion& region, bool completeWorking, int analysisEdge);
+// Host adapters use the same specification; the supplied image is the complete source.
+FrameSourceSpec frameSourceSpec(const SourceImage& host);
 
 struct FrameJob {
   const EditParams& params;
@@ -87,7 +90,9 @@ struct FrameJob {
   FrameJob(const EditParams& p,engine::point::Params& resolved,const SourceImage& host,const SourceImage* tone,
            const CameraProfile& profile,const Lut3D* table,FrameRequest rq={},FastOptions fast={},SourceStore* pixels=nullptr)
       :params(p),point(resolved),hostWorking(&host),tableGuide(&host),proxy(tone),camera(profile),lut(table),
-       request(std::move(rq)),fastOptions(std::move(fast)),store(pixels){}
+       request(std::move(rq)),fastOptions(std::move(fast)),store(pixels),
+       source(pixels ? frameSourceSpec(*pixels,host.linear.width,host.linear.height,{},true,
+                                       std::max(host.linear.width,host.linear.height)) : frameSourceSpec(host)){}
   FrameJob(const EditParams& p,engine::point::Params& resolved,const CameraProfile& profile,const Lut3D* table=nullptr)
       :params(p),point(resolved),camera(profile),lut(table){}
   FrameRequest request;       // bakeSize = n as the C layer resolved it
@@ -128,23 +133,11 @@ struct FrameJob {
   ImageF* outFloat = nullptr;
   // Video clips: the frame-global solves (dehaze, detail base) are found under the keys of frame index 0, i.e. they are held from the reference frame.
   bool holdSolves = false;
-  // Explicit specification extent, independent of table-guide dimensions.
-  // Host-only jobs default to their real working image dimensions. Callers
-  // requesting another source specification provide it once, before dispatch.
-  // `source` is the same contract in structured form (canonical identity/scene,
-  // working extent, region parent, analysis guide extent); the legacy fields
-  // remain for host-only test jobs.
+  // The one source contract for every adapter, including host-only frames.
   FrameSourceSpec source;
-  int workingWidth = 0,workingHeight = 0;
-  std::pair<int,int> workingExtent() const;
-  std::uint64_t sourceIdentity() const {
-    if (source.identity) return source.identity;
-    return store ? store->identity() : 0;
-  }
-  bool sceneReferred() const {
-    if (source.hasCanonical()) return source.sceneReferred;
-    return store ? store->sceneReferred() : hostWorking ? hostWorking->sceneReferred : tableGuide ? tableGuide->sceneReferred : true;
-  }
+  std::pair<int,int> workingExtent() const { return {source.workingWidth, source.workingHeight}; }
+  std::uint64_t sourceIdentity() const { return source.identity; }
+  bool sceneReferred() const { return source.sceneReferred; }
   // Exactly one output destination may be active (rgba is the implicit third).
   bool hasOutputTarget() const { return gpuTarget != nullptr || outputTarget.external != nullptr || bool(outputTarget.sink); }
   const SourceImage& tables() const { return *(tableGuide ? tableGuide : hostWorking); }

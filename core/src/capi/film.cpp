@@ -1,14 +1,18 @@
 #include "session.h"
 
+using namespace dapple;
+using namespace capi;
+namespace fs = std::filesystem;
+
 namespace {
 
 // Build before acquiring match/worker locks. A match worker never takes the
 // source/device gate while the frame waits for its match lock.
 void ensureFilmProxy(DappleSession* session){
-  {std::lock_guard lock(session->matchMtx);if(session->keyProxy)return;}
+  {std::lock_guard lock(session->film.matchMtx);if(session->film.keyProxy)return;}
   auto proxy=capi::sourceGuide(session,256);
   if(!proxy)throw std::runtime_error(proxy.error().message);
-  std::lock_guard lock(session->matchMtx);if(!session->keyProxy)session->keyProxy=std::move(*proxy);
+  std::lock_guard lock(session->film.matchMtx);if(!session->film.keyProxy)session->film.keyProxy=std::move(*proxy);
 }
 void ensurePhotoId(DappleSession* session){
   std::call_once(session->photoIdOnce,[&]{
@@ -27,31 +31,31 @@ void ensurePhotoId(DappleSession* session){
   });
 }
 
-// Computes (and stores in the session's key list) the film match of `params`. The caller holds s->matchMtx (filmCache and the proxy belong to it).
+// Computes (and stores in the session's key list) the film match of `params`. The caller holds s->film.matchMtx (the cache and proxy belong to film).
 FilmExposure computeFilmMatch(DappleSession* s, const EditParams& params, const std::string& lutFile, const std::string& key, bool interactive, bool uncached, float warmPrintEv = std::nanf("")) {
-  if(!s->keyProxy)throw std::runtime_error("film proxy was not prepared before matching");
+  if(!s->film.keyProxy)throw std::runtime_error("film proxy was not prepared before matching");
   std::shared_ptr<const Lut3D> lut;
   if (!lutFile.empty()) lut = loadLut(lutFile);
-  s->filmCache.proxyOwner = s->keyProxy;
-  s->filmCache.lutOwner = lut;
+  s->film.filmCache.proxyOwner = s->film.keyProxy;
+  s->film.filmCache.lutOwner = lut;
   struct HintScope {  // warm start of the print-pad solve: the previous landed print EV of this stock (interactive background solves only)
     explicit HintScope(float v) { dapple::filmPrintStartHint() = v; }
     ~HintScope() { dapple::filmPrintStartHint() = std::nanf(""); }
   } hintScope(warmPrintEv);
-  const FilmExposure ev = uncached ? matchFilmExposure(params, *s->camera, lut.get(), *s->keyProxy)
-                                   : matchFilmExposureCached(params, *s->camera, lut.get(), lutFile, *s->keyProxy, s->filmCache, !interactive);
+  const FilmExposure ev = uncached ? matchFilmExposure(params, *s->camera, lut.get(), *s->film.keyProxy)
+                                   : matchFilmExposureCached(params, *s->camera, lut.get(), lutFile, *s->film.keyProxy, s->film.filmCache, !interactive);
   const bool warmed = std::isfinite(warmPrintEv) && params.filmPrint != 0.f;  // a warm-started print solve is within its tolerance of the cold one, not equal: settled frames solve cold
-  const bool exact = uncached || (!s->filmCache.lastApprox && !warmed);
-  std::lock_guard<std::mutex> lock(s->keyMtx);
-  for (auto it = s->filmKeys.begin(); it != s->filmKeys.end(); ++it)
+  const bool exact = uncached || (!s->film.filmCache.lastApprox && !warmed);
+  std::lock_guard<std::mutex> lock(s->film.keyMtx);
+  for (auto it = s->film.filmKeys.begin(); it != s->film.filmKeys.end(); ++it)
     if (it->key == key) {
-      s->filmKeys.erase(it);
+      s->film.filmKeys.erase(it);
       break;
     }
-  if (s->filmKeys.size() >= 12) s->filmKeys.erase(s->filmKeys.begin());
-  s->filmKeys.push_back({key, ev, exact});
-  s->lastMatchStock = params.filmStock;
-  s->stockLast[params.filmStock] = ev;
+  if (s->film.filmKeys.size() >= 12) s->film.filmKeys.erase(s->film.filmKeys.begin());
+  s->film.filmKeys.push_back({key, ev, exact});
+  s->film.lastMatchStock = params.filmStock;
+  s->film.stockLast[params.filmStock] = ev;
   return ev;
 }
 
@@ -68,7 +72,7 @@ void queueFilmMatch(DappleSession* s, const EditParams& params, const std::strin
   if (!lease) return;
   bool started = false;
   try {
-    started = s->filmAsync.publish(params, lutFile, key);
+    started = s->film.async.publish(params, lutFile, key);
   } catch (...) {
     return;  // publish sets running_ last; a throw before it leaves no worker flag
   }
@@ -79,36 +83,36 @@ void queueFilmMatch(DappleSession* s, const EditParams& params, const std::strin
         dapple::ThreadPool::tlUse() = &dapple::ThreadPool::background();
         sys::utilityQos();
         for (;;) {
-          auto job = s->filmAsync.take();
+          auto job = s->film.async.take();
           if (!job) {
-            if (s->filmAsync.finishIfIdle()) break;
+            if (s->film.async.finishIfIdle()) break;
             continue;
           }
           try {
             dapple::ftrace::Busy traceBusy(dapple::ftrace::S().bgMatch);
-            std::lock_guard<std::mutex> ml(s->matchMtx);
+            std::lock_guard<std::mutex> ml(s->film.matchMtx);
             bool hit = false;
             {
-              std::lock_guard<std::mutex> kl(s->keyMtx);
-              for (auto& e : s->filmKeys) hit |= e.key == job->key;
+              std::lock_guard<std::mutex> kl(s->film.keyMtx);
+              for (auto& e : s->film.filmKeys) hit |= e.key == job->key;
             }
             float warm = std::nanf("");
             {
-              std::lock_guard<std::mutex> kl(s->keyMtx);
-              auto it = s->stockLast.find(job->params.filmStock);
-              if (it != s->stockLast.end()) warm = it->second.printEv;
+              std::lock_guard<std::mutex> kl(s->film.keyMtx);
+              auto it = s->film.stockLast.find(job->params.filmStock);
+              if (it != s->film.stockLast.end()) warm = it->second.printEv;
             }
             if (!hit) computeFilmMatch(s, job->params, job->lut, job->key, true, false, warm);
           } catch (...) {
           }
-          if (s->filmAsync.idle()) dapple::engine::filmnode::notifyRepaintIfMatchStale();
+          if (s->film.async.idle()) dapple::engine::filmnode::notifyRepaintIfMatchStale();
         }
       } catch (...) {
-        s->filmAsync.rollbackStart();
+        s->film.async.rollbackStart();
       }
     }).detach();
   } catch (...) {  // the local lease still holds the registration during this access
-    s->filmAsync.rollbackStart();
+    s->film.async.rollbackStart();
   }
 }
 
@@ -156,7 +160,7 @@ EditParams withFilmKey(DappleSession* s, EditParams params, const char* lutPath,
   }();
   bool repaintSoon = false;
   {
-    std::lock_guard<std::mutex> lock(s->keyMtx);
+    std::lock_guard<std::mutex> lock(s->film.keyMtx);
     // Interactive frames (async match on): the match values a frame uses ease toward their target instead of stepping when a background solve lands
     // (section 57). `target` = the exact cached value (hits too) or the newest landed match of this stock; `direct` = take it as it is.
     static const bool easeOff = [] {  // DAPPLE_FILM_EASE=0: the match values step as before (A/B switch, the test)
@@ -165,11 +169,11 @@ EditParams withFilmKey(DappleSession* s, EditParams params, const char* lutPath,
     }();
     auto easeTo = [&](const FilmExposure& target, bool direct, int kind) {
       const double now = filmNowSeconds();
-      auto& u = s->filmUsed;
+      auto& u = s->film.filmUsed;
       const bool sameStock = u.valid && u.stock == params.filmStock;
       const double dt = now - u.t;
       float ev = target.filmEv, pev = target.printEv;
-      if (u.valid && !direct && !easeOff && dt <= 0.5 && (sameStock || !s->stockLast.count(params.filmStock))) {
+      if (u.valid && !direct && !easeOff && dt <= 0.5 && (sameStock || !s->film.stockLast.count(params.filmStock))) {
         const float a = float(1.0 - std::exp(-std::max(dt, 0.0) / kFilmEaseSeconds));
         ev = u.ev + (target.filmEv - u.ev) * a;
         pev = u.pev + (target.printEv - u.pev) * a;
@@ -188,7 +192,7 @@ EditParams withFilmKey(DappleSession* s, EditParams params, const char* lutPath,
     const bool easing = asyncOn && interactive && !uncached;
     // A result that interpolated remembered medians (a print solve while a slider moves) serves interactive frames only; the frame after the
     // drag solves for real (docs/engine/pipeline-architecture.md section 26).
-    for (auto& e : s->filmKeys)
+    for (auto& e : s->film.filmKeys)
       if (e.key == key && (e.exact || interactive)) {
         const int kind = e.exact ? dapple::ftrace::kMatchHit : dapple::ftrace::kMatchInterp;
         if (easing) {
@@ -205,21 +209,21 @@ EditParams withFilmKey(DappleSession* s, EditParams params, const char* lutPath,
         if (repaintSoon) dapple::engine::filmnode::requestRepaintSoon();
         return params;
       }
-    if (easing && !s->filmKeys.empty()) {  // any stock: while another stock is selected the frame shows the previous stock too
+    if (easing && !s->film.filmKeys.empty()) {  // any stock: while another stock is selected the frame shows the previous stock too
       // The newest landed match of this stock now (a stock the map visited before shows its own match at once), the new one on the background pool.
       // A stock without a match: the previous stock's film EV and the neutral print EV 0 (the value of its prebaked coarse table), eased from what the
       // last frame showed; the repaint hook refines after the match lands.
-      auto it = s->stockLast.find(params.filmStock);
-      const bool known = it != s->stockLast.end();
-      FilmExposure target = known ? it->second : FilmExposure{s->filmKeys.back().ev.filmEv, 0.f};
-      easeTo(target, known && !(s->filmUsed.valid && s->filmUsed.stock == params.filmStock), dapple::ftrace::kMatchStalePrev);
+      auto it = s->film.stockLast.find(params.filmStock);
+      const bool known = it != s->film.stockLast.end();
+      FilmExposure target = known ? it->second : FilmExposure{s->film.filmKeys.back().ev.filmEv, 0.f};
+      easeTo(target, known && !(s->film.filmUsed.valid && s->film.filmUsed.stock == params.filmStock), dapple::ftrace::kMatchStalePrev);
       dapple::engine::filmnode::markMatchStale();
       queueFilmMatch(s, params, lutFile, key);
       if (repaintSoon) dapple::engine::filmnode::requestRepaintSoon();
       return params;
     }
   }
-  std::lock_guard<std::mutex> ml(s->matchMtx);
+  std::lock_guard<std::mutex> ml(s->film.matchMtx);
   double traceMatchMs = 0;
   FilmExposure ev;
   {
@@ -235,8 +239,8 @@ EditParams withFilmKey(DappleSession* s, EditParams params, const char* lutPath,
   params.filmKeyEv = ev.filmEv;
   params.filmPrintEv = ev.printEv;
   if (asyncOn && interactive && !uncached) {  // the first frame of a drag solved for itself: the next ones ease from what it showed
-    std::lock_guard<std::mutex> lock(s->keyMtx);
-    s->filmUsed = {true, params.filmStock, ev.filmEv, ev.printEv, filmNowSeconds()};
+    std::lock_guard<std::mutex> lock(s->film.keyMtx);
+    s->film.filmUsed = {true, params.filmStock, ev.filmEv, ev.printEv, filmNowSeconds()};
   }
   return params;
 }
@@ -371,10 +375,10 @@ char* dapple_session_film_pad_json(DappleSession* session, const char* params_js
         const std::string lutFile = params.lutPath;
         FilmPadInfo pad;
         {
-          std::lock_guard<std::mutex> lock(session->keyMtx);
+          std::lock_guard<std::mutex> lock(session->film.keyMtx);
           std::shared_ptr<const Lut3D> lut;
           if (!lutFile.empty()) lut = loadLut(lutFile);
-          pad = filmPadFor(params, *session->camera, lut.get(), *session->keyProxy);
+          pad = filmPadFor(params, *session->camera, lut.get(), *session->film.keyProxy);
         }
         char buf[1800];
         if (!pad.ok) return dupString("{\"ok\":false}");

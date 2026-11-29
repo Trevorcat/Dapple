@@ -3,6 +3,10 @@
 #include "dapple/motion_photo.h"
 #include "../support/json_lite.h"
 
+using namespace dapple;
+using namespace capi;
+namespace fs = std::filesystem;
+
 namespace {
 
 // Opens the object; the caller appends further members and the closing brace.

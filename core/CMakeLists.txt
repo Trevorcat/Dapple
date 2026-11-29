@@ -3,6 +3,7 @@ add_library(dapple_core STATIC
   src/catalog/camera.cpp
   src/pipeline/developer.cpp
   src/params/edit_params.cpp
+  src/params/edit_params_schema.cpp
   src/params/edit_params_json.cpp
   src/adjustments/local/local_adjust.cpp
   src/adjustments/local/local_eval.cpp

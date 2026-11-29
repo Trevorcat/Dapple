@@ -414,6 +414,8 @@ struct VideoFrameSession::Impl {
     } else if (cfg.allowGpu) {
       store = std::make_unique<MemorySourceStore>(src);
       job.store = store.get();
+      job.source = engine::frameSourceSpec(*store, job.source.workingWidth, job.source.workingHeight,
+                                           job.source.region, job.hostWorking != nullptr, job.source.analysisEdge);
     }
     FrameResult res;
     if (!es.renderFrame(job, res)) {

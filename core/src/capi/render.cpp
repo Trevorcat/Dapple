@@ -4,6 +4,10 @@
 #include "engine/exec/device_source.h"
 #endif
 
+using namespace dapple;
+using namespace capi;
+namespace fs = std::filesystem;
+
 namespace capi {
 
 std::shared_ptr<dapple::engine::SourceStore> sourceStoreShared(DappleSession* s) {

@@ -1,5 +1,9 @@
 #include "session.h"
 
+using namespace dapple;
+using namespace capi;
+namespace fs = std::filesystem;
+
 namespace capi {
 
 // ---- streaming export (docs/engine/pipeline-architecture.md section 42) -------------------------------------------------------------------

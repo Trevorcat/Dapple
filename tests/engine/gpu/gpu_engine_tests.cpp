@@ -374,6 +374,8 @@ int testSelect() {
     job.request.bakeSize = 33;
     job.fastOptions = fo;
     job.store = &store;
+    job.source = engine::frameSourceSpec(store, job.source.workingWidth, job.source.workingHeight,
+                                         job.source.region, job.hostWorking != nullptr, job.source.analysisEdge);
     if(sinkFrame)job.outputTarget.sink=[&](int,int,int,int,const std::uint8_t*,std::size_t){++sinkCalls;return true;};
     engine::FrameResult res;
     const bool ok = es.renderFrame(job, res);
@@ -607,6 +609,8 @@ int testConcurrency() {
     job.request.interactive = interactive;
     job.fastOptions.spatial = interactive ? SpatialQuality::Interactive : SpatialQuality::Full;
     job.store = &rig.store;
+    job.source = engine::frameSourceSpec(rig.store, job.source.workingWidth, job.source.workingHeight,
+                                         job.source.region, job.hostWorking != nullptr, job.source.analysisEdge);
     engine::FrameResult res;
     Out o;
     o.ok = rig.es.renderFrame(job, res) && res.rgba && res.executor != "cpu";
@@ -837,6 +841,8 @@ int probeChild(const std::string& dir) {
     engine::FrameJob job{p, r, src, nullptr, cams.resolve("", ""), nullptr, {}, {}, {}};
     job.request.bakeSize = 33;
     job.store = &store;
+    job.source = engine::frameSourceSpec(store, job.source.workingWidth, job.source.workingHeight,
+                                         job.source.region, job.hostWorking != nullptr, job.source.analysisEdge);
     engine::FrameResult res;
     if (es.renderFrame(job, res)) {
       firstExec = res.executor;
@@ -855,6 +861,8 @@ int probeChild(const std::string& dir) {
     engine::FrameJob job{p, r, src, nullptr, cams.resolve("", ""), nullptr, {}, {}, {}};
     job.request.bakeSize = 33;
     job.store = &store;
+    job.source = engine::frameSourceSpec(store, job.source.workingWidth, job.source.workingHeight,
+                                         job.source.region, job.hostWorking != nullptr, job.source.analysisEdge);
     engine::FrameResult res;
     if (es.renderFrame(job, res)) {
       lastExec = res.executor;
