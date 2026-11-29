@@ -54,6 +54,26 @@ struct TableKeys {
 };
 TableKeys effectiveTableKeys(const Graph& g, const ParamSet& ps, int nLattice);
 
+// One explicit description of the pixels a frame executes on. The canonical
+// store is the only source of truth; workingWidth/Height are the execution
+// extent (already including the parent geometry of a region), and the
+// analysis guide has its own extent. None of these is inferred from another
+// image's dimensions.
+struct FrameSourceSpec {
+  int canonicalWidth = 0, canonicalHeight = 0;
+  int workingWidth = 0, workingHeight = 0;
+  RenderRegion region{};              // parent-space geometry of a region frame
+  std::uint64_t identity = 0;         // SourceStore::identity(), 0 = host-only
+  bool sceneReferred = true;
+  bool completeWorking = false;       // hostWorking is a real complete source, never a guide
+  int analysisEdge = 0;               // long edge of tableGuide/proxy (independent of working)
+  bool hasCanonical() const { return canonicalWidth > 0 && canonicalHeight > 0; }
+};
+// Derives the spec from a canonical store. The caller supplies the already
+// resolved working extent and region; this does not allocate pixels.
+FrameSourceSpec frameSourceSpec(const SourceStore& store, int workingWidth, int workingHeight,
+                                const RenderRegion& region, bool completeWorking, int analysisEdge);
+
 struct FrameJob {
   const EditParams& params;
   engine::point::Params& point;
@@ -75,6 +95,13 @@ struct FrameJob {
   // Canonical immutable pixels shared by executor bindings. The working extent
   // is explicit; a missing host binding is prepared from this store by the engine.
   SourceStore* store = nullptr;
+  // Cache-aware guide lookup (the C layer's source guide cache). The engine
+  // uses it for the bounded HDR/tone proxies; it is never the complete source.
+  std::function<Result<std::shared_ptr<SourceImage>>(int)> guideProvider;
+  // Frame-owned preparation from `store`; kept alive for the whole execution.
+  // The pointers in hostWorking/point.hdrProxy are only borrowed from these.
+  std::shared_ptr<SourceImage> ownedWorking;
+  std::shared_ptr<SourceImage> ownedHdrProxy;
   float resizeSharpen = 0.f;  // extra output sharpening when the GPU downscales (export), 0 for frames
   // GPU only, zero readback (docs/engine/present.md): the final 8-bit picture is copied into this image, which belongs to the
   // presenter (hal::ExternalImage: VkImage + layouts + semaphores). On success FrameResult::rgba stays null and `external` is
@@ -104,9 +131,22 @@ struct FrameJob {
   // Explicit specification extent, independent of table-guide dimensions.
   // Host-only jobs default to their real working image dimensions. Callers
   // requesting another source specification provide it once, before dispatch.
+  // `source` is the same contract in structured form (canonical identity/scene,
+  // working extent, region parent, analysis guide extent); the legacy fields
+  // remain for host-only test jobs.
+  FrameSourceSpec source;
   int workingWidth = 0,workingHeight = 0;
   std::pair<int,int> workingExtent() const;
-  bool sceneReferred() const { return store ? store->sceneReferred() : hostWorking ? hostWorking->sceneReferred : tableGuide ? tableGuide->sceneReferred : true; }
+  std::uint64_t sourceIdentity() const {
+    if (source.identity) return source.identity;
+    return store ? store->identity() : 0;
+  }
+  bool sceneReferred() const {
+    if (source.hasCanonical()) return source.sceneReferred;
+    return store ? store->sceneReferred() : hostWorking ? hostWorking->sceneReferred : tableGuide ? tableGuide->sceneReferred : true;
+  }
+  // Exactly one output destination may be active (rgba is the implicit third).
+  bool hasOutputTarget() const { return gpuTarget != nullptr || outputTarget.external != nullptr || bool(outputTarget.sink); }
   const SourceImage& tables() const { return *(tableGuide ? tableGuide : hostWorking); }
 };
 

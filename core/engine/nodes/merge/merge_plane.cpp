@@ -186,9 +186,12 @@ class PlaneSource final:public SourceStore{
     window_=std::move(*pixels);pitch=std::size_t(w)*3;return window_.data.data();
   }
   Result<Image> deviceWindowInto(int x,int y,int w,int h,const Image& target,const Checkpoint& check={})override{
-    if(check)check();auto pixels=rgb({x,y,w,h});if(!pixels)return std::unexpected(pixels.error());
-    auto host=std::make_shared<SourceImage>();host->linear=std::move(*pixels);host->meta=metadata_;host->sceneReferred=scene_;
-    return hostWindowSource(host)->deviceWindowInto(0,0,w,h,target,check);
+    // File-backed planes already hold their pixels in the packed RGBA32F
+    // layout the device target uses. Reuse Plane::load so the window goes
+    // packed -> staging -> shared HAL upload, never packed -> RGB floats ->
+    // temporary SourceImage -> repacked upload.
+    Image reusable=target;
+    return plane_->load({x,y,w,h},reusable,check);
   }
   bool attachHostBacking(const std::shared_ptr<SourceImage>& backing)override{std::lock_guard lock(mutex_);if(ready_)return host_==backing;host_=backing;return bool(backing);}
   std::shared_ptr<const SourceImage> hostBacking()const override{std::lock_guard lock(mutex_);return ready_?host_:nullptr;}

@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <thread>
 #ifdef _WIN32
@@ -26,6 +27,7 @@
 #include "colour_metrics.h"
 #include "dapple/camera.h"
 #include "dapple/edit_params.h"
+#include "dapple/image.h"
 #include "engine/nodes/point/point.h"
 #include "dapple/tone.h"
 #include "engine/exec/cpu_executor.h"
@@ -695,6 +697,110 @@ void testExport60() {
 #endif
 }
 
+// No-host source preparation: the C layer passes only the canonical store,
+// the explicit spec and a bounded guide callback. HDR reads the bounded proxy;
+// reshape binds geometry without a GPU-side full download. A CPU fallback
+// still reads the same store inside renderFull when execution needs pixels.
+void testSourcePreparation() {
+  const SourceImage full = makeScene(160, 120, true, 61);
+  MemorySourceStore store(full);
+  auto guide = std::make_shared<SourceImage>();
+  guide->meta = full.meta;
+  guide->sceneReferred = full.sceneReferred;
+  guide->linear = resizeToLongEdge(full.linear, 80);
+  const auto spec = frameSourceSpec(store, 160, 120, RenderRegion{}, false, 80);
+
+  {
+    EditParams p;
+    p.hdr = 50.f;
+    engine::point::Params point = engine::point::resolve(p, cam(), nullptr);
+    FrameJob job(p, point, cam(), nullptr);
+    job.store = &store;
+    job.tableGuide = guide.get();
+    job.proxy = guide.get();
+    job.source = spec;
+    job.guideProvider = [guide](int) -> Result<std::shared_ptr<SourceImage>> { return guide; };
+    job.cpuOnly = true;
+    job.request.bakeSize = 33;
+    job.fastOptions.spatial = SpatialQuality::Full;
+    EngineSession session;
+    FrameResult result;
+    CHECK(session.renderFrame(job, result));
+    CHECK(job.hostWorking == nullptr);  // the bounded proxy was not promoted to the working source
+    CHECK(job.ownedHdrProxy != nullptr);
+    CHECK(result.rgba != nullptr && result.w == 160 && result.h == 120);
+    std::free(result.rgba);
+  }
+  {
+    // Intermediate working extent (>512, < native): exercises the strict
+    // two-level area chain and its bounded working-row cache.
+    const SourceImage big = makeScene(1600, 1200, true, 62);
+    MemorySourceStore bigStore(big);
+    auto bigGuide = std::make_shared<SourceImage>();
+    bigGuide->meta = big.meta;
+    bigGuide->sceneReferred = big.sceneReferred;
+    bigGuide->linear = resizeToLongEdge(big.linear, 512);
+    EditParams p;
+    p.hdr = 30.f;
+    engine::point::Params point = engine::point::resolve(p, cam(), nullptr);
+    FrameJob job(p, point, cam(), nullptr);
+    job.store = &bigStore;
+    job.tableGuide = bigGuide.get();
+    job.proxy = bigGuide.get();
+    job.source = frameSourceSpec(bigStore, 800, 600, RenderRegion{}, false, 512);
+    job.guideProvider = [bigGuide](int) -> Result<std::shared_ptr<SourceImage>> { return bigGuide; };
+    job.cpuOnly = true;
+    job.request.bakeSize = 33;
+    job.fastOptions.spatial = SpatialQuality::Full;
+    EngineSession session;
+    FrameResult result;
+    CHECK(session.renderFrame(job, result));
+    CHECK(job.hostWorking == nullptr && job.ownedHdrProxy != nullptr);
+    CHECK(job.ownedHdrProxy && std::max(job.ownedHdrProxy->linear.width, job.ownedHdrProxy->linear.height) <= 512);
+    CHECK(result.rgba != nullptr && result.w == 800 && result.h == 600);
+    std::free(result.rgba);
+  }
+  {
+    EditParams p;
+    p.reshape.push.push_back(ReshapePush{0.03f, false, {0.31f, 0.5f, 0.35f, 0.5f, 0.40f, 0.5f, 0.45f, 0.5f}});
+    engine::point::Params point = engine::point::resolve(p, cam(), nullptr);
+    FrameJob job(p, point, cam(), nullptr);
+    job.store = &store;
+    job.tableGuide = guide.get();
+    job.proxy = guide.get();
+    job.source = spec;
+    job.guideProvider = [guide](int) -> Result<std::shared_ptr<SourceImage>> { return guide; };
+    job.cpuOnly = true;
+    job.request.bakeSize = 33;
+    job.fastOptions.spatial = SpatialQuality::Full;
+    CHECK(job.params.reshape.active());
+    CHECK(point::resolveFrame(point, 160, 120, true, job.fastOptions, nullptr, false).warp.field != nullptr);
+    EngineSession session;
+    FrameResult result;
+    CHECK(session.renderFrame(job, result));
+    CHECK(job.ownedWorking == nullptr && job.hostWorking == nullptr);  // no GPU-side full download
+    CHECK(result.rgba != nullptr && result.w == 160 && result.h == 120);
+    EditParams plain = p;
+    plain.reshape = ReshapeParams{};
+    engine::point::Params plainPoint = engine::point::resolve(plain, cam(), nullptr);
+    FrameJob plainJob(plain, plainPoint, cam(), nullptr);
+    plainJob.store = &store; plainJob.tableGuide = guide.get(); plainJob.proxy = guide.get();
+    plainJob.source = spec;
+    plainJob.guideProvider = [guide](int) -> Result<std::shared_ptr<SourceImage>> { return guide; };
+    plainJob.cpuOnly = true; plainJob.request.bakeSize = 33; plainJob.fastOptions.spatial = SpatialQuality::Full;
+    FrameResult plainResult;
+    CHECK(!plain.reshape.active());
+    CHECK(session.renderFrame(plainJob, plainResult));
+    std::size_t differing = 0;
+    if (result.rgba && plainResult.rgba)
+      for (std::size_t i = 0; i < std::size_t(160) * 120 * 4; ++i)
+        differing += result.rgba[i] != plainResult.rgba[i];
+    CHECK(plainResult.rgba != nullptr && result.rgba != nullptr && differing != 0);
+    std::free(plainResult.rgba);
+    std::free(result.rgba);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -702,7 +808,7 @@ int main(int argc, char** argv) {
     const char* id;
     void (*fn)();
   };
-  const T tests[] = {{"whole", testWhole}, {"tiles", testTiles}, {"tiles_small", testTilesSmall}, {"plan", testPlan}, {"cancel", testCancel}, {"analysis", testAnalysis}, {"resolved", testResolvedDraft}, {"bench", testBench}, {"export60", testExport60}};
+  const T tests[] = {{"whole", testWhole}, {"tiles", testTiles}, {"tiles_small", testTilesSmall}, {"plan", testPlan}, {"cancel", testCancel}, {"analysis", testAnalysis}, {"resolved", testResolvedDraft}, {"sourceprep", testSourcePreparation}, {"bench", testBench}, {"export60", testExport60}};
   if (argc >= 2 && std::string(argv[1]) == "--list") {
     for (const T& t : tests) std::printf("%s\n", t.id);
     return 0;

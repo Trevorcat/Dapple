@@ -58,6 +58,8 @@ float fromHalf(std::uint16_t half) {
   float value; std::memcpy(&value, &bits, 4); return value;
 }
 Result<SourceImage> readHost(const DeviceImageLease& lease, const ShotMetadata& metadata, bool guide = false,int firstRow=0,int rows=0,bool archive=false,int firstColumn=0,int columns=0) {
+  if (lease.ownerContext && lease.ownerContext != lease.context)
+    return fail("device source lease belongs to another Context");
   if (!rows) rows=lease.height;
   if (!columns) columns=lease.width;
   if (firstRow<0 || rows<=0 || rows>lease.height-firstRow || firstColumn<0 || columns<=0 || columns>lease.width-firstColumn) return fail("invalid device readback band");
@@ -116,7 +118,7 @@ Result<std::shared_ptr<const DeviceImageLease>> allocateDeviceImage(
   if (dev.createImage({format, std::uint32_t(width), std::uint32_t(height), 1}, &owner->image) != hal::Status::Ok)
     return fail(dev.lastError());
   auto lease = std::make_shared<DeviceImageLease>();
-  lease->context = context; lease->epoch = context->epoch(); lease->image = owner->image;
+  lease->context = context; lease->ownerContext = context; lease->epoch = context->epoch(); lease->image = owner->image;
   lease->width = width; lease->height = height; lease->sceneReferred = sceneReferred;
   lease->lifetime = owner; lease->transfers = transfers ? std::move(transfers) : std::make_shared<SourceTransfers>();
   ++lease->transfers->imageAllocations;
@@ -151,7 +153,7 @@ std::shared_ptr<SourceStore> DeviceSourceStore::recovery() const {
   std::lock_guard lock(recoveryMutex_);return recovery_;
 }
 std::shared_ptr<const DeviceImageLease> DeviceSourceStore::deviceImage(){
-  return lease_->context&&lease_->epoch==lease_->context->epoch()?lease_:nullptr;
+  return contextOwnsLease() && lease_->context&&lease_->epoch==lease_->context->epoch()?lease_:nullptr;
 }
 bool DeviceSourceStore::hasRecoveryBacking()const{return bool(recovery());}
 Result<void> DeviceSourceStore::setRecoveryBacking(std::shared_ptr<SourceStore> backing){
@@ -160,6 +162,7 @@ Result<void> DeviceSourceStore::setRecoveryBacking(std::shared_ptr<SourceStore> 
   std::lock_guard lock(recoveryMutex_);if(!recovery_)recovery_=std::move(backing);return {};
 }
 Result<std::shared_ptr<const SourceImage>> DeviceSourceStore::materializeHost() {
+  if (!contextOwnsLease()) return fail("device source lease belongs to another Context");
   try {
     std::call_once(once_, [&] {
       std::lock_guard<std::mutex> backingLock(backingMutex_);
@@ -193,6 +196,7 @@ Result<std::shared_ptr<const SourceImage>> DeviceSourceStore::materializeHost() 
   } catch (const std::exception& error) { return fail(error.what()); }
 }
 Result<ImageF> DeviceSourceStore::readRows(int y,int rows) {
+  if (!contextOwnsLease()) return fail("device source lease belongs to another Context");
   if(lease_->epoch!=lease_->context->epoch())if(auto backing=recovery())return backing->readRows(y,rows);
   if (auto backing=hostBacking()) {
     if (y<0 || rows<=0 || rows>height()-y) return fail("invalid source row band");
@@ -205,6 +209,7 @@ Result<ImageF> DeviceSourceStore::readRows(int y,int rows) {
   return std::move(source->linear);
 }
 const float* DeviceSourceStore::window(int x, int y, int w, int h, std::size_t& pitch) {
+  if (!contextOwnsLease()) return nullptr;
   if (x < 0 || y < 0 || w <= 0 || h <= 0 || w > width() - x || h > height() - y) return nullptr;
   if (auto host=hostBacking()) {
     pitch=std::size_t(width())*3;
@@ -401,6 +406,7 @@ class WindowSource final : public SourceStore {
 }
 
 Result<std::shared_ptr<const DeviceImageLease>> DeviceSourceStore::deviceWindow(int x,int y,int w,int h,const std::function<void()>& checkpoint) {
+  if (!contextOwnsLease()) return fail("device source lease belongs to another Context");
   if(lease_->epoch!=lease_->context->epoch())if(auto backing=recovery())return backing->deviceWindow(x,y,w,h,checkpoint);
   if(checkpoint)checkpoint();
   if(x<0||y<0||w<=0||h<=0||w>width()||h>height()||x>width()-w||y>height()-h)return fail("invalid device source window");
@@ -417,6 +423,7 @@ Result<std::shared_ptr<SourceStore>> canonicalWindowSource(const LazyFull& recip
 }
 Result<std::shared_ptr<const DeviceImageLease>> DeviceSourceStore::deviceWindowInto(int x,int y,int w,int h,
     const std::shared_ptr<const DeviceImageLease>& target,const std::function<void()>& checkpoint){
+  if (!contextOwnsLease()) return fail("device source lease belongs to another Context");
   if(lease_->epoch!=lease_->context->epoch())if(auto backing=recovery())return backing->deviceWindowInto(x,y,w,h,target,checkpoint);
 
   if(checkpoint)checkpoint();
@@ -454,6 +461,7 @@ Result<std::shared_ptr<SourceImage>> deviceGuide(const DeviceImageLease& source,
 }
 
 Result<std::shared_ptr<SourceImage>> DeviceSourceStore::guide(int longEdge) {
+  if (!contextOwnsLease()) return fail("device source lease belongs to another Context");
   return guides_.get(longEdge,[&]()->Result<std::shared_ptr<SourceImage>>{
     if(lease_->epoch!=lease_->context->epoch())if(auto backing=recovery())return backing->guide(longEdge);
     if(!runtimeEnabled())return windowGuide(*this,longEdge,metadata_);

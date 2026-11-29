@@ -531,15 +531,19 @@ Blocks resolveFrame(const Params& rp, int srcW, int srcH, bool sceneReferred, co
   if (par && srcW > 0 && srcH > 0)  // a region source (docs section 44): the radii are fractions of the PARENT picture (like the export's)
     scale *= float(std::max(src->parent->fullW, src->parent->fullH)) / float(std::max(srcW, srcH));
   fp.spatialScale = scale;
-  if (src && rp.p.reshape.active() && srcW > 0 && srcH > 0 && !src->linear.empty()) {
-    // portrait reshaping (section 45): the field lives in the photo's normalised space (a region window samples it in its parent's
-    // coordinates), mapped to the frame's source pixels (the GPU store may be a resized copy of `src`: kx, ky source px of `src` per frame px)
-    const int PW = par ? src->parent->fullW : src->linear.width, PH = par ? src->parent->fullH : src->linear.height;
+  if (rp.p.reshape.active() && srcW > 0 && srcH > 0) {
+    // Portrait reshaping is geometry-only: the field lives in the photo's
+    // normalised space, and a region window samples it in its parent's
+    // coordinates. No pixel storage and no synthetic SourceImage are needed;
+    // the real working extent and origin 0 are enough.
+    const int SW = src && src->linear.width > 0 ? src->linear.width : srcW;
+    const int SH = src && src->linear.height > 0 ? src->linear.height : srcH;
+    const int PW = par ? src->parent->fullW : SW, PH = par ? src->parent->fullH : SH;
     fp.warp.field = warp::bind(rp.p.reshape, PW, PH, !exactVariant && opt.spatial == SpatialQuality::Interactive);
     if (fp.warp.field) {
       const warp::Field& f = *fp.warp.field;
-      const float kx = float(src->linear.width) / float(srcW), ky = float(src->linear.height) / float(srcH);
-      const warp::Map m = warp::makeMap(f, src->linear.width, src->linear.height, PW, PH, par ? src->parent->x0 : 0, par ? src->parent->y0 : 0);
+      const float kx = float(SW) / float(srcW), ky = float(SH) / float(srcH);
+      const warp::Map m = warp::makeMap(f, SW, SH, PW, PH, par ? src->parent->x0 : 0, par ? src->parent->y0 : 0);
       fp.warp.ax = m.ax * kx, fp.warp.bx = m.bx, fp.warp.ay = m.ay * ky, fp.warp.by = m.by, fp.warp.lpx = m.lpx / kx;
       fp.warp.pad = int(std::ceil(f.maxDisp * fp.warp.lpx)) + 1;
       fp.geo.useGeo = true;

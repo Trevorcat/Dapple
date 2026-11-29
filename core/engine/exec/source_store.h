@@ -45,7 +45,8 @@ struct SourceTransfers {
 // Read-only, completed pixels. The lifetime owner alone retires this image on
 // its original generation; borrowers must never retire the adopted handle.
 struct DeviceImageLease {
-  std::shared_ptr<gpu::Context> context;
+  std::shared_ptr<gpu::Context> context;       // the Context that currently binds this view
+  std::shared_ptr<gpu::Context> ownerContext;  // the Context that allocated the image
   std::uint64_t epoch = 0;
   hal::ImageH image;
   int width = 0, height = 0;

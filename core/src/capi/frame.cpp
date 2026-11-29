@@ -140,22 +140,25 @@ static bool renderFrame(DappleSession* s,const char* paramsJson,const char* lutP
     srcLong=std::min(own,(need+31)/32*32);
   }
   const auto specification=resize::geom(store->width(),store->height(),srcLong);
-  // Data preparation is explicit and happens once. These consumers need the
-  // actual working pixels; no failure may re-enter a CPU rendering workflow.
-  const bool workingPixels=(rq.flags&DAPPLE_FRAME_EXACT)||params.hdr!=0||!params.local.empty()||params.reshape.active();
-  auto guide=sourceGuide(s,workingPixels?srcLong:1024),proxy=sourceGuide(s,256);
+  // The C layer supplies only the bounded analysis guide/proxy and a guide
+  // callback. The engine owns complete-working preparation (exact/local/
+  // reshape/HDR) from the store and the explicit spec below; no effect flag
+  // materializes a full host image here.
+  auto guide=sourceGuide(s,1024),proxy=sourceGuide(s,256);
   if(!guide||!proxy){setError(!guide?guide.error().message:proxy.error().message);return false;}
-  const SourceImage* working=workingPixels?guide->get():nullptr;
-  if(working&&(working->linear.width!=specification.dw||working->linear.height!=specification.dh)){
-    setError("working source does not match its area specification");return false;
-  }
   const auto started=std::chrono::steady_clock::now();
   auto point=engine::point::resolve(params,*s->camera,lut.get());point.toneReach=toneReach;
   engine::point::setToneProxy(point,proxy->get());
   const double rendererMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
   engine::FrameJob job{params,point,*s->camera,lut.get()};
-  job.hostWorking=working;job.tableGuide=guide->get();job.proxy=proxy->get();job.store=store.get();
+  job.hostWorking=nullptr;job.tableGuide=guide->get();job.proxy=proxy->get();job.store=store.get();
   job.workingWidth=specification.dw;job.workingHeight=specification.dh;
+  // One structured source contract for both executors: canonical identity and
+  // scene, explicit working extent (with the region's parent geometry), and
+  // the analysis guide's own extent. `completeWorking` is false: the engine
+  // prepares real working pixels from the store when they are required.
+  job.source=engine::frameSourceSpec(*store,specification.dw,specification.dh,region,false,1024);
+  job.guideProvider=[s](int edge){return capi::sourceGuide(s,edge);};
   job.matchMs=matchMs;job.rendererMs=rendererMs;
   if(explicitOutput)job.resizeSharpen=.2f;
   if(outputTarget)job.outputTarget=*outputTarget;job.onOutputSize=onSize;
@@ -260,44 +263,45 @@ static int32_t touchHintImpl(DappleSession* session, int32_t burst_ms) {
     return DAPPLE_OK;
   }
   const bool prepareOnly = burst_ms < 0;  // one burst-size frame: builds the plans of that size now (idle), so the first real burst does not
-  bool expected = false;
-  if (!session->hintRunning.compare_exchange_strong(expected, true)) return DAPPLE_OK;
-  std::string json, lut, active;
-  DappleFrameRequest rq{};
-  {
-    std::lock_guard<std::mutex> hl(session->hintMtx);
-    if (!session->hintHave) {
-      session->hintRunning.store(false);
-      return DAPPLE_OK;
-    }
-    json = session->hintJson, lut = session->hintLut, active = session->hintActive;
-    rq = session->hintRq;
-  }
+  // Copy the snapshot and all strings before `begin()`: those copies may
+  // throw, and `running` must not be left true in that case.
+  auto snapshot = session->hint.take();
+  if (!snapshot) return DAPPLE_OK;
+  std::string json = snapshot->json, lut = snapshot->lut, active = snapshot->active;
+  DappleFrameRequest rq = snapshot->rq;
   rq.flags |= DAPPLE_FRAME_INTERACTIVE;
   {  // the burst renders a larger frame than the drag does (DAPPLE_HINT_SCALE, default 3x the long edge): the GPU has to be close to saturated for its governor to step up
     const char* e = std::getenv("DAPPLE_HINT_SCALE");
     const double sc = e ? std::atof(e) : 3.0;
     if (sc > 0.0 && rq.long_edge > 0) rq.long_edge = std::max<std::int32_t>(rq.long_edge, std::int32_t(double(rq.long_edge) * sc));
   }
-  session->matchBusy.fetch_add(1);  // the session destructor waits for the worker
+  // Register before creating the thread; close() closes the registry before
+  // it cancels the burst, so a worker that has not entered yet cannot start
+  // after the session is gone. The shared lease is held locally until after
+  // every fallible step, including a failed std::thread construction.
+  auto lease = session->enterActivity();
+  if (!lease) return DAPPLE_OK;
+  if (!session->hint.begin()) return DAPPLE_OK;  // another burst owns running_
   try {
-  std::thread([session, json, lut, active, rq, burst_ms, prepareOnly]() mutable {
-    tlHintFrame = true;
-    const std::uint64_t seq0 = session->frameSeq.load();
-    const auto t0 = std::chrono::steady_clock::now();
-    rq.active_param = active.empty() ? nullptr : active.c_str();
-    do {
-      DappleImage img{};
-      if (dapple_session_render_frame(session, json.c_str(), lut.empty() ? nullptr : lut.c_str(), &rq, &img, nullptr) != DAPPLE_OK) break;
-      dapple_free_image(&img);
-    } while (!prepareOnly && std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() < double(burst_ms) && session->frameSeq.load() == seq0);
-    session->hintRunning.store(false);
-    session->matchBusy.fetch_sub(1);
-  }).detach();
-  } catch (...) {  // no thread: undo the books (the destructor waits on matchBusy)
-    session->hintRunning.store(false);
-    session->matchBusy.fetch_sub(1);
-    throw;
+    std::thread([session, json, lut, active, rq, burst_ms, prepareOnly, lease]() mutable {
+      // A detached entry point must never let an exception reach
+      // std::terminate; the lease releases the activity on every path.
+      try {
+        tlHintFrame = true;
+        const std::uint64_t seq0 = session->hint.sequence();
+        const auto t0 = std::chrono::steady_clock::now();
+        rq.active_param = active.empty() ? nullptr : active.c_str();
+        do {
+          DappleImage img{};
+          if (dapple_session_render_frame(session, json.c_str(), lut.empty() ? nullptr : lut.c_str(), &rq, &img, nullptr) != DAPPLE_OK) break;
+          dapple_free_image(&img);
+        } while (!prepareOnly && std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() < double(burst_ms) && session->hint.sequence() == seq0);
+      } catch (...) {
+      }
+      session->hint.finish();
+    }).detach();
+  } catch (...) {  // the local lease still holds the registration during this access
+    session->hint.finish();
   }
   return DAPPLE_OK;
 }
@@ -331,16 +335,12 @@ int32_t dapple_session_render_frame(DappleSession* session, const char* params_j
         } keepWarmBracket(!tlHintFrame && !(rq.flags & DAPPLE_FRAME_BACKGROUND));
 #endif
         if (!tlHintFrame) {  // a real frame: remembered for the touch hint, and it ends a running burst
-          session->frameSeq.fetch_add(1, std::memory_order_relaxed);
+          session->hint.bump();
           if ((rq.flags & DAPPLE_FRAME_INTERACTIVE) && params_json) {
-            std::lock_guard<std::mutex> hl(session->hintMtx);
-            session->hintJson = params_json;
-            session->hintLut = lut_path ? lut_path : "";
-            session->hintActive = rq.active_param ? rq.active_param : "";
-            session->hintRq = rq;
-            session->hintRq.active_param = nullptr;
-            session->hintRq.external = nullptr;
-            session->hintHave = true;
+            DappleFrameRequest snapshot = rq;
+            snapshot.active_param = nullptr;
+            snapshot.external = nullptr;
+            session->hint.publish(params_json, lut_path, rq.active_param, snapshot);
           }
         }
         bool ok = false;
@@ -389,7 +389,6 @@ int32_t dapple_session_render_frame(DappleSession* session, const char* params_j
 int32_t dapple_session_cancel(DappleSession* session) {
   if (!session) return DAPPLE_ERROR;
   session->engine.cancel();  // lock-free: the render in flight (any thread) polls the ticket
-  session->exportEngine.cancel();
   return DAPPLE_OK;
 }
 
@@ -489,7 +488,7 @@ int32_t dapple_session_base_previews(DappleSession* session, const char* params_
         tlSwatchGpu = 0;
         const auto tBatch = std::chrono::steady_clock::now();
         for (int i = 0; i < n && !cancelled(); ++i) {
-          while ((sys::interacting() || session->hintRunning.load()) && !cancelled()) std::this_thread::sleep_for(std::chrono::milliseconds(4));
+          while ((sys::interacting() || session->hint.running()) && !cancelled()) std::this_thread::sleep_for(std::chrono::milliseconds(4));
           if (cancelled()) break;
           EditParams p = base;
           std::string id = base_ids && base_ids[i] ? base_ids[i] : "";

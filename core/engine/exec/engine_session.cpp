@@ -4,6 +4,7 @@
 // whose bound blocks turn out to be the identity (HDR once the tone table is known) are elided by the planner.
 #include "engine/exec/engine_session.h"
 
+#include "dapple/image.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -340,7 +341,134 @@ std::string executorStatsJson() {
 
 EngineSession::EngineSession() : id_(g_nextId.fetch_add(1)) {}
 
+FrameSourceSpec frameSourceSpec(const SourceStore& store, int workingWidth, int workingHeight,
+                                const RenderRegion& region, bool completeWorking, int analysisEdge) {
+  FrameSourceSpec spec;
+  spec.canonicalWidth = store.width();
+  spec.canonicalHeight = store.height();
+  spec.workingWidth = workingWidth;
+  spec.workingHeight = workingHeight;
+  spec.region = region;
+  spec.identity = store.identity();
+  spec.sceneReferred = store.sceneReferred();
+  spec.completeWorking = completeWorking;
+  spec.analysisEdge = analysisEdge;
+  return spec;
+}
+
+namespace {
+Result<std::shared_ptr<SourceImage>> frameGuide(const FrameJob& job, int edge) {
+  if (edge <= 0) return fail("invalid frame guide extent");
+  try {
+    if (job.guideProvider) return job.guideProvider(edge);
+  } catch (const std::exception& e) {
+    return fail(std::string("frame guide: ") + e.what());
+  }
+  if (job.store && job.store->hasGuide()) return job.store->guide(edge);
+  return fail("frame source has no bounded guide provider");
+}
+
+// The complete working image is prepared once, by the engine, from the
+// canonical store with the ordinary banded resize. It is never a guide.
+Result<std::shared_ptr<SourceImage>> materializeWorking(const FrameJob& job, int width, int height) {
+  if (!job.store || width <= 0 || height <= 0) return fail("frame working source is unavailable");
+  const auto geometry = ::dapple::resize::geom(job.store->width(), job.store->height(), std::max(width, height));
+  if (geometry.dw != width || geometry.dh != height) return fail("frame working source specification mismatch");
+  auto image = std::make_shared<SourceImage>();
+  image->meta = job.tableGuide ? job.tableGuide->meta : ShotMetadata{};
+  image->sceneReferred = job.store->sceneReferred();
+  image->linear = ImageF(width, height);
+  ImageF band;
+  int bandFirst = 0, bandLast = 0;
+  for (int y = 0; y < height; ++y) {
+    int first = 0, last = 0;
+    ::dapple::resize::rowSpan(geometry, y, first, last);
+    if (first < bandFirst || last > bandLast) {
+      bandFirst = first;
+      bandLast = std::min(job.store->height(), std::max(last, first + 64));
+      auto rows = job.store->readRows(bandFirst, bandLast - bandFirst);
+      if (!rows) return std::unexpected(rows.error());
+      band = std::move(*rows);
+    }
+    if (geometry.copy) {
+      std::copy_n(band.row(y - bandFirst), std::size_t(width) * 3, image->linear.row(y));
+    } else {
+      ::dapple::resize::row(geometry, y, [&](int row) { return band.row(row - bandFirst); }, image->linear.row(y));
+    }
+  }
+  return image;
+}
+
+// Two-level bounded area reduction for the HDR field: canonical -> working
+// (g1) -> min(working,512) (g2), without materializing the whole working
+// image. g2's rows are produced from a sliding source band; each needed g1
+// row is computed once and cached for the g2 row that consumes it.
+Result<std::shared_ptr<SourceImage>> materializeHdrProxy(const FrameJob& job, int width, int height) {
+  if (!job.store || width <= 0 || height <= 0) return fail("HDR proxy has no canonical source");
+  const auto g1 = ::dapple::resize::geom(job.store->width(), job.store->height(), std::max(width, height));
+  if (g1.dw != width || g1.dh != height) return fail("HDR working geometry mismatch");
+  const auto g2 = ::dapple::resize::geom(width, height, 512);
+  auto image = std::make_shared<SourceImage>();
+  image->meta = job.tableGuide ? job.tableGuide->meta : ShotMetadata{};
+  image->sceneReferred = job.store->sceneReferred();
+  image->linear = ImageF(g2.dw, g2.dh);
+  std::map<int, ImageF> workingRows;
+  ImageF band;
+  int bandFirst = 0, bandLast = 0;
+  std::string failure;
+  auto ensureRow = [&](int workingRow) -> const float* {
+    if (auto found = workingRows.find(workingRow); found != workingRows.end()) return found->second.row(0);
+    int first = 0, last = 0;
+    ::dapple::resize::rowSpan(g1, workingRow, first, last);
+    if (first < bandFirst || last > bandLast) {
+      bandFirst = first;
+      bandLast = std::min(job.store->height(), std::max(last, first + 64));
+      auto rows = job.store->readRows(bandFirst, bandLast - bandFirst);
+      if (!rows) { failure = rows.error().message; return nullptr; }
+      band = std::move(*rows);
+    }
+    ImageF row(1, width);
+    if (g1.copy) {
+      std::copy_n(band.row(workingRow - bandFirst), std::size_t(width) * 3, row.row(0));
+    } else {
+      ::dapple::resize::row(g1, workingRow, [&](int sourceRow) { return band.row(sourceRow - bandFirst); }, row.row(0));
+    }
+    auto [it, inserted] = workingRows.emplace(workingRow, std::move(row));
+    return it->second.row(0);
+  };
+  std::size_t peakCachedRows = 0;
+  for (int y = 0; y < g2.dh; ++y) {
+    int first = 0, last = 0;
+    ::dapple::resize::rowSpan(g2, y, first, last);
+    for (int r = first; r < last; ++r)
+      if (!ensureRow(r)) return fail(failure.empty() ? "HDR proxy working row unavailable" : failure);
+    if (g2.copy) {
+      std::copy_n(ensureRow(y), std::size_t(g2.dw) * 3, image->linear.row(y));
+    } else {
+      ::dapple::resize::row(g2, y, [&](int r) { return ensureRow(r); }, image->linear.row(y));
+    }
+    // Retain only rows overlapping the next output row's footprint. This is
+    // the bounded-row cache: never the whole working image.
+    int nextFirst = first;
+    if (y + 1 < g2.dh) {
+      int nextLast = last;
+      ::dapple::resize::rowSpan(g2, y + 1, nextFirst, nextLast);
+    } else {
+      nextFirst = last;
+    }
+    for (auto it = workingRows.begin(); it != workingRows.end() && it->first < nextFirst;)
+      it = workingRows.erase(it);
+    peakCachedRows = std::max(peakCachedRows, workingRows.size());
+    if (workingRows.size() > 64)
+      return fail("HDR proxy working row cache exceeded its local bound");
+  }
+  (void)peakCachedRows;
+  return image;
+}
+}  // namespace
+
 std::pair<int,int> FrameJob::workingExtent() const {
+  if (source.workingWidth > 0 && source.workingHeight > 0) return {source.workingWidth,source.workingHeight};
   if (workingWidth > 0 && workingHeight > 0) return {workingWidth,workingHeight};
   if (hostWorking) return {hostWorking->linear.width,hostWorking->linear.height};
   return store ? std::pair{store->width(),store->height()} : std::pair{0,0};
@@ -522,9 +650,64 @@ bool EngineSession::renderFrame(FrameJob& job, FrameResult& out) {
     out.error="frame requires an explicit table input";
     return false;
   }
-  if (!job.hostWorking && (job.params.hdr!=0 || !job.params.local.empty() || job.params.reshape.active())) {
-    out.error="frame effect requires the complete working source";
+  if (job.source.hasCanonical() && job.source.identity && job.store && job.store->identity()!=job.source.identity) {
+    out.error="frame source identity changed";
     return false;
+  }
+  const auto [frameW,frameH]=job.workingExtent();
+  // Reshape is geometry-only (resolveFrame no longer needs pixels). It must
+  // not force a full host download before the GPU binding; the CPU fallback
+  // still reads the same store inside renderFull when execution needs pixels.
+  const bool completeEffect = job.request.exact || !job.params.local.empty();
+  // The engine, not the C layer, prepares the complete working image when an
+  // effect or the exact CPU binding reads real pixels. The canonical store is
+  // read in bands; a guide is never promoted to this source.
+  if (!job.hostWorking && completeEffect) {
+    if (!job.store) {
+      out.error="frame effect requires the complete working source";
+      return false;
+    }
+    auto prepared=materializeWorking(job,frameW,frameH);
+    if(!prepared){out.error=prepared.error().message;return false;}
+    job.ownedWorking=std::move(*prepared);
+    job.hostWorking=job.ownedWorking.get();
+  }
+  // A frame that promised a complete working image must actually carry one.
+  if (job.source.completeWorking && !job.hostWorking) {
+    out.error="frame source spec requires the complete working source";
+    return false;
+  }
+  const SourceImage* savedHdrProxy=job.point.hdrProxy;
+  struct HdrProxyRestore {
+    engine::point::Params& p;
+    const SourceImage* saved;
+    ~HdrProxyRestore(){p.hdrProxy=saved;}
+  } hdrProxyRestore{job.point,savedHdrProxy};
+  // Single-image HDR reads a bounded field. Preserve the sampling chain: when
+  // the working image is smaller than the canonical store, the field comes
+  // from store -> working -> min(working, 512), never from a fresh store->512
+  // resample that bypasses working.
+  if (job.params.hdr!=0 && !savedHdrProxy) {  // an explicit caller proxy always wins
+    const int nativeEdge=std::max(job.store?job.store->width():frameW,job.store?job.store->height():frameH);
+    const int workingEdge=std::max(frameW,frameH);
+    if (job.hostWorking) {
+      auto proxy=std::make_shared<SourceImage>();
+      proxy->meta=job.hostWorking->meta;
+      proxy->sceneReferred=job.hostWorking->sceneReferred;
+      proxy->linear=workingEdge<=512 ? job.hostWorking->linear : resizeToLongEdge(job.hostWorking->linear,512);
+      job.ownedHdrProxy=std::move(proxy);
+    } else if (workingEdge<nativeEdge && workingEdge>512) {
+      // strict two-level area chain, bounded rows only
+      auto proxy=materializeHdrProxy(job,frameW,frameH);
+      if(!proxy){out.error=proxy.error().message;return false;}
+      job.ownedHdrProxy=std::move(*proxy);
+    } else {
+      const int edge=std::max(1,std::min(512,workingEdge));
+      auto proxy=frameGuide(job,edge);
+      if(!proxy){out.error=proxy.error().message;return false;}
+      job.ownedHdrProxy=std::move(*proxy);
+    }
+    if(job.ownedHdrProxy) job.point.hdrProxy=job.ownedHdrProxy.get();
   }
   // the table stage is a few short pool jobs between serial pieces (lattice, the proxy's tonal analysis, overflow): wake the workers now and
   // keep them spinning until the tables are done, so no job waits for a worker to come out of an idle core
@@ -536,12 +719,13 @@ bool EngineSession::renderFrame(FrameJob& job, FrameResult& out) {
   in.frame = job.request;
   const bool gpuFrame=gpuUsable(job)&&!job.cpuOnly&&!job.sourceWindow;
   if(gpuFrame)in.frame.wantOverflow = true;  // the device needs the overflow lattice next to the lattice (HostTable payload)
-  if (job.fastOptions.region.active()) {  // the region is part of what a frame (and its cached solves) depends on
-    const RenderRegion& R = job.fastOptions.region;
+  const RenderRegion& frameRegion = job.source.region.active() ? job.source.region : job.fastOptions.region;
+  if (frameRegion.active()) {  // the region is part of what a frame (and its cached solves) depends on
+    const RenderRegion& R = frameRegion;
     in.frame.region[0] = R.x0, in.frame.region[1] = R.y0, in.frame.region[2] = R.x1, in.frame.region[3] = R.y1;
     in.frame.regionLongEdge = R.outLongEdge;
   }
-  in.ctx.sourceId = job.store?job.store->identity():id_;
+  in.ctx.sourceId = job.sourceIdentity() ? job.sourceIdentity() : id_;
   in.ctx.sceneReferred = job.sceneReferred();
   const auto& tableSource = job.tables();
   in.ctx.tableW = tableSource.linear.width; in.ctx.tableH = tableSource.linear.height;

@@ -50,6 +50,11 @@ class DeviceSourceStore final : public SourceStore {
   Result<ImageF> readRows(int y,int rows) override;
 
  private:
+  // A lease whose image was allocated by another Context cannot be uploaded,
+  // read or bound by this store's Context; reject it before touching handles.
+  bool contextOwnsLease() const {
+    return !lease_->ownerContext || lease_->ownerContext == lease_->context;
+  }
   std::shared_ptr<SourceStore> recovery() const;
   mutable std::mutex recoveryMutex_;
   std::shared_ptr<SourceStore> recovery_;

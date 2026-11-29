@@ -59,66 +59,56 @@ FilmExposure computeFilmMatch(DappleSession* s, const EditParams& params, const 
 // of the same stock and queues the recompute; the repaint listeners are told when it lands. The settled frame is not interactive and computes the
 // exact match itself (it waits for a running refresh at most one match long).
 void queueFilmMatch(DappleSession* s, const EditParams& params, const std::string& lutFile, const std::string& key) {
-  {
-    std::lock_guard<std::mutex> lock(s->asyncMtx);
-    s->asyncParams = params;
-    s->asyncLut = lutFile;
-    s->asyncKey = key;
-    s->asyncHave = true;
-    if (s->asyncRunning) return;
-    s->asyncRunning = true;
-  }
-  s->matchBusy.fetch_add(1);
+  // Take the activity lease before publishing/running: allocation failure
+  // here must not leave `running` true. The shared lease is held by this
+  // frame until after every fallible step has run, so a failed std::thread
+  // construction cannot release the Activity (and let close return) before
+  // rollbackStart() below touches the session.
+  auto lease = s->enterActivity();
+  if (!lease) return;
+  bool started = false;
   try {
-  std::thread([s] {
-    dapple::ThreadPool::tlUse() = &dapple::ThreadPool::background();
-    sys::utilityQos();
-    for (;;) {
-      EditParams p;
-      std::string lf, k;
-      {
-        std::lock_guard<std::mutex> lock(s->asyncMtx);
-        if (!s->asyncHave) {
-          s->asyncRunning = false;
-          break;
-        }
-        p = s->asyncParams;
-        lf = s->asyncLut;
-        k = s->asyncKey;
-        s->asyncHave = false;
-      }
+    started = s->filmAsync.publish(params, lutFile, key);
+  } catch (...) {
+    return;  // publish sets running_ last; a throw before it leaves no worker flag
+  }
+  if (!started) return;
+  try {
+    std::thread([s, lease]() mutable {
       try {
-        dapple::ftrace::Busy traceBusy(dapple::ftrace::S().bgMatch);
-        std::lock_guard<std::mutex> ml(s->matchMtx);
-        bool hit = false;
-        {
-          std::lock_guard<std::mutex> kl(s->keyMtx);
-          for (auto& e : s->filmKeys) hit |= e.key == k;
+        dapple::ThreadPool::tlUse() = &dapple::ThreadPool::background();
+        sys::utilityQos();
+        for (;;) {
+          auto job = s->filmAsync.take();
+          if (!job) {
+            if (s->filmAsync.finishIfIdle()) break;
+            continue;
+          }
+          try {
+            dapple::ftrace::Busy traceBusy(dapple::ftrace::S().bgMatch);
+            std::lock_guard<std::mutex> ml(s->matchMtx);
+            bool hit = false;
+            {
+              std::lock_guard<std::mutex> kl(s->keyMtx);
+              for (auto& e : s->filmKeys) hit |= e.key == job->key;
+            }
+            float warm = std::nanf("");
+            {
+              std::lock_guard<std::mutex> kl(s->keyMtx);
+              auto it = s->stockLast.find(job->params.filmStock);
+              if (it != s->stockLast.end()) warm = it->second.printEv;
+            }
+            if (!hit) computeFilmMatch(s, job->params, job->lut, job->key, true, false, warm);
+          } catch (...) {
+          }
+          if (s->filmAsync.idle()) dapple::engine::filmnode::notifyRepaintIfMatchStale();
         }
-        float warm = std::nanf("");
-        {
-          std::lock_guard<std::mutex> kl(s->keyMtx);
-          auto it = s->stockLast.find(p.filmStock);
-          if (it != s->stockLast.end()) warm = it->second.printEv;
-        }
-        if (!hit) computeFilmMatch(s, p, lf, k, true, false, warm);
       } catch (...) {
+        s->filmAsync.rollbackStart();
       }
-      bool more;
-      {
-        std::lock_guard<std::mutex> lock(s->asyncMtx);
-        more = s->asyncHave;
-      }
-      if (!more) dapple::engine::filmnode::notifyRepaintIfMatchStale();
-    }
-    s->matchBusy.fetch_sub(1);
-  }).detach();
-  } catch (...) {  // no thread: undo the books, or the session destructor would wait for a worker that never ran
-    {
-      std::lock_guard<std::mutex> lock(s->asyncMtx);
-      s->asyncRunning = false;
-    }
-    s->matchBusy.fetch_sub(1);
+    }).detach();
+  } catch (...) {  // the local lease still holds the registration during this access
+    s->filmAsync.rollbackStart();
   }
 }
 

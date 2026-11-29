@@ -17,6 +17,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <mutex>
 #include <thread>
 #include <chrono>
@@ -88,8 +89,6 @@ struct DappleSession {
   dapple::EditParams lastParams;
   bool haveLast = false;
   dapple::engine::EngineSession engine;  // interactive / final frames (docs/engine/pipeline-architecture.md)
-  dapple::engine::EngineSession exportEngine;  // export / reference renders (serialised by exportMtx)
-  std::mutex exportMtx;
   // film exposure that keeps the photo's key (film_match.h): own 256 px proxy, results cached by filmMatchKey()
   std::mutex keyMtx;
   std::shared_ptr<dapple::SourceImage> keyProxy;
@@ -109,21 +108,160 @@ struct DappleSession {
     double t = 0.0;
   } filmUsed;
   std::map<std::string, dapple::FilmExposure> stockLast;
-  // background refresh of the match while a slider moves (queueFilmMatch)
+  // background refresh of the match while a slider moves: the queue, its
+  // payload and its running flag are one object with atomic publish/take/stop.
+  struct FilmAsync {
+    struct Job {
+      dapple::EditParams params;
+      std::string lut, key;
+    };
+    // Publishes a job; true means this caller owns starting the worker.
+    bool publish(const dapple::EditParams& params, const std::string& lut, const std::string& key) {
+      std::lock_guard<std::mutex> lock(mutex);
+      this->params = params;
+      this->lut = lut;
+      this->key = key;
+      have = true;
+      if (running_) return false;
+      running_ = true;
+      return true;
+    }
+    // Thread creation failed (or the entry could not be registered).
+    void rollbackStart() {
+      std::lock_guard<std::mutex> lock(mutex);
+      running_ = false;
+    }
+    void stop() {
+      std::lock_guard<std::mutex> lock(mutex);
+      have = false;
+    }
+    bool running() const {
+      std::lock_guard<std::mutex> lock(mutex);
+      return running_;
+    }
+    std::optional<Job> take() {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (!have) return std::nullopt;
+      have = false;
+      return Job{params, lut, key};
+    }
+    // The worker's last act: if no new job arrived, stop accepting under the
+    // same lock. A concurrent queue() then either observes running_ and is
+    // taken by this loop, or observes the stop and starts a new worker.
+    bool finishIfIdle() {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (have) return false;
+      running_ = false;
+      return true;
+    }
+    bool idle() const {
+      std::lock_guard<std::mutex> lock(mutex);
+      return !have;
+    }
+   private:
+    mutable std::mutex mutex;
+    dapple::EditParams params;
+    std::string lut, key;
+    bool have = false, running_ = false;
+    friend struct DappleSession;
+  };
   std::mutex matchMtx;  // filmCache + keyProxy: the frame thread (exact solves) and the refresh worker
-  std::mutex asyncMtx;
-  dapple::EditParams asyncParams;
-  std::string asyncLut, asyncKey;
-  bool asyncHave = false, asyncRunning = false;
-  std::atomic<int> matchBusy{0};
-  // touch hint (dapple_session_touch_hint): the newest interactive frame request, rendered again in a short burst on touch-down
-  std::mutex hintMtx;
-  std::string hintJson, hintLut, hintActive;
-  DappleFrameRequest hintRq{};
-  bool hintHave = false;
-  std::atomic<std::uint64_t> frameSeq{0};
-  std::atomic<bool> hintRunning{false};
+  FilmAsync filmAsync;
+  // touch hint (dapple_session_touch_hint): the newest interactive frame
+  // request, the sequence that ends a burst and the one-worker flag. All of
+  // them live in the object that owns the snapshot and its lock.
+  struct Hint {
+    struct Snapshot {
+      std::string json, lut, active;
+      DappleFrameRequest rq{};
+    };
+    void publish(const char* json, const char* lut, const char* active, const DappleFrameRequest& rq) {
+      std::lock_guard<std::mutex> lock(mutex);
+      this->json = json ? json : "";
+      this->lut = lut ? lut : "";
+      this->active = active ? active : "";
+      this->rq = rq;
+      have = true;
+    }
+    std::optional<Snapshot> take() const {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (!have) return std::nullopt;
+      return Snapshot{json, lut, active, rq};
+    }
+    bool begin() {
+      bool expected = false;
+      return running_.compare_exchange_strong(expected, true);
+    }
+    void finish() { running_.store(false); }
+    bool running() const { return running_.load(); }
+    void bump() { sequence_.fetch_add(1, std::memory_order_relaxed); }
+    std::uint64_t sequence() const { return sequence_.load(std::memory_order_relaxed); }
+   private:
+    mutable std::mutex mutex;
+    std::string json, lut, active;
+    DappleFrameRequest rq{};
+    bool have = false;
+    std::atomic<std::uint64_t> sequence_{0};
+    std::atomic<bool> running_{false};
+  };
+  Hint hint;
   std::atomic<std::uint64_t> swatchSeq{0};  // dapple_session_base_previews: the newest request (or cancel) wins
+  // Background workers (film-match refresh, touch-hint burst) own a lease in
+  // this registry for their whole lifetime. Registration happens before the
+  // thread is created; the destructor closes the registry under the same lock,
+  // then cancels the work, then waits for the count to reach zero. The final
+  // decrement and notify are one critical section, so close cannot return
+  // while a worker still touches the session or its condition variable.
+  //
+  // Lease is private to Activity: it can only be produced by a successful
+  // enter(), so no unrelated caller can decrement the count. It is held by a
+  // shared_ptr: the creating frame keeps one reference until after every
+  // fallible step (including a failed std::thread construction) has finished,
+  // and a successfully created worker owns the other until it exits.
+  struct Activity {
+    struct Lease {
+      ~Lease() { if (owner) owner->leave(); }
+      Lease(const Lease&) = delete;
+      Lease& operator=(const Lease&) = delete;
+     private:
+      friend struct Activity;
+      explicit Lease(Activity* owner) : owner(owner) {}
+      Activity* owner = nullptr;
+    };
+    std::shared_ptr<Lease> enter() {
+      // Allocate the lease (and its control block) before taking the lock:
+      // allocation may throw, and a throwing shared_ptr would destroy an
+      // armed Lease whose leave() locks this same mutex. The unarmed lease's
+      // destructor is a no-op; only the locked section arms it.
+      std::shared_ptr<Lease> lease(new Lease(nullptr));
+      std::lock_guard<std::mutex> lock(mutex);
+      if (closing) return {};
+      ++running;
+      lease->owner = this;
+      return lease;  // no allocation or throw after arming
+    }
+    void leave() {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (--running == 0) cv.notify_all();
+    }
+    template <class Cancel>
+    void closeAndWait(Cancel&& cancel) {
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        closing = true;
+      }
+      cancel();
+      std::unique_lock<std::mutex> lock(mutex);
+      cv.wait(lock, [&] { return running == 0; });
+    }
+   private:
+    std::mutex mutex;
+    std::condition_variable cv;
+    int running = 0;
+    bool closing = false;
+  };
+  std::shared_ptr<Activity::Lease> enterActivity() { return activity.enter(); }
+  Activity activity;
   ~DappleSession();
   dapple::FilmMatchCache filmCache;  // image statistics + remembered medians of the match (film_match.h)
   // Where the executors read the full-resolution source from (the GPU keeps a device copy per store identity)

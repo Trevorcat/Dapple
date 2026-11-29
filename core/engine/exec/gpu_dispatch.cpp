@@ -160,6 +160,7 @@ int EngineSession::renderGpu(FrameJob& job, const ParamSet& ps, const BakedLut& 
   const auto t0 = Clock::now();
   point::Blocks fp = draft.point;
   if (job.hostWorking) engine::point::hdrBind(job.point, *job.hostWorking, fp.hdr, &bake.tone);
+  else if (job.point.hdrProxy) engine::point::hdrBind(job.point, *job.point.hdrProxy, fp.hdr, &bake.tone);
   if (!fp.supported) {
     ++stats_.gpuUnsupported;
     totals().gpuFallbacks.fetch_add(1, std::memory_order_relaxed);

@@ -185,15 +185,16 @@ DappleSession::~DappleSession() {
   }
   dapple::aimask::cancelOwner(this);  // AI mask jobs hold a pointer to this session
   dapple::aimask::waitOwner(this);
-  // The film-match and touch-hint workers hold a raw pointer to this session: ask them to stop (no queued match is started, the hint burst ends at its
-  // next frame) and wait until they are gone. Every loop is finite, so the wait is unbounded on purpose: a timeout that fell through would free the
-  // session under a running worker.
-  {
-    std::lock_guard<std::mutex> lk(asyncMtx);
-    asyncHave = false;
-  }
-  frameSeq.fetch_add(1);
-  while (matchBusy.load() > 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  // The film-match and touch-hint workers hold a raw pointer to this session:
+  // close the registry first (no new activity), then cancel the queued match
+  // and end the hint burst, then drain. Every loop is finite, so the wait is
+  // unbounded on purpose: a timeout that fell through would free the session
+  // under a running worker. The wait itself holds no session lock.
+  activity.closeAndWait([&] {
+    filmAsync.stop();
+    hint.bump();
+  });
+  hint.finish();
 }
 
 const char* dapple_version(void) { return DAPPLE_VERSION_STRING; }
