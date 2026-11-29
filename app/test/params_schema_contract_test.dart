@@ -13,7 +13,6 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:dapple/model/params.dart';
-import 'package:dapple/native/dapple_bindings.dart';
 import 'package:dapple/native/dapple_session.dart';
 import 'package:flutter_test/flutter_test.dart';
 
