@@ -4,7 +4,7 @@
 #include <atomic>
 #include <cmath>
 
-#include "parallel.h"
+#include "src/support/parallel.h"
 
 namespace dapple {
 

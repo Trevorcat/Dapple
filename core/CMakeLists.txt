@@ -1,60 +1,63 @@
 add_library(dapple_core STATIC
-  src/auto_adjust.cpp
-  src/camera.cpp
-  src/developer.cpp
-  src/edit_params.cpp
-  src/edit_params_json.cpp
-  src/local_adjust.cpp
-  src/local_eval.cpp
-  src/local_retouch.cpp
-  src/reshape.cpp
-  src/warp_field.cpp
-  src/warp_structure.cpp
-  src/ai_masks.cpp
-  src/ai_masks_build.cpp
-  src/ai_masks_sky.cpp
-  src/ai_masks_service.cpp
-  src/encode.cpp
-  src/export_stream.cpp
-  src/exif_writer.cpp
-  src/image.cpp
-  src/hdr.cpp
-  src/ingest.cpp
-  src/look.cpp
-  src/modern.cpp
-  src/lut.cpp
-  src/merge_io.cpp
-  src/motion_photo.cpp
-  src/pano.cpp
-  src/sequence.cpp
-  src/spatial.cpp
-  src/hdr_field.cpp
-  src/tone.cpp
-  src/ultrahdr.cpp
-  src/xmp_preset.cpp
+  src/adjustments/tone/auto_adjust.cpp
+  src/catalog/camera.cpp
+  src/pipeline/developer.cpp
+  src/params/edit_params.cpp
+  src/params/edit_params_json.cpp
+  src/adjustments/local/local_adjust.cpp
+  src/adjustments/local/local_eval.cpp
+  src/adjustments/local/local_retouch.cpp
+  src/adjustments/warp/reshape.cpp
+  src/adjustments/warp/warp_field.cpp
+  src/adjustments/warp/warp_structure.cpp
+  src/masks/ai_masks.cpp
+  src/masks/ai_masks_build.cpp
+  src/masks/ai_masks_sky.cpp
+  src/masks/ai_masks_service.cpp
+  src/io/encode.cpp
+  src/pipeline/export_stream.cpp
+  src/io/exif_writer.cpp
+  src/image/image.cpp
+  src/merge/hdr.cpp
+  src/merge/focus.cpp
+  src/merge/merge_source.cpp
+  src/pipeline/frame_prefetch.cpp
+  src/catalog/ingest.cpp
+  src/color/look.cpp
+  src/color/modern.cpp
+  src/color/lut.cpp
+  src/merge/merge_io.cpp
+  src/io/motion_photo.cpp
+  src/merge/pano.cpp
+  src/catalog/sequence.cpp
+  src/image/spatial.cpp
+  src/adjustments/tone/hdr_field.cpp
+  src/adjustments/tone/tone.cpp
+  src/io/ultrahdr.cpp
+  src/io/xmp_preset.cpp
   src/decoders/jpeg_decoder.cpp
   src/decoders/jpeg_dc.cpp
   src/decoders/deband.cpp
-  src/colour_space.cpp
+  src/color/colour_space.cpp
   src/decoders/libraw_decoder.cpp
   src/decoders/dng_opcodes.cpp
-  src/dng_thumbnail.cpp
+  src/io/dng_thumbnail.cpp
   src/decoders/dng_jxl.cpp
-  src/exposure_anchor.cpp
-  src/film.cpp
-  src/film_color.cpp
-  src/film_display_ref.cpp
-  src/film_skin.cpp
-  src/film_model.cpp
-  src/film_params.cpp
-  src/film_match.cpp
-  src/film_match_cache.cpp
-  src/film_profile.cpp
-  src/film_upsample.cpp
-  src/film_kernels_base.cpp
-  src/film_spatial.cpp
-  src/film_spatial_render.cpp
-  src/film_registry.cpp
+  src/catalog/exposure_anchor.cpp
+  src/film/film.cpp
+  src/film/film_color.cpp
+  src/film/film_display_ref.cpp
+  src/film/film_skin.cpp
+  src/film/film_model.cpp
+  src/film/film_params.cpp
+  src/film/film_match.cpp
+  src/film/film_match_cache.cpp
+  src/film/film_profile.cpp
+  src/film/film_upsample.cpp
+  src/film/film_kernels_base.cpp
+  src/film/film_spatial.cpp
+  src/film/film_spatial_render.cpp
+  src/film/film_registry.cpp
   engine/graph/params.cpp
   engine/graph/graph.cpp
   engine/graph/registry.cpp
@@ -89,8 +92,8 @@ add_library(Dapple::core ALIAS dapple_core)
 
 # Film run kernels: a second build of the same source with AVX2 + FMA, selected at runtime.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "[Aa][Mm][Dd]64|x86_64|x64|X86" AND NOT MSVC)
-  target_sources(dapple_core PRIVATE src/film_kernels_avx2.cpp)
-  set_source_files_properties(src/film_kernels_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+  target_sources(dapple_core PRIVATE src/film/film_kernels_avx2.cpp)
+  set_source_files_properties(src/film/film_kernels_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
   target_compile_definitions(dapple_core PRIVATE DAPPLE_FILM_HAVE_AVX2=1)
   set(DAPPLE_FILM_AVX2 ON CACHE INTERNAL "")
 endif()
@@ -101,9 +104,9 @@ target_include_directories(dapple_core
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(dapple_core PRIVATE dapple_libraw dapple_stb)
 if(APPLE)
-  target_sources(dapple_core PRIVATE src/omp_apple.cpp)
+  target_sources(dapple_core PRIVATE src/support/omp_apple.cpp)
   if(DAPPLE_LIBRAW_OPENMP AND DAPPLE_LIBOMP_DIR)
-    set_source_files_properties(src/omp_apple.cpp PROPERTIES COMPILE_OPTIONS "-Xclang;-fopenmp;-I${DAPPLE_LIBOMP_DIR}/include" COMPILE_DEFINITIONS DAPPLE_LIBOMP=1)
+    set_source_files_properties(src/support/omp_apple.cpp PROPERTIES COMPILE_OPTIONS "-Xclang;-fopenmp;-I${DAPPLE_LIBOMP_DIR}/include" COMPILE_DEFINITIONS DAPPLE_LIBOMP=1)
   endif()
 endif()
 if(TARGET dapple_jxl)
@@ -115,7 +118,7 @@ if(TARGET dapple_opencv)
 endif()
 
 # ---------------------------------------------------------------------------
-# AI masks (core/ai, core/src/ai_masks.cpp; docs/engine/pipeline-architecture.md section 41).
+# AI masks (core/ai, core/src/masks/ai_masks.cpp; docs/engine/pipeline-architecture.md section 41).
 #   DAPPLE_AI = ON | OFF | AUTO. AUTO: ON for Android arm64-v8a / x86_64 when the runtime libraries are staged under tools/ai-rt, OFF on desktop and on Apple (iOS / macOS: pass -DDAPPLE_AI=ON, scripts/ios/build-engine.sh does).
 #   Desktop ON needs the official onnxruntime-win-x64 package (tools/ai-rt/dl/ort_win_x64): only depth / MobileSAM tap run there (no LiteRT desktop
 #   library exists); with DAPPLE_AI OFF the C API functions exist and report "unavailable".
@@ -181,7 +184,7 @@ endif()
 # ---------------------------------------------------------------------------
 # film_swatch.cpp (a C API function of its own) is compiled into the shared library itself: as a member of the static core nothing
 # references it, so the linker would drop it from libdapple.
-add_library(dapple SHARED ${DAPPLE_CAPI_SOURCES} src/film_swatch.cpp engine/video/video_c_api.cpp engine/video/video_jni.cpp)
+add_library(dapple SHARED ${DAPPLE_CAPI_SOURCES} src/film/film_swatch.cpp engine/video/video_c_api.cpp engine/video/video_jni.cpp)
 target_include_directories(dapple PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(dapple PRIVATE dapple_core)
 target_compile_definitions(dapple PRIVATE DAPPLE_VERSION_STRING="${PROJECT_VERSION}")

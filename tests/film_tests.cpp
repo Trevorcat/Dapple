@@ -27,10 +27,10 @@
 #include "engine/nodes/point/point.h"
 #include "render_f.h"
 #include "dapple/tone.h"
-#include "film_internal.h"
-#include "film_kernels.h"
-#include "film_spatial.h"
-#include "parallel.h"
+#include "src/film/film_internal.h"
+#include "src/film/film_kernels.h"
+#include "src/film/film_spatial.h"
+#include "src/support/parallel.h"
 
 namespace fs = std::filesystem;
 using namespace dapple;

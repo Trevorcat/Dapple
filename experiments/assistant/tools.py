@@ -35,7 +35,7 @@ def pad_recipe(cat, x, y, a):
     raise KeyError(cat)
 
 
-# engine defaults (core/src/edit_params.cpp; JSON domain) and the non-additive keys of EditParams::operator+=
+# engine defaults (core/src/params/edit_params.cpp; JSON domain) and the non-additive keys of EditParams::operator+=
 DEFAULTS = {'exposure': 0, 'contrast': 0, 'highlights': 0, 'shadows': 0, 'whites': 0, 'blacks': 0, 'temp': 0, 'tint': 0, 'vibrance': 0,
             'saturation': 0, 'clarity': 0, 'texture': 0, 'sharpen': 40, 'sharpRadius': 10, 'nrLuma': 0, 'nrColor': 25, 'grain': 0, 'hdr': 0,
             'lookStrength': 100, 'toneStrength': 60, 'film_strength': 100}

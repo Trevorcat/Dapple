@@ -138,7 +138,6 @@ List<Object?> _frameNative(int id, List msg) {
   try {
     final b = _b();
     final f = b.sessionRenderFrame;
-    if (f == null) return [id, 'err', '原生库缺少 dapple_session_render_frame'];
     pp = (msg[3] as String).toNativeUtf8();
     lp = ((msg[4] as String?) ?? '').toNativeUtf8();
     rq = calloc<DappleFrameRequestStruct>();
@@ -188,12 +187,26 @@ List<Object?> _frameNative(int id, List msg) {
 /// are serialised (the C API forbids concurrent use of a single session).
 class DappleSession {
   DappleSession._(this._address);
+  /// Takes sole ownership of a successful native merge result.
+  DappleSession.adoptMerged(this._address) : assert(_address != 0);
+
+  final Set<void Function()> _viewDrains = {};
+  bool attachView(void Function() drain) {
+    if (_closing || _closed) return false;
+    _viewDrains.add(drain);
+    return true;
+  }
+
+  void detachView(void Function() drain) => _viewDrains.remove(drain);
+
   /// A session handle that is not backed by a render (binding tests: [cancel] on an address, a closed handle ...).
   @visibleForTesting
-  DappleSession.forTest(this._address, {bool closed = false}) {
+  DappleSession.forTest(this._address, {bool closed = false, Future<void> Function(int)? nativeClose}) {
+    _nativeClose = nativeClose ?? _closeIso;
     _closed = closed;
   }
   final int _address;
+  Future<void> Function(int) _nativeClose = _closeIso;
 
   /// Native session pointer (for the zero-copy view, which renders on its own thread; see GpuViewBackend).
   int get address => _address;
@@ -299,7 +312,8 @@ class DappleSession {
   /// Cancels the region open in flight (pan / zoom moved on).
   static void cancelRegion() => DappleBindings.instanceOrNull?.regionCancel?.call();
 
-  Future<T> _serial<T>(Future<T> Function() op) {
+  Future<T> _serial<T>(Future<T> Function() op, {bool closing = false}) {
+    if (!closing && (_closed || _closing)) return Future.error(DappleException('session closed'));
     final c = Completer<T>();
     _tail = _tail.then((_) async {
       try {
@@ -582,31 +596,14 @@ class DappleSession {
 
   static bool get hasAnalyze => DappleBindings.instanceOrNull?.sessionAnalyzeJson != null;
 
-  Future<RenderedImage> render(Map<String, dynamic> params, {String? lutPath, int longEdge = 0}) {
-    final pj = encodeWire(params);
-    return _serial(() => _renderIso(_address, pj, lutPath, longEdge));
+  Future<RenderedImage> render(Map<String, dynamic> params, {String? lutPath, int longEdge = 0}) async {
+    final frame = await renderFrame(params, lutPath: lutPath, longEdge: longEdge, analysis: false);
+    try {
+      return RenderedImage(frame.width, frame.height, Uint8List.fromList(frame.pixels));
+    } finally {
+      frame.dispose();
+    }
   }
-
-  static Future<RenderedImage> _renderIso(int a, String pj, String? lutPath, int longEdge) => Isolate.run(() {
-        final b = _b();
-        final pp = pj.toNativeUtf8();
-        final lp = (lutPath ?? '').toNativeUtf8();
-        final img = calloc<DappleImageStruct>();
-        try {
-          final rc = b.sessionRender(ffi.Pointer.fromAddress(a), pp, lp, longEdge, img);
-          if (rc != dappleOk) throw DappleException(_lastError(b));
-          final w = img.ref.width, h = img.ref.height;
-          final bytes = Uint8List.fromList(img.ref.rgba.asTypedList(w * h * 4));
-          b.freeImage(img);
-          return RenderedImage(w, h, bytes);
-        } finally {
-          malloc.free(pp);
-          malloc.free(lp);
-          calloc.free(img);
-        }
-      });
-
-  static bool get hasFrames => DappleBindings.instanceOrNull?.sessionRenderFrame != null;
 
   /// One interactive frame: pixels + tonal analysis of the same render in a single native call, run on
   /// this session's persistent worker isolate (no isolate spawn per call, pixels are not copied across
@@ -691,13 +688,35 @@ class DappleSession {
   }
 
   Future<void> exportJpeg(Map<String, dynamic> params,
-      {String? lutPath, int longEdge = 0, int quality = 92, required String outPath}) {
+      {String? lutPath, int longEdge = 0, int quality = 92, required String outPath,
+       bool hdr = false, bool skinPlanes = false, String? exportJson}) {
     final pj = encodeWire(params);
-    return _serial(() => _exportIso(_address, pj, lutPath, longEdge, quality, outPath));
+    return _serial(() => _exportIso(_address, pj, lutPath, longEdge, quality, outPath, hdr, skinPlanes, exportJson));
   }
 
-  static Future<void> _exportIso(int a, String pj, String? lut, int longEdge, int quality, String outPath) =>
-      Isolate.run(() => _exportNative(a, pj, lut, longEdge, quality, outPath));
+  Future<void> archiveLinear(String path) => _serial(() => _archiveIso(_address, path));
+
+  static Future<void> _archiveIso(int address, String path) => Isolate.run(() {
+    final b = _b(), save = b.sessionSaveLinear;
+    if (save == null) throw DappleException('此版本的引擎不能保存合成结果');
+    final output = path.toNativeUtf8(), format = 'dng'.toNativeUtf8();
+    try {
+      if (save(ffi.Pointer.fromAddress(address), output, format) != dappleOk) throw DappleException(_lastError(b));
+    } finally {
+      malloc.free(output);
+      malloc.free(format);
+    }
+  });
+
+  static Future<void> _exportIso(int a, String pj, String? lut, int longEdge, int quality, String outPath,
+      bool hdr, bool skinPlanes, String? exportJson) => Isolate.run(() {
+    if (skinPlanes) AiNative.runBlocking(a);
+    if (hdr) {
+      _exportHdrNative(a, pj, lut, longEdge, quality, outPath, exportJson: exportJson);
+    } else {
+      _exportNative(a, pj, lut, longEdge, quality, outPath, exportJson: exportJson);
+    }
+  });
 
   /// Latest-wins cancellation (`dapple_session_cancel`): the render in flight on this session (any isolate) returns early
   /// with a "cancelled" error; renders submitted afterwards are unaffected. Synchronous and lock-free. False when the
@@ -708,18 +727,24 @@ class DappleSession {
     return f(ffi.Pointer.fromAddress(_address)) == dappleOk;
   }
 
-  Future<void> close() => _serial(() async {
+  Future<void> close() {
+    _closing = true;
+    for (final drain in _viewDrains.toList()) {
+      drain();
+    }
+    _viewDrains.clear();
+    return _serial(() async {
         if (_closed) return;
         final busy = _swatchIdle?.future; // a swatch batch in flight uses the native session: stop it and let it end first
-        _closing = true;
         if (busy != null) {
           DappleBindings.instanceOrNull?.sessionBasePreviewsCancel?.call(ffi.Pointer.fromAddress(_address));
           await busy;
         }
         _closed = true;
         _shutdownWorker();
-        await _closeIso(_address);
-      });
+        await _nativeClose(_address);
+      }, closing: true);
+  }
 
   static Future<void> _closeIso(int a) => Isolate.run(() => _b().sessionClose(ffi.Pointer.fromAddress(a)));
 
@@ -817,56 +842,49 @@ class DappleSession {
 
   /// Highlight headroom of the edit in stops above SDR white (0 = nothing worth an HDR export, or a film look): the publish page shows its
   /// "HDR 照片" option only when this is above 0. Opens a preview-quality session of [srcPath] (cheap, one-shot).
-  static Future<double> hdrHeadroom(String srcPath, Map<String, dynamic> params) {
-    final pj = encodeWire(params);
-    return Isolate.run(() {
-      final b = _b();
-      final f = b.sessionHdrHeadroom;
-      if (f == null) return 0.0;
-      final cp = srcPath.toNativeUtf8();
-      final s = b.sessionOpen(cp, dappleQualityPreview, 1600);
-      malloc.free(cp);
-      if (s == ffi.nullptr) return 0.0;
-      final pp = pj.toNativeUtf8();
-      final lp = ''.toNativeUtf8();
-      final info = malloc<ffi.Uint8>(24);
-      try {
-        if (f(s, pp, lp, info) != dappleOk) return 0.0;
-        final r = _hdrInfo(info);
-        return r.written ? r.stops : 0.0;
-      } finally {
-        malloc.free(pp);
-        malloc.free(lp);
-        malloc.free(info);
-        b.sessionClose(s);
-      }
-    });
+  static Future<double> hdrHeadroom(String srcPath, Map<String, dynamic> params) =>
+      _probeFile(srcPath, encodeWire(params), hdr: true);
+
+  static Future<double> wideGamutFraction(String srcPath, Map<String, dynamic> params) =>
+      _probeFile(srcPath, encodeWire(params), hdr: false);
+
+  Future<double> exportRange(Map<String, dynamic> params, {required bool hdr}) {
+    final json = encodeWire(params);
+    return _serial(() => _probeResident(_address, json, hdr));
   }
 
-  /// Share (0..1) of the picture, after the edit, whose colour lies outside sRGB (`dapple_session_wide_gamut_fraction`): the publish page offers the
-  /// "广色域 P3" export only when this is not negligible. 0 for a library without the call. Preview-quality session, one-shot.
-  static Future<double> wideGamutFraction(String srcPath, Map<String, dynamic> params) {
-    final pj = encodeWire(params);
-    return Isolate.run(() {
-      final b = _b();
-      final f = b.sessionWideGamutFraction;
-      if (f == null) return 0.0;
-      final cp = srcPath.toNativeUtf8();
-      final s = b.sessionOpen(cp, dappleQualityPreview, 1600);
-      malloc.free(cp);
-      if (s == ffi.nullptr) return 0.0;
-      final pp = pj.toNativeUtf8();
-      final lp = ''.toNativeUtf8();
-      final out = malloc<ffi.Float>();
-      try {
-        return f(s, pp, lp, out) == dappleOk ? out.value : 0.0;
-      } finally {
-        malloc.free(pp);
-        malloc.free(lp);
-        malloc.free(out);
-        b.sessionClose(s);
+  static Future<double> _probeResident(int address, String json, bool hdr) =>
+      Isolate.run(() => _readRange(ffi.Pointer.fromAddress(address), json, hdr));
+
+  static Future<double> _probeFile(String path, String json, {required bool hdr}) => Isolate.run(() {
+    final b = _b();
+    if ((hdr && b.sessionHdrHeadroom == null) || (!hdr && b.sessionWideGamutFraction == null)) return 0.0;
+    final cp = path.toNativeUtf8();
+    final s = b.sessionOpen(cp, dappleQualityPreview, 1600);
+    malloc.free(cp);
+    if (s == ffi.nullptr) return 0.0;
+    try { return _readRange(s, json, hdr); } finally { b.sessionClose(s); }
+  });
+
+  static double _readRange(ffi.Pointer<DappleSessionStruct> session, String json, bool hdr) {
+    final b = _b(), pp = json.toNativeUtf8(), lp = ''.toNativeUtf8();
+    try {
+      if (hdr) {
+        final f = b.sessionHdrHeadroom;
+        if (f == null) return 0;
+        final info = malloc<ffi.Uint8>(24);
+        try {
+          if (f(session, pp, lp, info) != dappleOk) return 0;
+          final result = _hdrInfo(info);
+          return result.written ? result.stops : 0;
+        } finally { malloc.free(info); }
       }
-    });
+      final f = b.sessionWideGamutFraction;
+      if (f == null) return 0;
+      final out = malloc<ffi.Float>();
+      try { return f(session, pp, lp, out) == dappleOk ? out.value : 0; }
+      finally { malloc.free(out); }
+    } finally { malloc.free(lp); malloc.free(pp); }
   }
 
   static Future<Map<String, dynamic>?> probe(String path) => Isolate.run(() {

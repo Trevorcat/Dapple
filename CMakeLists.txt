@@ -1,5 +1,16 @@
 cmake_minimum_required(VERSION 3.24)
+# Flutter/AGP uses "profile", which CMake otherwise treats as an unoptimized custom type.
+# Normalize before project/dependencies so all native and third-party targets inherit optimized debug-info flags.
+if(CMAKE_BUILD_TYPE MATCHES "^[Pp][Rr][Oo][Ff][Ii][Ll][Ee]$")
+  set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+endif()
 project(Dapple VERSION 0.1.0 LANGUAGES C CXX)
+# Flutter profile can consume AGP's Debug native configuration. Keep Android native code
+# optimized there too; ANDROID is reliable after project() has loaded the toolchain.
+# Desktop Debug retains its normal unoptimized behavior.
+if(ANDROID AND CMAKE_BUILD_TYPE MATCHES "^[Dd][Ee][Bb][Uu][Gg]$")
+  set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+endif()
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

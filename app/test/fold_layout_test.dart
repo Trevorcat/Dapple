@@ -199,8 +199,8 @@ void main() {
       final photo = rectOf(t, 'zoom-stage');
       expect(photo.bottom, lessThanOrEqualTo(info.top));
       expect(k('fold-cluster'), findsNothing);
-      // back floats on the photo's corner
-      expect(photo.contains(rectOf(t, 'toolbar-back').center), isTrue);
+      // Fit reserves a toolbar band; only a zoomed photo may pass underneath it.
+      expect(rectOf(t, 'toolbar-back').bottom + 8, lessThanOrEqualTo(photo.top));
     });
 
     testWidgets('half open and wide: the workbench under the fold, no dock', (t) async {
@@ -433,18 +433,20 @@ void main() {
     for (final size in sizes3) {
       for (final e in ratios.entries) {
         for (final hand in Hand.values) {
-          test('plan ${size.width.toInt()}x${size.height.toInt()} ${e.key} $hand: as large as the column minimum allows, at the top', () {
+          test('plan ${size.width.toInt()}x${size.height.toInt()} ${e.key} $hand: largest complete photo and aligned controls are vertically centered', () {
             final p = FoldPlan.compute(mode: FoldMode.column, size: size, pad: const EdgeInsets.only(top: 36, bottom: 24), bottomInset: 24, crease: null, aspect: e.value, hand: hand);
             final r = p.photoRect(e.value);
             final availH = size.height - 24 - (36 + kFoldTopGap);
-            expect(r.top, 36 + kFoldTopGap, reason: 'anchored at the top');
+            expect(r.top - (36 + kFoldTopGap), closeTo(size.height - 24 - r.bottom, .001), reason: 'letterbox is shared above and below the whole pair');
+            expect(p.controls.top, closeTo(r.top, .001));
+            expect(p.controls.bottom, closeTo(r.bottom, .001));
             expect((r.width / r.height - e.value).abs(), lessThan(0.002), reason: 'contain, not cropped');
             expect(r.height, lessThanOrEqualTo(availH + 0.5));
             expect(p.controls.width, greaterThanOrEqualTo(kColumnMin - 16), reason: 'the column keeps its usable width');
             expect(r.overlaps(p.controls), isFalse);
             // no band that the aspect ratio does not need: the photo takes the whole height, or the whole width the column leaves
             final fullH = (r.height - availH).abs() < 1;
-            final fullW = (r.width - (size.width - kColumnMin)).abs() < 1;
+            final fullW = (r.width - (size.width - 48 - kColumnMin)).abs() < 1;
             expect(fullH || fullW, isTrue, reason: 'photo $r in ${size.width}x${size.height}');
             if (!fullH) expect(r.bottom, lessThan(size.height - 24), reason: 'the band under it is the aspect ratio\'s');
           });
@@ -576,12 +578,12 @@ void main() {
         await openFold(t, size, title: _portraitPhoto);
         expect(k('toolbar-undo'), findsOneWidget);
         expect(k('toolbar-redo'), findsOneWidget);
-        final stage = rectOf(t, 'zoom-stage'), col = rectOf(t, 'fold-column');
+        final stage = rectOf(t, 'zoom-stage');
         for (final key in ['toolbar-back', 'toolbar-undo', 'toolbar-redo']) {
           final r = rectOf(t, key);
-          expect(r.top, greaterThanOrEqualTo(stage.top));
-          expect(r.bottom, lessThanOrEqualTo(stage.top + 8 + 56), reason: 'one slim bar at the photo\'s top, as on the phone');
-          expect(r.right, lessThanOrEqualTo(col.left + 0.5), reason: key);
+          expect(r.top, greaterThanOrEqualTo(36 + 8));
+          expect(r.bottom + 8, lessThanOrEqualTo(stage.top), reason: 'fit leaves an unobstructed toolbar band');
+          expect(r.right, lessThanOrEqualTo(size.width - 16 + 0.5), reason: 'toolbar spans the window above both photo and controls');
         }
       });
     }

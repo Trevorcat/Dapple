@@ -1,8 +1,32 @@
 #include "session.h"
 #include "dapple/merge.h"
-#include "../json_lite.h"
+#include "engine/nodes/demosaic/demosaic_backend.h"
+#include "../support/json_lite.h"
+#include "../merge/merge_source.h"
+#include "../merge/hdr_source.h"
+#include "../merge/pano_source.h"
+#ifdef DAPPLE_HAVE_GPU
+#include "engine/nodes/merge/merge_plane.h"
+#endif
 
 namespace {
+
+Result<std::unique_ptr<DappleSession>> adoptMergeSource(mergeutil::Source source) {
+  auto session=std::make_unique<DappleSession>(source.host);
+  if (!source.pixels) return fail("merged result has no canonical source store");
+  if (source.host) {
+    if(source.host->linear.width!=source.pixels->width()||source.host->linear.height!=source.pixels->height()||
+       source.host->linear.data.size()!=std::size_t(source.pixels->width())*source.pixels->height()*3)
+      return fail("merged result has incompatible host backing");
+  } else {
+    session->source.meta=std::move(source.metadata);session->source.sceneReferred=source.sceneReferred;
+    if(!source.pixels->attachHostBacking(session->sourceOwned))return fail("merged source cannot share its host backing");
+    session->storeSourcePending=true;
+  }
+  session->store=std::move(source.pixels);session->sourceTransfers=session->store->transfers();
+  session->deviceSourceBacked=session->store->supportsDeviceWindows();
+  return session;
+}
 
 MergeControl makeControl(DappleProgressFn progress, void* user, const volatile int32_t* cancelFlag) {
   MergeControl c;
@@ -59,6 +83,22 @@ std::string panoReportJson(const PanoReport& r) {
   return j + "]}";
 }
 
+std::string focusReportJson(const FocusReport& r) {
+  std::string j = "{\"kind\":\"focus\",\"base\":" + std::to_string(r.baseIndex) +
+    ",\"framesUsed\":" + std::to_string(r.framesUsed) + ",\"canvas\":[" + std::to_string(r.canvasWidth) + "," +
+    std::to_string(r.canvasHeight) + "],\"maxValue\":" + n(r.maxValue) + ",\"seconds\":{\"load\":" + n(r.secLoad) +
+    ",\"align\":" + n(r.secAlign) + ",\"merge\":" + n(r.secMerge) + "},\"frames\":[";
+  for (std::size_t i = 0; i < r.frames.size(); ++i) {
+    const auto& f = r.frames[i];
+    j += (i ? "," : "");
+    j += "{\"path\":" + q(f.path) + ",\"aligned\":" + (f.aligned ? "true" : "false") +
+      ",\"alignScore\":" + n(f.alignScore) + ",\"shiftPx\":" + n(f.shiftPx) + ",\"validFraction\":" + n(f.validFraction) + "}";
+  }
+  j += "],\"warnings\":[";
+  for (std::size_t i = 0; i < r.warnings.size(); ++i) j += (i ? "," : "") + q(r.warnings[i]);
+  return j + "]}";
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------------------
@@ -94,7 +134,14 @@ DappleSession* dapple_session_open_merged(const char* const* paths, int32_t coun
         const std::string opts = options_json ? options_json : "";
         const auto files = toPaths(paths, count);
         const MergeControl ctl = makeControl(progress, user, cancel_flag);
-        auto session = std::make_unique<DappleSession>();
+        std::unique_ptr<DappleSession> session;
+#ifdef DAPPLE_HAVE_GPU
+        // Match ordinary opens without changing validation errors or creating a device.
+        const bool validMerge = (k == "hdr" && count <= 9) || k == "focus" || (k == "pano" && count <= 20);
+        if(validMerge)dapple::engine::gpu::installProvider();
+        if (validMerge && (qualityOf(opts) == DecodeQuality::Full || int(jsonlite::number(opts, "longEdge", 0)) > 2048))
+          dapple::demosaic::installGpuBackend();
+#endif
         if (k == "hdr") {
           HdrOptions o;
           o.baseIndex = int(jsonlite::number(opts, "base", -1));
@@ -102,13 +149,25 @@ DappleSession* dapple_session_open_merged(const char* const* paths, int32_t coun
           o.align = jsonlite::boolean(opts, "align", true);
           o.quality = qualityOf(opts);
           o.longEdge = int(jsonlite::number(opts, "longEdge", 0));
-          auto r = mergeHdr(files, o, ctl);
+          auto r = mergeutil::mergeHdrSource(files,o,ctl);
           if (!r) {
             setError(r.error().message);
             return nullptr;
           }
           if (report_json_out) *report_json_out = dupString(hdrReportJson(r->report));
-          session->source = std::move(r->image);
+          auto adopted=adoptMergeSource(std::move(r->source));
+          if(!adopted){setError(adopted.error().message);return nullptr;}session=std::move(*adopted);
+        } else if (k == "focus") {
+          FocusOptions o;
+          o.baseIndex = int(jsonlite::number(opts, "base", -1));
+          o.align = jsonlite::boolean(opts, "align", true);
+          o.quality = qualityOf(opts);
+          o.longEdge = int(jsonlite::number(opts, "longEdge", 0));
+          auto r = mergeutil::mergeFocusSource(files,o,ctl);
+          if (!r) { setError(r.error().message); return nullptr; }
+          if (report_json_out) *report_json_out = dupString(focusReportJson(r->report));
+          auto adopted=adoptMergeSource(std::move(r->source));
+          if(!adopted){setError(adopted.error().message);return nullptr;}session=std::move(*adopted);
         } else if (k == "pano") {
           PanoOptions o;
           o.projection = panoProjectionFromString(jsonlite::text(opts, "projection", "cyl"));
@@ -118,15 +177,16 @@ DappleSession* dapple_session_open_merged(const char* const* paths, int32_t coun
           o.exposureCompensation = jsonlite::boolean(opts, "exposureComp", true);
           o.quality = qualityOf(opts);
           o.longEdge = int(jsonlite::number(opts, "longEdge", 0));
-          auto r = stitchPanorama(files, o, ctl);
+          auto r = mergeutil::stitchPanoramaSource(files,o,ctl);
           if (!r) {
             setError(r.error().message);
             return nullptr;
           }
           if (report_json_out) *report_json_out = dupString(panoReportJson(r->report));
-          session->source = std::move(r->image);
+          auto adopted=adoptMergeSource(std::move(r->source));
+          if(!adopted){setError(adopted.error().message);return nullptr;}session=std::move(*adopted);
         } else {
-          setError("unknown merge kind '" + k + "' (expected \"hdr\" or \"pano\")");
+          setError("unknown merge kind '" + k + "' (expected \"hdr\", \"focus\" or \"pano\")");
           return nullptr;
         }
         session->cameraOwned = dapple::effectiveCamera(cameras(), session->source.meta);
@@ -143,11 +203,56 @@ int32_t dapple_session_save_linear(DappleSession* session, const char* out_path,
           setError("null session");
           return DAPPLE_ERROR;
         }
-        if (!ensureSource(session)) return DAPPLE_ERROR;
         const std::string f = format ? format : "dng";
-        Result<void> r = f == "tiff" || f == "tif" ? writeLinearTiff16(session->source.linear, toPath(out_path))
-                         : f == "dng"              ? writeLinearDng(session->source, toPath(out_path))
-                                                   : fail("unknown format '" + f + "' (expected \"dng\" or \"tiff\")");
+        if (f!="dng" && f!="tiff" && f!="tif") {
+          setError("unknown format '"+f+"' (expected dng or tiff)");return DAPPLE_ERROR;
+        }
+        std::shared_ptr<engine::SourceStore> store;
+        {
+          std::lock_guard<std::recursive_mutex> sourceLock(session->lazyMtx);
+          std::lock_guard<std::mutex> storeLock(session->storeMtx);
+          store=session->store;
+        }
+        if (!store) {
+          if (!ensureSource(session)) return DAPPLE_ERROR;
+          std::lock_guard<std::recursive_mutex> sourceLock(session->lazyMtx);
+          store=std::make_shared<engine::MemorySourceStore>(session->sourceOwned);
+        }
+        // Archive consumes bounded rows without changing editor source readiness,
+        // identity or the live GPU lease. The same writer owns TIFF/DNG math.
+        const auto ticket=session->engine.ticket();
+        std::atomic<bool> callbackCancelled{false};
+        MergeControl archive;
+        archive.shouldCancel=[&]{return callbackCancelled.load(std::memory_order_relaxed)||
+          session->engine.cancelCell()->load(std::memory_order_relaxed)!=ticket;};
+        archive.progress=[&](float fraction,const char* stage){
+          if(session->exportProgress&&session->exportProgress(fraction,stage,session->exportProgressUser)!=0)
+            callbackCancelled.store(true,std::memory_order_relaxed);
+        };
+        std::function<Result<void>(int,const ImageF&)> retain;
+#ifdef DAPPLE_HAVE_GPU
+        std::shared_ptr<engine::gpu::merge::Plane> recovery;
+        engine::SourceRange retainedRange{INFINITY,-INFINITY,0};
+        if(store->canRetainArchive()&&!store->hasRecoveryBacking()){
+          auto lease=store->deviceImage();
+          if(!lease){setError("canonical device source unavailable before archive");return DAPPLE_ERROR;}
+          auto plane=engine::gpu::merge::Plane::create(lease->context,store->width(),store->height(),store->sceneReferred(),store->transfers(),true);
+          if(!plane){setError(plane.error().message);return DAPPLE_ERROR;}recovery=std::move(*plane);
+          retain=[&](int y,const ImageF& rows)->Result<void>{
+            for(float value:rows.data){if(!std::isfinite(value))return fail("non-finite recovery pixels");
+              retainedRange.minimum=std::min(retainedRange.minimum,value);retainedRange.maximum=std::max(retainedRange.maximum,value);++retainedRange.finiteValues;}
+            return recovery->writeRows(y,rows);
+          };
+        }
+#endif
+        auto r=writeLinearSource(*store,session->source.meta,toPath(out_path),f=="dng",0,archive,retain);
+#ifdef DAPPLE_HAVE_GPU
+        if(r&&recovery){
+          auto backing=recovery->publish(session->source.meta,retainedRange);
+          if(!backing)r=std::unexpected(backing.error());
+          else r=store->setRecoveryBacking(std::move(*backing));
+        }
+#endif
         if (!r) {
           setError(r.error().message);
           return DAPPLE_ERROR;
@@ -210,7 +315,8 @@ char* dapple_detect_sequences_json(const char* const* paths, int32_t count, cons
         for (std::size_t g = 0; g < groups.size(); ++g) {
           const auto& gr = groups[g];
           j += (g ? "," : "");
-          j += std::string("{\"kind\":") + (gr.kind == SequenceGroup::Kind::Bracket ? "\"bracket\"" : "\"panorama\"") +
+          j += std::string("{\"kind\":") + (gr.kind == SequenceGroup::Kind::Bracket ? "\"bracket\"" :
+              gr.kind == SequenceGroup::Kind::Burst ? "\"burst\"" : "\"panorama\"") +
                ",\"confidence\":" + n(gr.confidence) + ",\"reason\":" + q(gr.reason) + ",\"start\":" + std::to_string(gr.startTime) +
                ",\"end\":" + std::to_string(gr.endTime) + ",\"frames\":[";
           for (std::size_t i = 0; i < gr.indices.size(); ++i)

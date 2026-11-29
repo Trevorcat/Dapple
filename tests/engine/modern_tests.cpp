@@ -22,7 +22,7 @@
 #include <string>
 #include <vector>
 
-#include "color.h"
+#include "src/color/color.h"
 #include "dapple/camera.h"
 #include "dapple/decoder.h"
 #include "dapple/edit_params.h"

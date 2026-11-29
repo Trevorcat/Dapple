@@ -62,6 +62,20 @@ set(DAPPLE_GPU_SHADERS
   "detail|detail.comp||ISSSI"
   "resize|resize.comp||SI"
   "convert|convert.comp||BI"
+  "convert_f32|convert.comp|FULL_FLOAT=1,OUT_FMT=rgba32f|BI"
+  "hdr_merge|hdr_merge.comp|OUT_FMT=rgba32f|SSSSI"
+  "hdr_scalar|hdr_merge.comp|OUT_FMT=r32f|SSSSI"
+  "pano_merge|pano_merge.comp|OUT_FMT=rgba32f|SSSI"
+  "pano_scalar|pano_merge.comp|OUT_FMT=r32f|SSSI"
+  "registration_ecc|registration_ecc.comp||SSSSIB"
+  "merge_color|merge_ops.comp|OUT_FMT=rgba32f|SSSSSIB"
+  "merge_scalar|merge_ops.comp|OUT_FMT=r32f|SSSSSIB"
+  "source_orient|source_finalize.comp|MODE=0|SI"
+  "source_luma|source_finalize.comp|MODE=1|SB"
+  "source_floor|source_finalize.comp|MODE=2|SI"
+  "source_box_h|source_finalize.comp|MODE=3|SI"
+  "source_box_v|source_finalize.comp|MODE=4|SI"
+  "source_crop|source_finalize.comp|MODE=5|SI"
   "bx_d2y|boxscan.comp|IN_MODE=1|SI"
   "bx_y|boxscan.comp|IN_MODE=0|SI"
   "bx_y_v|boxscan.comp|VERT=1,IN_MODE=0|SI")
@@ -91,6 +105,14 @@ foreach(_entry ${DAPPLE_GPU_SHADERS})
       list(APPEND _dargs "-D${_d}")
     endforeach()
   endif()
+  set(_merge_includes "")
+  if(_src STREQUAL "merge_ops.comp")
+    set(_merge_includes "${_SH}/border.glsl" "${_SH}/float_math.glsl" "${_SH}/float_product.glsl" "${_SH}/hdr_mapping.glsl")
+  elseif(_src STREQUAL "hdr_merge.comp")
+    set(_merge_includes "${_SH}/border.glsl" "${_SH}/hdr_mapping.glsl" "${_SH}/hdr_gamma.glsl" "${_SH}/float_math.glsl" "${_SH}/float_product.glsl")
+  elseif(_src STREQUAL "sepconv.comp")
+    set(_merge_includes "${_SH}/border.glsl" "${_SH}/float_math.glsl" "${_SH}/float_product.glsl")
+  endif()
   set(_spv "${_gen}/${_name}.spv")
   set(_h "${_gen}/${_name}_spv.h")
   add_custom_command(OUTPUT "${_h}"
@@ -99,7 +121,7 @@ foreach(_entry ${DAPPLE_GPU_SHADERS})
             "${_SH}/${_src}" -o "${_spv}"
     COMMAND ${CMAKE_COMMAND} -DSPV=${_spv} -DOUT=${_h} -DNAME=g_${_name}_spv
             -P "${_SH}/cmake/embed_spv.cmake"
-    DEPENDS "${_SH}/${_src}" "${_SH}/common.glsl" "${_SH}/local.glsl" "${_SH}/warp.glsl" "${_SH}/warp_lanczos.glsl"
+    DEPENDS ${_merge_includes} "${_SH}/${_src}" "${_SH}/common.glsl" "${_SH}/local.glsl" "${_SH}/warp.glsl" "${_SH}/warp_lanczos.glsl"
             "${_SH}/cmake/embed_spv.cmake"
     COMMENT "glslc ${_name} (${_src})")
   list(APPEND _spv_headers "${_h}")
@@ -122,9 +144,16 @@ if(DAPPLE_GLES)
 endif()
 add_library(dapple_gpu STATIC
   ${_E}/hal/hal.cpp ${_E}/hal/select.cpp ${_E}/hal/vk/vk_device.cpp ${_E}/exec/gpu_scheduler.cpp ${_E}/exec/gpu_core.cpp ${_E}/exec/gpu_executor.cpp
-  ${_E}/exec/gpu_device_copies.cpp ${_E}/exec/gpu_walk.cpp ${_E}/exec/gpu_context.cpp
+  ${_E}/exec/gpu_device_copies.cpp ${_E}/exec/gpu_walk.cpp ${_E}/exec/gpu_context.cpp ${_E}/exec/device_source.cpp
   ${_E}/nodes/gpu_common.cpp ${_E}/nodes/point/gpu.cpp ${_E}/nodes/nr/gpu.cpp ${_E}/nodes/dehaze/gpu.cpp ${_E}/nodes/detail/gpu.cpp ${_E}/nodes/local/gpu.cpp
   ${_E}/nodes/resize/gpu.cpp ${_E}/nodes/gpu_nodes.cpp ${DAPPLE_FILM_GPU_SOURCES} ${DAPPLE_DEMOSAIC_GPU_SOURCES}
+  ${_E}/nodes/merge/merge_plane.cpp
+  ${_E}/nodes/merge/merge_gpu.cpp
+  ${_E}/nodes/merge/source_gpu.cpp
+  ${_E}/nodes/merge/pano_gpu.cpp
+  ${_E}/nodes/merge/registration_gpu.cpp
+  ${_E}/nodes/merge/hdr_gpu.cpp
+  ${_E}/nodes/merge/focus_gpu.cpp
   src/parity.cpp src/gpu_bench.cpp ${_spv_headers})
 if(TARGET dapple_hal_gles)
   target_link_libraries(dapple_gpu PUBLIC dapple_hal_gles)
@@ -140,6 +169,10 @@ if(APPLE)
   include("${_E}/hal/metal/metal.cmake")
 endif()
 target_link_libraries(dapple_gpu PUBLIC dapple_core)
+if(TARGET dapple_opencv)
+  # ECC retains the existing small FP32 matrix solve, with bulk images on GPU.
+  target_link_libraries(dapple_gpu PRIVATE dapple_opencv)
+endif()
 if(NOT WIN32)
   target_link_libraries(dapple_gpu PUBLIC ${CMAKE_DL_LIBS})
 endif()

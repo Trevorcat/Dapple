@@ -1,16 +1,18 @@
 // Planner / CpuExecutor tests (docs/engine/pipeline-architecture.md 10.2 steps a5 - a10, gates S and B).
 //
-//   dapple_exec_tests <id>      ids: whole tiles plan cancel analysis
+//   dapple_exec_tests <id>      ids: whole tiles plan cancel analysis resolved
 //     whole     the exact variant through Planner + CpuExecutor (Whole) is byte-identical to Renderer::render
 //     tiles     tile invariance: TiledExport (several tile sizes, per node and combined) vs Whole: dE2000 mean < 0.01, max 1 code;
 //               also the halo conformance of every window node (a halo that is too small shows up as an edge seam)
 //     plan      Plan structure: fusion, sweeps, cached solves prune sweeps, film plans are Whole
 //     cancel    latest-wins: a cancel during a render returns "cancelled" promptly; the next render is unaffected
 //     analysis  the tonal analysis follows crop / straighten / vignette (the stale-analysis bug of the legacy keys)
+//     resolved  the engine's resolved blocks/local binding: same pixels, and a store-backed downscale keeps job.resizeSharpen
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <thread>
 #ifdef _WIN32
@@ -29,6 +31,7 @@
 #include "engine/exec/cpu_executor.h"
 #include "engine/exec/engine_session.h"
 #include "engine/plan/plan.h"
+#include "src/image/resize_rows.h"
 
 namespace {
 
@@ -190,6 +193,27 @@ std::vector<Case> cases() {
 
 // ---- whole: the session render equals the one-shot render ------------------------------------------------------------------------
 void testWhole() {
+  struct WindowFixture final : SourceStore {
+    const SourceImage& source;int reads=0;
+    explicit WindowFixture(const SourceImage& image):source(image){}
+    int width()const override{return source.linear.width;}
+    int height()const override{return source.linear.height;}
+    bool sceneReferred()const override{return source.sceneReferred;}
+    std::uint64_t identity()const override{return 19;}
+    const float* window(int x,int y,int,int,std::size_t& pitch)override{
+      ++reads;pitch=std::size_t(width())*3;return source.linear.row(y)+std::size_t(x)*3;
+    }
+  };
+  const auto windowPixels=makeScene(13,9);
+  WindowFixture windows(windowPixels);
+  auto backing=std::make_shared<SourceImage>();backing->meta=windowPixels.meta;backing->sceneReferred=windowPixels.sceneReferred;
+  CHECK(windows.attachHostBacking(backing));
+  CHECK(!windows.hostBacking()&&!windows.image()&&windows.reads==0);
+  auto ready=windows.materializeHost();
+  CHECK(ready&&(*ready).get()==backing.get()&&windows.hostBacking().get()==backing.get());
+  CHECK(backing->linear.data==windowPixels.linear.data&&windows.image()==backing.get());
+  const int reads=windows.reads;
+  CHECK(windows.materializeHost()&&windows.reads==reads);
   const SourceImage src = makeScene(613, 421);
   EngineSession es;
   for (const Case& c : cases()) {
@@ -424,6 +448,144 @@ void testAnalysis() {
   }
 }
 
+// ---- the engine's resolved draft consumed by CpuFrame: same pixels, no second resolve --------------------------------
+void testResolvedDraft() {
+  const SourceImage src = makeScene(256, 192, true, 17);
+  EditParams p = withBase();
+  const engine::point::Params r = engine::point::resolve(p, cam(), nullptr);
+  const std::shared_ptr<const BakedLut> bake = engine::point::bake(r, src, 33);
+  FastOptions fo;
+  fo.spatial = SpatialQuality::Off;
+  const engine::point::Blocks blocks =
+      engine::point::resolveFrame(r, src.linear.width, src.linear.height, src.sceneReferred, fo, &src, false);
+  engine::point::Blocks sentinel = blocks;
+  sentinel.resizeSharpen = 0.37f;  // EngineSession::draftFrame fills this before dispatch; the CPU binding must keep it
+  sentinel.spatialScale = 1.234f;
+
+  auto resolved = [](const engine::point::Blocks& b) {
+    return engine::point::CpuFrame::Resolved{b, std::shared_ptr<const local::Frame>{}};
+  };
+  engine::point::CpuFrame consumed(r, src, bake.get(), fo, resolved(sentinel));
+  CHECK(consumed.valid());
+  CHECK(consumed.blocks().resizeSharpen == 0.37f);
+  CHECK(consumed.blocks().spatialScale == 1.234f);
+
+  engine::point::CpuFrame fkResolved(r, src, bake.get(), fo, resolved(blocks));
+  engine::point::CpuFrame fkPlain(r, src, bake.get(), fo);
+  CHECK(fkResolved.valid() && fkPlain.valid());
+  CHECK(fkResolved.width() == fkPlain.width() && fkResolved.height() == fkPlain.height());
+
+  auto render = [&](engine::point::CpuFrame& fk) {
+    const FrameBlocks fb = fk.frameBlocks();
+    const FrameView view{&fk.blocks(), &fb};
+    ParamInputs in;
+    in.edit = p;
+    in.ctx.srcW = src.linear.width;
+    in.ctx.srcH = src.linear.height;
+    const ParamSet ps = ParamSet::make(in);
+    Graph g = GraphBuilder::build(ps, view);
+    g.computeKeys(ps);
+    PlanRequest rq;
+    rq.frameW = fk.width();
+    rq.frameH = fk.height();
+    rq.view = view;
+    EngineSession es;
+    const Plan plan = Planner::plan(g, rq, &es.cache());
+    std::vector<std::uint8_t> out(std::size_t(fk.width()) * fk.height() * 4);
+    ExecEnv env{fk, g, es.cache(), CancelToken{}, out.data(), 4};
+    CHECK(CpuExecutor::run(plan, env) == Status::Ok);
+    return out;
+  };
+  CHECK(render(fkResolved) == render(fkPlain));
+
+  // Production wiring: a 128x96 host image that does not match the 64x48 working source is replaced from the same
+  // SourceStore inside renderFull. The graph is built with the frame's resizeSharpen; the CPU binding must keep that
+  // specification through the narrow rebind, and produce the same pixels as the correctly pre-shrunk working source.
+  const SourceImage full = makeScene(128, 96, true, 29);
+  MemorySourceStore store(full);
+  const auto geom = ::dapple::resize::geom(full.linear.width, full.linear.height, 64);
+  CHECK(geom.dw == 64 && geom.dh == 48);
+  SourceImage preShrunk;
+  preShrunk.meta = full.meta;
+  preShrunk.sceneReferred = full.sceneReferred;
+  preShrunk.linear = ImageF(64, 48);
+  ImageF band;
+  int bandFirst = 0, bandLast = 0;
+  for (int y = 0; y < 48; ++y) {
+    int first, last;
+    ::dapple::resize::rowSpan(geom, y, first, last);
+    if (first < bandFirst || last > bandLast) {
+      bandFirst = first;
+      bandLast = std::min(full.linear.height, std::max(last, first + 64));
+      auto rows = store.readRows(bandFirst, bandLast - bandFirst);
+      if (!rows) {
+        CHECK(false);
+        return;
+      }
+      band = std::move(*rows);
+    }
+    if (geom.copy)
+      std::copy_n(band.row(y - bandFirst), std::size_t(64) * 3, preShrunk.linear.row(y));
+    else
+      ::dapple::resize::row(geom, y, [&](int row) { return band.row(row - bandFirst); }, preShrunk.linear.row(y));
+  }
+
+  struct Output {
+    bool ok = false;
+    int w = 0, h = 0;
+    std::vector<std::uint8_t> rgba;
+    Hash128 graph;
+    std::string error;
+  };
+  auto run = [&](const SourceImage* host, float resizeSharpen) {
+    EditParams params = withBase();
+    params.sharpen = 0.f;
+    params.clarity = 0.f;
+    params.texture = 0.f;
+    engine::point::Params point = engine::point::resolve(params, cam(), nullptr);
+    FrameJob job(params, point, cam(), nullptr);
+    job.store = &store;
+    job.hostWorking = host;
+    job.tableGuide = &preShrunk;
+    job.workingWidth = 64;
+    job.workingHeight = 48;
+    job.resizeSharpen = resizeSharpen;
+    job.cpuOnly = true;
+    job.request.bakeSize = 33;
+    job.fastOptions.spatial = SpatialQuality::Full;
+    EngineSession session;
+    FrameResult result;
+    Output out;
+    out.ok = session.renderFrame(job, result);
+    out.graph = session.lastGraph().structureHash();
+    if (out.ok && result.rgba && result.w == 64 && result.h == 48) {
+      out.w = result.w;
+      out.h = result.h;
+      out.rgba.assign(result.rgba, result.rgba + std::size_t(result.w) * result.h * 4);
+    } else {
+      out.ok = false;
+      out.error = result.error.empty() ? "downscale frame returned no pixels" : result.error;
+    }
+    std::free(result.rgba);
+    return out;
+  };
+  const Output mismatch = run(&full, 2.f);
+  const Output correct = run(&preShrunk, 2.f);
+  const Output none = run(&full, 0.f);
+  CHECK(mismatch.ok && correct.ok && none.ok);
+  if (!mismatch.ok || !correct.ok || !none.ok) {
+    std::printf("  downscale: mismatch='%s' correct='%s' zero='%s'\n", mismatch.error.c_str(), correct.error.c_str(),
+                none.error.c_str());
+    return;
+  }
+  CHECK(mismatch.w == 64 && mismatch.h == 48);
+  CHECK(correct.w == 64 && correct.h == 48);
+  CHECK(mismatch.graph == correct.graph);  // same frame specification / logical graph
+  CHECK(mismatch.graph != none.graph);      // the nonzero resizeSharpen adds the Detail stage
+  CHECK(mismatch.rgba == correct.rgba);
+  CHECK(mismatch.rgba != none.rgba);
+}
+
 // ---- bench: the pixel pipeline of the executor (setup + run), medians ---------------
 void testBench() {
   struct V {
@@ -540,7 +702,7 @@ int main(int argc, char** argv) {
     const char* id;
     void (*fn)();
   };
-  const T tests[] = {{"whole", testWhole}, {"tiles", testTiles}, {"tiles_small", testTilesSmall}, {"plan", testPlan}, {"cancel", testCancel}, {"analysis", testAnalysis}, {"bench", testBench}, {"export60", testExport60}};
+  const T tests[] = {{"whole", testWhole}, {"tiles", testTiles}, {"tiles_small", testTilesSmall}, {"plan", testPlan}, {"cancel", testCancel}, {"analysis", testAnalysis}, {"resolved", testResolvedDraft}, {"bench", testBench}, {"export60", testExport60}};
   if (argc >= 2 && std::string(argv[1]) == "--list") {
     for (const T& t : tests) std::printf("%s\n", t.id);
     return 0;

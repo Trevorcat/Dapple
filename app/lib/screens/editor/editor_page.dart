@@ -4,6 +4,7 @@
 // pointer move: every moving part listens to its own small notifier.
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -11,9 +12,9 @@ import 'package:flutter/semantics.dart';
 
 import '../../services/base_swatches.dart' show SwatchSource;
 import '../../editor/fold_layout.dart';
+import '../../editor/editor_motion.dart';
 import '../../editor/handedness.dart';
 import '../../editor/haptics.dart';
-import '../../editor/springs.dart';
 import '../../editor/panel_layout.dart';
 import '../../editor/window_manager.dart';
 import '../../model/catalog.dart';
@@ -28,7 +29,10 @@ import '../../widgets/controls.dart';
 import '../../widgets/icons.dart';
 import '../../widgets/photo_art.dart';
 import '../publish/publish_page.dart';
+import '../photo_actions.dart';
 import 'fold_panels.dart';
+import 'fold_surfaces.dart';
+import 'page_photo_preview.dart';
 import 'pad_dock.dart';
 import 'pad_panel.dart';
 import 'editor_controller.dart';
@@ -43,20 +47,21 @@ import 'zoom_view.dart';
 import '../../services/perf_probe.dart';
 
 /// Opens the viewer / editor on [photoId] (full-screen route; the global navigation is hidden).
-void openEditor(BuildContext context, AppState app, String photoId, {EGroup? initialGroup, String? initialRow, bool initialCollapsed = false, String? initialHold, (double, double, double)? initialZoom}) {
+void openEditor(BuildContext context, AppState app, String photoId, {List<String>? viewerIds, EGroup? initialGroup, String? initialRow, bool initialCollapsed = false, String? initialHold, (double, double, double)? initialZoom}) {
   OpenTiming.tap();
   // The RAW decode starts with the tap, not with the first build of the editor page (a frame or more later, and then after the placeholder's head
   // start): the editor claims the same session. A no-op when the finger-down warm-up already opened it, or without the engine.
   final tapped = app.photoById(photoId);
   if (tapped != null) unawaited(app.sessions.get(tapped));
   Navigator.of(context).push(MaterialPageRoute<void>(
-      builder: (_) => EditorPage(app: app, photoId: photoId, initialGroup: initialGroup, initialRow: initialRow, initialCollapsed: initialCollapsed, initialHold: initialHold, initialZoom: initialZoom)));
+      builder: (_) => EditorPage(app: app, photoId: photoId, viewerIds: viewerIds, initialGroup: initialGroup, initialRow: initialRow, initialCollapsed: initialCollapsed, initialHold: initialHold, initialZoom: initialZoom)));
 }
 
 class EditorPage extends StatefulWidget {
-  const EditorPage({super.key, required this.app, required this.photoId, this.resamplePointers = true, this.lookSwatchSource, this.initialGroup, this.initialRow, this.initialCollapsed = false, this.initialHold, this.localAi, this.initialZoom});
+  const EditorPage({super.key, required this.app, required this.photoId, this.viewerIds, this.resamplePointers = true, this.lookSwatchSource, this.initialGroup, this.initialRow, this.initialCollapsed = false, this.initialHold, this.localAi, this.initialZoom});
   final AppState app;
   final String photoId;
+  final List<String>? viewerIds;
 
   /// Merge pointer events per frame (requirements 4.15.16). Tests switch it off.
   final bool resamplePointers;
@@ -88,6 +93,10 @@ const double kCardPhotoMinH = 150;
 
 class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, WidgetsBindingObserver {
   AppState get app => widget.app;
+  List<Photo> get _viewerPhotos => widget.viewerIds == null ? app.editable : [
+    for (final id in widget.viewerIds!)
+      if (app.photoById(id) case final Photo ph when ph.openable) ph,
+  ];
   late String id = widget.photoId;
   late final EditorEngine engine = EditorEngine(app);
   final ZoomController zoom = ZoomController();
@@ -95,12 +104,24 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
   late final EditorController ctl;
   late final Haptics haptics = Haptics(enabled: app.settings.haptics);
   /// Progress of the layout transition (photo region, panel and dock move from the previous geometry to the target).
-  late final SpringValue _t = SpringValue(this, initial: 1);
+  late final AnimationController _t = AnimationController(vsync: this, value: 1);
   double _lastAspect = 0;
 
   FoldPlan _plan = FoldPlan.none;
   bool _lastPortrait = false, _lastPortraitKnown = false;
   bool menuOpen = false;
+  final GlobalKey _moreAnchorKey = GlobalKey();
+  Set<EditorToolbarAction> _toolbarOverflow = {};
+  final Map<String, (String?, ui.Image)> _pagePreviews = {};
+
+  void _retainPagePreview(Photo photo, ui.Image image) {
+    _pagePreviews.remove(photo.id)?.$2.dispose();
+    _pagePreviews[photo.id] = (photo.previewPath, image.clone());
+    while (_pagePreviews.length > 3) {
+      final old = _pagePreviews.keys.firstWhere((key) => key != id);
+      _pagePreviews.remove(old)?.$2.dispose();
+    }
+  }
 
   /// A cover-size window (docs/design/foldables.md section 9): the photo to look at, previous / next, 发布; the editing waits for a larger window.
   bool _cover = false;
@@ -137,6 +158,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
     wm.addListener(_onWm);
     ctl.edits.addListener(_onEdits);
     ctl.local.addListener(_onEdits); // the tool strip's line is reserved only while a tool shows
+    ctl.editingRow.addListener(_onEdits);
     ctl.dragging.addListener(_onDragging);
     _t.addListener(() => _panelRect.value = _geoNow().panel);
     engine.attach(ph, neighbors: _neighborsOf(id));
@@ -169,9 +191,10 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
     wm.removeListener(_onWm);
     ctl.edits.removeListener(_onEdits);
     ctl.local.removeListener(_onEdits);
+    ctl.editingRow.removeListener(_onEdits);
     ctl.dragging.removeListener(_onDragging);
     final p = app.photoById(id);
-    if (p != null) Future.microtask(() => app.commitEdit(p));
+    if (p != null && !app.isDeletingPhoto(p.id)) Future.microtask(() => app.commitEdit(p));
     zoom.dispose();
     _t.dispose();
     _geoRev.dispose();
@@ -179,6 +202,8 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
     ctl.dispose();
     wm.dispose();
     engine.dispose();
+    for (final cached in _pagePreviews.values) { cached.$2.dispose(); }
+    _pagePreviews.clear();
     super.dispose();
   }
 
@@ -216,7 +241,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
     if (!mounted) return;
     if (_cover) {
       // the latest photo arriving from the camera: a viewer resting on the newest one moves on to the new one
-      final list = app.editable;
+      final list = _viewerPhotos;
       if (list.isNotEmpty) {
         final newest = list.first.id;
         if (_newestId != null && newest != _newestId && id == _newestId && app.photoById(id) != null) _switchTo(list.first);
@@ -279,7 +304,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
   final ValueNotifier<int> _geoRev = ValueNotifier(0);
   final ValueNotifier<Rect> _panelRect = ValueNotifier(Rect.zero);
 
-  _PanelGeo _geoNow() => _PanelGeo.lerp(_from, _to ?? _PanelGeo.empty, _t.value);
+  _PanelGeo _geoNow() => _PanelGeo.lerp(_from, _to ?? _PanelGeo.empty, EditorMotion.curve.transform(_t.value));
 
   /// Solves the layout for the open category (or the browse layout without one). The placement (bottom / side) is
   /// chosen per category from its tallest control, so moving between its parameters never flips it; it is
@@ -289,7 +314,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
       final e = _env!;
       // the photo takes the whole window above the bar of previous / next and the one line
       return _PanelGeo(
-        region: Rect.fromLTRB(0, e.pad.top, e.size.width, math.max(e.pad.top + 120, e.size.height - math.max(e.pad.bottom, 8.0) - kCoverBar)),
+        region: Rect.fromLTRB(0, e.topBarBottom + 8, e.size.width, math.max(e.topBarBottom + 8, e.size.height - math.max(e.pad.bottom, 8.0) - kCoverBar)),
         panel: Rect.zero,
         // the dock keeps its phone place (not drawn here), so the geometry never animates it from nothing when the window grows
         dock: Rect.fromLTWH(e.marginL, e.size.height - e.dockBottom - padDockH(e.textScale), e.size.width - e.marginL - e.marginR, padDockH(e.textScale)),
@@ -307,7 +332,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
     final size = kb ? Size(e.size.width, e.size.height - e.keyboard) : e.size;
     final dockBottom = kb ? 8.0 : e.dockBottom;
     final dockTop = size.height - dockBottom - dockH;
-    final full = Rect.fromLTWH(0, 0, e.size.width, e.size.height);
+    final full = Rect.fromLTRB(0, e.topBarBottom + 8, e.size.width, dockTop - 8);
     if (w == null) {
       return _PanelGeo(
         region: full,
@@ -326,23 +351,23 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
     PanelLayout solve(PanelNeeds n, {PanelPlace? force}) => solvePanelLayout(
           size: size,
           regionTop: regionTop,
-          paneTop: e.pad.top + 8,
+          paneTop: regionTop,
           dockH: dockH,
           dockBottom: dockBottom,
           aspect: aspect,
           needBottom: n.bottom,
           needSide: n.side,
-          needSideMin: n.sideMin,
+          needSideMin: isWideLow(size) ? math.min(n.sideMin, math.max(0, size.height - dockBottom - dockH - 8 - regionTop)) : n.sideMin,
           growBottom: n.growBottom,
           growSide: n.growSide,
           growMin: n.growMin,
           trailing: trailing,
           photoInsetH: e.photoPad.horizontal / 2,
           margin: e.marginL,
-          force: force,
+          force: force ?? (isWideLow(size) ? PanelPlace.side : null),
           // beside the pane the top bar is a vertical rail on the photo column's outer edge: the photo takes the full height
-          sideTop: e.pad.top + 8,
-          sideLead: (trailing ? e.marginL : e.marginR) + kTopRailW + 8,
+          sideTop: regionTop,
+          sideLead: trailing ? e.marginL : e.marginR,
         );
     // The panel is as tall as its category needs and never changes height within it; the placement (bottom / side) is
     // decided per category, screen, photo and hand side, never during a drag.
@@ -453,19 +478,22 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
 
   String _foldSigNow() {
     final g = wm.focused?.group;
-    final lines = (_plan.mode == FoldMode.bench || _plan.hasHalves) && g == EGroup.local && _env != null ? foldHeaderLines(ctl, _plan.info.width - 2 * Sp.l, _env!.textScale) : 0;
+    final controlWidth = _plan.mode == FoldMode.column ? _plan.controls.width : _plan.info.width;
+    final lines = _plan.mode != FoldMode.none && g == EGroup.local && _env != null ? foldHeaderLines(ctl, controlWidth - 2 * Sp.l, _env!.textScale) : 0;
     return '${wm.side.name}|${g?.name}|$lines|${_frameRatio(ph, false).toStringAsFixed(3)}';
   }
 
   void _retarget() {
     if (!mounted || _env == null) return;
     if (_foldSigNow() != _foldSig) setState(() {});
-    final next = _targetGeo();
+    final next = _withFit(_targetGeo());
     if (next == _to) return;
     _from = _to == null ? next : _geoNow();
     _to = next;
-    _t.jumpTo(0);
-    _t.animateTo(1, spring: SpringTier.medium.opacity);
+    _t.value = 0;
+    final reduce = MediaQuery.disableAnimationsOf(context) || MediaQuery.accessibleNavigationOf(context);
+    EditorMotion.mark('layout', 'start');
+    _t.animateTo(1, duration: EditorMotion.duration(reduce)).whenCompleteOrCancel(() => EditorMotion.mark('layout', 'end'));
     _panelRect.value = _geoNow().panel;
     _geoRev.value++;
   }
@@ -486,9 +514,19 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
 
   // ------------------------------------------------------------ navigation
 
+  _PanelGeo _withFit(_PanelGeo g) {
+    final e = _env!;
+    final b = e.photoPad;
+    final r = g.region.intersect(Rect.fromLTRB(b.left, b.top, e.size.width - b.right, e.size.height - b.bottom));
+    final a = _frameRatio(ph, false);
+    final h = math.max(0.0, math.min(r.width / a, r.height));
+    final shared = _plan.mode == FoldMode.bench || _plan.hasHalves || (_plan.mode == FoldMode.column && !_plan.low && _plan.split == null);
+    return g.withFit(Rect.fromCenter(center: r.center, width: h * a, height: h), shared ? foldSurfaceRects(ctl, _plan, e.textScale) : null);
+  }
+
   /// Next and previous photo of [of] in the editable list (prefetch targets).
   List<Photo> _neighborsOf(String of) {
-    final list = app.editable;
+    final list = _viewerPhotos;
     final i = list.indexWhere((p) => p.id == of);
     if (i < 0 || list.length < 2) return const [];
     final n = list[(i + 1) % list.length], pv = list[(i - 1 + list.length) % list.length];
@@ -496,7 +534,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
   }
 
   void _go(int delta) {
-    final list = app.editable;
+    final list = _viewerPhotos;
     if (list.isEmpty) return;
     var i = list.indexWhere((p) => p.id == id);
     if (i < 0) i = 0;
@@ -535,7 +573,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
   double _photoRatio(Photo p) => p.demo != null ? demoPhotos[p.demo!].ratio : (p.ratio ?? 1.5);
 
   double _frameRatio(Photo p, bool original) {
-    if (engine.live) {
+    if (engine.live && p.id == engine.photo?.id) {
       final ga = original ? null : engine.gpuAspect;
       if (ga != null) return ga;
       final img = original ? (engine.original ?? engine.image) : engine.image;
@@ -559,7 +597,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
     final inner = _artNow(p, original);
     if (!engine.live) return inner;
     final real = original || engine.image != null || engine.gpuTextureId != null;
-    return OpenTiming.legacy ? inner : ArtCrossFade(real: real, child: inner);
+    return OpenTiming.legacy ? inner : ArtCrossFade(key: ValueKey('photo-art-${p.id}'), real: real, child: inner);
   }
 
   Widget _artNow(Photo p, bool original) {
@@ -574,11 +612,13 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
         return RawImage(image: pl, fit: BoxFit.cover);
       }
       // the grid's own 400 px decode (same image-cache entry): on screen at once, sharper placeholder follows
-      return PhotoArt(p, cacheWidth: OpenTiming.legacy ? null : 400, onShown: () => OpenTiming.mark('first_pixels', extra: 'thumbnail'));
+      final cached = _pagePreviews[p.id];
+      if (cached != null && cached.$1 == p.previewPath) return RawImage(image: cached.$2, fit: BoxFit.contain);
+      return PhotoArt(p, key: ValueKey('photo-file-${p.id}'), cacheWidth: OpenTiming.legacy ? null : 400, onShown: () => OpenTiming.mark('first_pixels', extra: 'thumbnail'));
     }
     final pr = _photoRatio(p);
     final e = p.edit;
-    final Widget art = PhotoArt(p, demoEdit: p.demo != null ? DemoEdit.of(app, p) : null, original: original);
+    final Widget art = PhotoArt(p, key: ValueKey('photo-file-${p.id}'), demoEdit: p.demo != null ? DemoEdit.of(app, p) : null, original: original);
     Widget inner = SizedBox(width: pr * 100, height: 100, child: art);
     if (!original) {
       if ((e.rot ~/ 90) % 2 == 1) inner = RotatedBox(quarterTurns: e.rot ~/ 90, child: inner);
@@ -627,7 +667,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
     ctl.exploring = mq.accessibleNavigation;
     final pad = mq.padding.copyWith(top: math.max(mq.padding.top, mq.viewPadding.top));
     final gi = mq.systemGestureInsets;
-    final marginL = math.max(12.0, gi.left), marginR = math.max(12.0, gi.right);
+    final marginL = math.max(16.0, math.max(pad.left, gi.left)), marginR = math.max(16.0, math.max(pad.right, gi.right));
     final topBarTop = pad.top + 8;
     final topBarBottom = topBarTop + 48;
     // the system gesture / navigation zone counts as well as the reported inset (some devices report one without the other): the
@@ -668,7 +708,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
     _cover = cover;
     _foldSig = _foldSigNow();
     if (_to == null) {
-      _to = _targetGeo();
+      _to = _withFit(_targetGeo());
       _from = _to!;
       _panelRect.value = _to!.panel;
     }
@@ -731,8 +771,12 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
         },
       ),
       // the workbench under a landscape photo, the column beside a portrait one
-      if (fp.mode == FoldMode.bench || fp.hasHalves) FoldBench(ctl: ctl, plan: fp, textScale: textScale),
-      if (fp.mode == FoldMode.column) FoldColumn(ctl: ctl, plan: fp, textScale: textScale, hand: wm.side, onSwap: () => _setHand(otherHand(wm.side))),
+      if (fp.mode == FoldMode.bench || fp.hasHalves || (fp.mode == FoldMode.column && !fp.low && fp.split == null))
+        AnimatedBuilder(animation: _t, builder: (context, _) => FoldSurfaces(ctl: ctl, plan: fp, textScale: textScale, hand: wm.side,
+          joined: fp.mode != FoldMode.half && (crease == null ||
+            (!crease.halfOpened && (crease.bounds.width == 0 || crease.bounds.height == 0))),
+          geometry: _geoNow().surfaces ?? foldSurfaceRects(ctl, fp, textScale), onSwap: () => _setHand(otherHand(wm.side)))),
+      if (fp.mode == FoldMode.column && (fp.low || fp.split != null)) FoldColumn(ctl: ctl, plan: fp, textScale: textScale, hand: wm.side, onSwap: () => _setHand(otherHand(wm.side))),
       // 2 readout: counters and the original pill; for a 2D value driven by the photo, the live readout too
       ListenableBuilder(
         listenable: ctl.readout,
@@ -780,27 +824,9 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
               ListenableBuilder(
                 listenable: _geoRev,
                 builder: (context, _) {
-                  final to = _to!;
-                  if (fold) {
-                    // back and the rest float on the photo's corners: no separate top bar
-                    return AnimatedBuilder(
-                      animation: _t,
-                      builder: (context, _) {
-                        final pr = _photoRect();
-                        // a narrow photo beside the low window's column: the bar keeps its width and reaches over the free area beside the photo, never the column
-                        final barW = fp.low ? math.min(math.max(pr.width - 16, 344.0), fp.photo.right - pr.left - 8) : pr.width - 16;
-                        return Positioned(top: pr.top + 8, left: pr.left + 8, width: math.max(0.0, barW), child: EditorTopBar(app: app, ctl: ctl, photoId: () => id, onBack: _onBackButton, onMore: _toggleMenu, immersive: imm));
-                      },
-                    );
-                  }
-                  final sideOpen = to.open && to.place == PanelPlace.side;
-                  final bar = EditorTopBar(app: app, ctl: ctl, photoId: () => id, onBack: _onBackButton, onMore: _toggleMenu, vertical: sideOpen, immersive: imm);
-                  if (sideOpen) {
-                    // a rail on the photo column's outer edge (the pane is on the other side): the photo keeps the full height
-                    final paneLeading = to.panel.center.dx < size.width / 2;
-                    return Positioned(top: topBarTop, left: paneLeading ? null : marginL, right: paneLeading ? marginR : null, child: bar);
-                  }
-                  return Positioned(top: topBarTop, left: marginL, right: marginR, child: bar);
+                  return Positioned(top: topBarTop, left: marginL, right: marginR,
+                    child: EditorTopBar(app: app, ctl: ctl, photoId: () => id, onBack: _onBackButton,
+                      onMore: _toggleMenu, moreAnchorKey: _moreAnchorKey, immersive: imm));
                 },
               ),
               if (fp.mode == FoldMode.none || (fp.mode == FoldMode.half && !fp.hasHalves))
@@ -832,7 +858,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
         builder: (context, _) => ToastLayer(app: app, bottom: size.height - _geoNow().region.bottom + 8, maxWidth: 480),
       ),
             HoldPopupLayer(ctl: ctl, dockTop: dockTop, screenW: size.width),
-      if (menuOpen) _menu(size, fold && (fp.mode != FoldMode.half || fp.hasHalves) ? Rect.fromLTRB(_photoRect().left, _photoRect().bottom, _photoRect().right - 8, _photoRect().bottom) : _geoNow().dock, const []),
+      if (menuOpen) _menu(size, const []),
       // first use: one line near the pad, gone at the first touch, never again (persisted)
       if (_padHintVisible())
         AnimatedBuilder(
@@ -873,7 +899,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
   /// The cover-size window: the photo whole, back and 发布 on its corners, previous / next with the position and the one line under it.
   Widget _coverBody(BuildContext context, Size size, EdgeInsets pad, double textScale) {
     final c = context.c;
-    final list = app.editable;
+    final list = _viewerPhotos;
     final at = list.indexWhere((p) => p.id == id);
     if (list.isNotEmpty) _newestId ??= list.first.id;
     final canGo = list.length > 1;
@@ -943,6 +969,8 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
 
   /// The photo at fit zoom inside the animated photo region.
   Rect _photoRect() {
+    final fit = _geoNow().fit;
+    if (fit != null) return fit;
     var r = _geoNow().region;
     // the zoom view keeps the symmetric system insets of the stage (photoPad): where the region reaches into them the photo is fitted in
     // less (the side pane on the unfolded inner screen: ~24 dp less at the bottom); the tool strip and the preview pill follow the real photo
@@ -1006,7 +1034,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
 
   Widget _photoStage() {
     return ListenableBuilder(
-      listenable: Listenable.merge([engine, ctl.compare, ctl.edits, wm, _t, _geoRev]),
+      listenable: Listenable.merge([engine, ctl.compare, ctl.edits, wm, _geoRev]),
       builder: (context, _) {
         final p = ph;
         PerfProbe.count('photoStage');
@@ -1019,34 +1047,59 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
           _lastAspect = aspect;
           WidgetsBinding.instance.addPostFrameCallback((_) => _retarget());
         }
+        final targetFrame = _to?.fit?.size ?? _photoRect().size;
+        final rasterSize = applyBoxFit(BoxFit.contain, Size(aspect, 1), targetFrame).destination;
+        final imageLayer = FittedBox(fit: BoxFit.contain, child: RepaintBoundary(child: SizedBox(key: const ValueKey('photo-source-raster'),
+          width: rasterSize.width, height: rasterSize.height, child: ClipRect(child: _art(p, original)))));
+        final localLayer = focusGroup == EGroup.local && !original ? LocalPhotoLayer(lc: ctl.local, zoom: zoom) : null;
+        final pages = _viewerPhotos;
+        final at = pages.indexWhere((photo) => photo.id == p.id);
+        Widget? neighbor(int direction) {
+          if (at < 0 || pages.length < 2) return null;
+          final photo = pages[(at + direction + pages.length) % pages.length];
+          return PagePhotoPreview(key: ValueKey('neighbor-$direction-${photo.id}'), app: app, photo: photo, aspect: _frameRatio(photo, false),
+            onReady: (image) => _retainPagePreview(photo, image));
+        }
+        final previous = neighbor(-1), next = neighbor(1);
+        return AnimatedBuilder(animation: _t, builder: (context, _) {
         return Padding(
           padding: _regionInset(),
           child: ZoomView(
           key: const ValueKey('zoom-stage'),
           controller: zoom,
           aspect: aspect,
+          frameOverride: _photoRect().size,
+          layoutMotion: _t,
+          viewportKey: (p.id, engine.image, engine.placeholder, engine.gpuTextureId, original),
+          previous: previous,
+          next: next,
+          verticalReveal: _plan.mode == FoldMode.column && !_plan.low && _plan.split == null
+            ? EdgeInsets.only(top: math.max(0, _geoNow().region.top - _env!.pad.top), bottom: math.max(0, _env!.size.height - _env!.pad.bottom - _geoNow().region.bottom)) : null,
           padding: _env?.photoPad ?? const EdgeInsets.all(12),
           onViewport: _onViewport,
           builder: (context, frame) {
             final showDetail = !original && engine.live && engine.detail != null && engine.detailRect != null;
             final r = engine.detailRect;
-            return Stack(fit: StackFit.expand, children: [
-              ClipRect(child: _art(p, original)),
+            // Morph the viewport while drawing every source at its true aspect ratio.
+            final content = applyBoxFit(BoxFit.contain, Size(aspect, 1), frame).destination;
+            return FittedBox(key: const ValueKey('photo-content-contain'), fit: BoxFit.contain, child: SizedBox(width: content.width, height: content.height, child: Stack(fit: StackFit.expand, children: [
+              Positioned.fill(child: imageLayer),
               if (showDetail)
                 Positioned(
-                  left: r!.left * frame.width,
-                  top: r.top * frame.height,
-                  width: r.width * frame.width,
-                  height: r.height * frame.height,
+                  left: r!.left * content.width,
+                  top: r.top * content.height,
+                  width: r.width * content.width,
+                  height: r.height * content.height,
                   child: RawImage(image: engine.detail, fit: BoxFit.fill, filterQuality: FilterQuality.medium),
                 ),
               if (showGrid) IgnorePointer(child: CustomPaint(painter: _ThirdsPainter(fine ? 6 : 3))),
               // 局部: the area's handles, painting and its red overlay, in the frame's own space (zoom / pan apply to it)
-              if (focusGroup == EGroup.local && !original) Positioned.fill(child: LocalPhotoLayer(lc: ctl.local, zoom: zoom)),
-            ]);
+              if (localLayer != null) Positioned.fill(child: localLayer),
+            ])));
           },
         ),
         );
+        });
       },
     );
   }
@@ -1061,7 +1114,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
       builder: (context, _) {
         if (wm.adjustMode) return const SizedBox.shrink();
         final c = context.c;
-        final list = app.editable;
+        final list = _viewerPhotos;
         final idx = list.indexWhere((e) => e.id == id);
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!_filmScroll.hasClients || idx < 0) return;
@@ -1119,82 +1172,184 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
 
   // ------------------------------------------------------------ more menu / dialogs
 
-  void _toggleMenu() => setState(() => menuOpen = !menuOpen);
+  void _toggleMenu(Set<EditorToolbarAction> overflow) => setState(() {
+    _toolbarOverflow = overflow;
+    menuOpen = !menuOpen;
+  });
 
-  Widget _menu(Size size, Rect dock, List<EGroup> moreGroups) {
+  Widget _menu(Size size, List<EGroup> moreGroups) => AnimatedBuilder(animation: _t, builder: (context, _) => _anchoredMenu(size, moreGroups));
+
+  Widget _anchoredMenu(Size size, List<EGroup> moreGroups) {
     final c = context.c;
-    Widget item(String label, Key k, VoidCallback? onTap, {bool danger = false}) => Semantics(
-          button: true,
-          enabled: onTap != null,
-          label: label,
-          excludeSemantics: true,
-          child: GestureDetector(
-            key: k,
-            behavior: HitTestBehavior.opaque,
-            onTap: onTap,
-            child: Opacity(
-              opacity: onTap == null ? 0.4 : 1,
+    final safe = MediaQuery.paddingOf(context);
+    final anchor = _moreAnchorKey.currentContext?.findRenderObject() as RenderBox?;
+    final origin = context.findRenderObject() as RenderBox?;
+    final point = anchor?.localToGlobal(Offset.zero, ancestor: origin) ?? Offset(size.width - 56, safe.top + 8);
+    final anchorRect = point & (anchor?.size ?? const Size(48, 48));
+    final top = (anchorRect.bottom + 8).clamp(safe.top + 8, math.max(safe.top + 8, size.height - safe.bottom - 56)).toDouble();
+    final menuW = math.min(240.0, size.width - safe.horizontal - 16);
+    final left = (anchorRect.right - menuW).clamp(safe.left + 8, size.width - safe.right - menuW - 8).toDouble();
+    Widget item(
+      String label,
+      Key k,
+      VoidCallback? onTap, {
+      bool danger = false,
+    }) => Semantics(
+      button: true,
+      enabled: onTap != null,
+      label: label,
+      excludeSemantics: true,
+      child: GestureDetector(
+        key: k,
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: Opacity(
+          opacity: onTap == null ? 0.4 : 1,
+          child: Container(
+            height: 48,
+            alignment: Alignment.centerLeft,
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Text(label, style: T.body(danger ? c.danger : c.text)),
+          ),
+        ),
+      ),
+    );
+    void close() => setState(() => menuOpen = false);
+    return Positioned.fill(
+      child: Stack(
+        children: [
+          Positioned.fill(
+            child: GestureDetector(
+              key: const ValueKey('menu-scrim'),
+              behavior: HitTestBehavior.opaque,
+              onTap: close,
+            ),
+          ),
+          Positioned(
+            top: top,
+            left: left,
+            width: menuW,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxHeight: math.max(48, size.height - top - safe.bottom - 8),
+              ),
               child: Container(
-                height: 48,
-                alignment: Alignment.centerLeft,
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                child: Text(label, style: T.body(danger ? c.danger : c.text)),
+                decoration: BoxDecoration(
+                  color: c.surfaceHi,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: c.sep),
+                  boxShadow: const [
+                    BoxShadow(
+                      color: Color(0x38000000),
+                      blurRadius: 24,
+                      offset: Offset(0, 6),
+                    ),
+                  ],
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        // categories that do not fit the phone dock
+                        for (final g in moreGroups)
+                          item(groupLabels[g]!, ValueKey('menu-${g.name}'), () {
+                            close();
+                            ctl.openCategory(g);
+                          }),
+                        if (moreGroups.isNotEmpty)
+                          Divider(height: 9, thickness: 1, color: c.sep),
+                        item('发布…', const ValueKey('menu-publish'), () {
+                          close();
+                          openPublish(context, app, [id]);
+                        }),
+                        if (_toolbarOverflow.contains(EditorToolbarAction.crop))
+                          item('裁切', const ValueKey('menu-crop'), () {
+                            close();
+                            ctl.toggleCrop();
+                          }),
+                        if (_toolbarOverflow.contains(EditorToolbarAction.auto))
+                          item(
+                            '自动修正',
+                            const ValueKey('menu-auto'),
+                            () {
+                                    close();
+                                    ctl.setAuto(!ph.edit.auto);
+                                  },
+                          ),
+                        if (_toolbarOverflow.contains(EditorToolbarAction.undo))
+                          item(
+                            '撤销',
+                            const ValueKey('menu-undo'),
+                            app.canUndo(id)
+                                ? () {
+                                    close();
+                                    app.undo(id);
+                                  }
+                                : null,
+                          ),
+                        if (_toolbarOverflow.contains(EditorToolbarAction.redo))
+                          item(
+                            '重做',
+                            const ValueKey('menu-redo'),
+                            app.canRedo(id)
+                                ? () {
+                                    close();
+                                    app.redo(id);
+                                  }
+                                : null,
+                          ),
+                        if (_toolbarOverflow.contains(EditorToolbarAction.save))
+                          item(
+                            '保存到相册',
+                            const ValueKey('menu-save'),
+                            app.isSaving(id)
+                                ? null
+                                : () {
+                                    close();
+                                    app.saveOneToAlbum(ph);
+                                  },
+                          ),
+                        item('复制设置', const ValueKey('menu-copy'), () {
+                          close();
+                          app.copySettings(id);
+                        }),
+                        item(
+                          '粘贴设置',
+                          const ValueKey('menu-paste'),
+                          app.hasClipboard
+                              ? () {
+                                  close();
+                                  app.pasteSettings(id);
+                                }
+                              : null,
+                        ),
+                        item('同步设置…', const ValueKey('menu-sync'), () {
+                          close();
+                          showSyncDialog(context, app, ph);
+                        }),
+                        item('还原为自动结果', const ValueKey('menu-restore'), () {
+                          close();
+                          _confirmRestore();
+                        }, danger: true),
+                item('删除照片…', const ValueKey('menu-delete'), () {
+                  close();
+                  final route = ModalRoute.of(context);
+                  final navigator = Navigator.of(context);
+                  showPhotoDeleteDialog(context, app, [id], beforeRemove: () {
+                    if (mounted && route != null) navigator.removeRoute(route);
+                  });
+                }, danger: true),
+                      ],
+                    ),
+                  ),
+                ),
               ),
             ),
           ),
-        );
-    void close() => setState(() => menuOpen = false);
-    return Positioned.fill(
-      child: Stack(children: [
-        Positioned.fill(child: GestureDetector(key: const ValueKey('menu-scrim'), behavior: HitTestBehavior.opaque, onTap: close)),
-        Positioned(
-          bottom: size.height - dock.top + 8,
-          right: math.max(12.0, size.width - dock.right),
-          width: 240,
-          child: Container(
-            decoration: BoxDecoration(
-              color: c.surfaceHi,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: c.sep),
-              boxShadow: const [BoxShadow(color: Color(0x38000000), blurRadius: 24, offset: Offset(0, 6))],
-            ),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              child: Column(mainAxisSize: MainAxisSize.min, children: [
-                // categories that do not fit the phone dock
-                for (final g in moreGroups)
-                  item(groupLabels[g]!, ValueKey('menu-${g.name}'), () {
-                    close();
-                    ctl.openCategory(g);
-                  }),
-                if (moreGroups.isNotEmpty) Divider(height: 9, thickness: 1, color: c.sep),
-                item('发布…', const ValueKey('menu-publish'), () {
-                  close();
-                  openPublish(context, app, [id]);
-                }),
-                item('复制设置', const ValueKey('menu-copy'), () {
-                  close();
-                  app.copySettings(id);
-                }),
-                item('粘贴设置', const ValueKey('menu-paste'), app.hasClipboard
-                    ? () {
-                        close();
-                        app.pasteSettings(id);
-                      }
-                    : null),
-                item('同步设置…', const ValueKey('menu-sync'), () {
-                  close();
-                  showSyncDialog(context, app, ph);
-                }),
-                item('还原为自动结果', const ValueKey('menu-restore'), () {
-                  close();
-                  _confirmRestore();
-                }, danger: true),
-              ]),
-            ),
-          ),
-        ),
-      ]),
+        ],
+      ),
     );
   }
 
@@ -1240,20 +1395,80 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
 
 /// Thirds grid over the photo (6x6 while straightening, as a level reference) and a white frame.
 /// Placeholder -> real frame: a 160 ms cross-fade in the same box (no geometry change); none with reduced motion.
-class ArtCrossFade extends StatelessWidget {
+class ArtCrossFade extends StatefulWidget {
   const ArtCrossFade({super.key, required this.real, required this.child});
   final bool real;
   final Widget child;
 
   @override
-  Widget build(BuildContext context) {
-    final reduce = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
-    return AnimatedSwitcher(
-      duration: reduce ? Duration.zero : const Duration(milliseconds: 160),
-      layoutBuilder: (cur, prev) => Stack(fit: StackFit.expand, children: [...prev, ?cur]),
-      child: KeyedSubtree(key: ValueKey(real ? 'art-real' : 'art-placeholder'), child: child),
-    );
+  State<ArtCrossFade> createState() => _ArtCrossFadeState();
+}
+
+class _ArtLayer {
+  _ArtLayer(this.child, this.opacity);
+  final Key key = UniqueKey();
+  Widget child;
+  double opacity;
+}
+
+class _ArtCrossFadeState extends State<ArtCrossFade> with SingleTickerProviderStateMixin {
+  final List<_ArtLayer> _layers = [];
+  late final AnimationController _fade;
+
+  @override
+  void initState() {
+    super.initState();
+    _layers.add(_ArtLayer(widget.child, 1));
+    _fade = AnimationController(vsync: this, duration: const Duration(milliseconds: 160), value: 1)
+      ..addStatusListener(_onStatus);
   }
+
+  void _onStatus(AnimationStatus status) {
+    if (status != AnimationStatus.completed || _layers.length == 1) return;
+    setState(() {
+      final newest = _layers.last..opacity = 1;
+      _layers..clear()..add(newest);
+    });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if ((MediaQuery.maybeDisableAnimationsOf(context) ?? false) && _layers.length > 1) {
+      _fade.stop();
+      _fade.value = 1;
+    }
+  }
+
+  @override
+  void didUpdateWidget(ArtCrossFade oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.real == widget.real) {
+      _layers.last.child = widget.child;
+      return;
+    }
+    if (MediaQuery.maybeDisableAnimationsOf(context) ?? false) {
+      _fade.stop();
+      _layers..clear()..add(_ArtLayer(widget.child, 1));
+      _fade.value = 1;
+      return;
+    }
+    // Preserve the visible composite on interruption. Its opaque bottom layer and any
+    // partially revealed foreground remain mounted until the newest source fully covers them.
+    _layers.last.opacity = _fade.value;
+    _layers.add(_ArtLayer(widget.child, 0));
+    _fade.forward(from: 0);
+  }
+
+  @override
+  void dispose() { _fade.dispose(); super.dispose(); }
+
+  @override
+  Widget build(BuildContext context) => Stack(fit: StackFit.expand, children: [
+    for (final layer in _layers)
+      AnimatedBuilder(key: layer.key, animation: _fade, child: layer.child,
+        builder: (context, child) => Opacity(opacity: identical(layer, _layers.last) ? _fade.value : layer.opacity, child: child)),
+  ]);
 }
 
 const Duration hintDelay = Duration(milliseconds: 400);
@@ -1344,10 +1559,13 @@ class _PanelGeo {
       required this.place,
       required this.open,
       required this.group,
-      required this.collapsed});
+      required this.collapsed, this.fit, this.surfaces});
   static const empty = _PanelGeo(region: Rect.zero, panel: Rect.zero, dock: Rect.zero, place: PanelPlace.bottom, open: false, group: null, collapsed: false);
 
   final Rect region, panel, dock;
+  final Rect? fit;
+  final FoldSurfaceRects? surfaces;
+  _PanelGeo withFit(Rect frame, FoldSurfaceRects? controls) => _PanelGeo(region: region, panel: panel, dock: dock, place: place, open: open, group: group, collapsed: collapsed, fit: frame, surfaces: controls);
   final PanelPlace place;
   final bool open, collapsed;
   final EGroup? group;
@@ -1356,6 +1574,8 @@ class _PanelGeo {
       ? b
       : _PanelGeo(
           region: Rect.lerp(a.region, b.region, t)!,
+          fit: Rect.lerp(a.fit, b.fit, t),
+          surfaces: a.surfaces != null && b.surfaces != null ? FoldSurfaceRects.lerp(a.surfaces!, b.surfaces!, t) : b.surfaces,
           panel: Rect.lerp(a.panel, b.panel, t)!,
           dock: Rect.lerp(a.dock, b.dock, t)!,
           place: b.place,
@@ -1365,8 +1585,8 @@ class _PanelGeo {
         );
 
   @override
-  bool operator ==(Object o) => o is _PanelGeo && o.region == region && o.panel == panel && o.dock == dock && o.place == place && o.open == open && o.group == group && o.collapsed == collapsed;
+  bool operator ==(Object o) => o is _PanelGeo && o.region == region && o.panel == panel && o.dock == dock && o.place == place && o.open == open && o.group == group && o.collapsed == collapsed && o.fit == fit && (o.surfaces == null ? surfaces == null : surfaces != null && o.surfaces!.same(surfaces!));
 
   @override
-  int get hashCode => Object.hash(region, panel, dock, place, open, group, collapsed);
+  int get hashCode => Object.hash(region, panel, dock, place, open, group, collapsed, fit, surfaces?.info, surfaces?.work);
 }

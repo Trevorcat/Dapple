@@ -31,6 +31,8 @@ import '../services/usb_ingest.dart';
 import '../services/ingest.dart';
 import '../services/ingest_log.dart';
 import '../services/library_prune.dart';
+import '../services/library_persistence.dart';
+import '../services/photo_deletion.dart';
 import '../services/live_bridge.dart';
 import '../services/merge_check.dart';
 import '../services/merge_engine.dart';
@@ -121,6 +123,8 @@ class AppState extends ChangeNotifier {
   /// False where the platform has no video layer (iOS today): the 视频 → 动态照片 entry is not offered. Demo / tests: true.
   late bool videoLayer = isDemo ? true : PlatformServices.current.video.available;
   FtpBackend ftpBackend = ChannelFtpBackend();
+  @visibleForTesting
+  bool ftpPlatform = Platform.isAndroid;
   late final FtpIngestSource ftpSource = FtpIngestSource(ftpBackend);
   StreamSubscription<FtpEvent>? _ftpSub;
 
@@ -595,7 +599,7 @@ class AppState extends ChangeNotifier {
 
   /// Clears every override of the photo (requirements 4.8 "还原为自动结果").
   void restoreAuto(String id) {
-    applyEdit(id, (_) => freshEdit);
+    applyEdit(id, (_) => freshEdit.copyWith(auto: true));
     showToast('已还原为自动结果', actionLabel: '撤销', onAction: () => undo(id));
   }
 
@@ -623,13 +627,14 @@ class AppState extends ChangeNotifier {
 
   /// A photo as it arrives: the default rendering base is its starting edit (the same way the default look is its starting look).
   Photo _withDefaultBase(Photo ph) {
+    ph.edit = ph.edit.copyWith(auto: settings.autoProcess);
     final b = settings.defaultBaseId;
     if (b != null && ph.edit.film == null) ph.edit = ph.edit.copyWith(film: b);
     return ph;
   }
 
   /// Edit of a photo nobody has touched: empty but for the default base.
-  EditState get freshEdit => settings.defaultBaseId == null ? EditState.empty : EditState.empty.copyWith(film: settings.defaultBaseId);
+  EditState get freshEdit => EditState.empty.copyWith(film: settings.defaultBaseId, auto: settings.autoProcess);
 
   /// Wire JSON for the engine (requirements chapter 6 keys). The engine's own automatic correction
   /// (legacy EditParams keys, per-photo) is the base; user deltas add to shared numeric keys.
@@ -637,8 +642,8 @@ class AppState extends ChangeNotifier {
     final user = ph.edit.toWire(defaultLook: settings.defaultLookId, defaultToneStrength: settings.toneStrength);
     final out = <String, dynamic>{};
     final corr = ph.correction;
-    if (settings.autoProcess && ph.edit.auto && corr != null) {
-      corr.forEach((k, v) {
+    if (ph.edit.auto && corr != null) {
+      autoCorrectionParams(corr).forEach((k, v) {
         // The correction JSON (toJson) already carries `exposure` in wire units (EV x 20, the field scale), like every other key.
         out[k] = v;
       });
@@ -674,7 +679,7 @@ class AppState extends ChangeNotifier {
       defaultLookId: _prefs.getString('defaultLook2') ?? 'std',
       defaultBaseId: _prefs.getString('defaultBase'),
       toneStrength: _prefs.getDouble('toneStrength') ?? 60,
-      autoProcess: _prefs.getBool('autoProcess') ?? true,
+      autoProcess: _prefs.getBool('autoProcess') ?? false,
       exportLongEdge: _prefs.getInt('exportLongEdge3') ?? 0,
       stripLocation: _prefs.getBool('stripLocation') ?? true,
       jpegQuality: _prefs.getInt('jpegQuality2') ?? 95,
@@ -717,13 +722,19 @@ class AppState extends ChangeNotifier {
   }
 
   File get _libFile => File(p.join(_docs.path, 'library2.json'));
+  File get _excludedFile => File(p.join(_docs.path, 'library_excluded.json'));
+  final Set<String> _excludedLibraryIds = {};
+  bool isLibraryExcluded(String id) => _excludedLibraryIds.contains(id);
 
   Future<void> _loadLibrary() async {
     try {
+      if (await _excludedFile.exists()) {
+        _excludedLibraryIds.addAll((jsonDecode(await _excludedFile.readAsString()) as List).cast<String>());
+      }
       if (await _libFile.exists()) {
         for (final j in (jsonDecode(await _libFile.readAsString()) as List)) {
-          final ph = Photo.fromJson((j as Map).cast<String, dynamic>());
-          _photos[ph.id] = ph;
+          final ph = Photo.fromJson((j as Map).cast<String, dynamic>(), legacyAuto: _prefs.getBool('autoProcess') ?? true);
+          if (!_excludedLibraryIds.contains(ph.id)) _photos[ph.id] = ph;
         }
       }
     } catch (e) {
@@ -770,11 +781,20 @@ class AppState extends ChangeNotifier {
   }
 
   Timer? _saveTimer;
+  late final LibraryPersistence _libraryPersistence = LibraryPersistence(_docs.path);
+  Future<void> _persistLibraryNow() async {
+    if (isDemo) return;
+    _saveTimer?.cancel();
+    await _libraryPersistence.save(
+      excluded: jsonEncode(_excludedLibraryIds.toList()),
+      library: jsonEncode(_photos.values.where((e) => !e.id.startsWith('ftp:arr:') && !e.id.startsWith('usb:arr:')).map((e) => e.toJson()).toList()),
+    );
+  }
   void _saveSoon() {
     if (isDemo) return;
     _saveTimer?.cancel();
     _saveTimer = Timer(const Duration(milliseconds: 500), () async {
-      await _libFile.writeAsString(jsonEncode(_photos.values.where((e) => !e.id.startsWith('ftp:arr:') && !e.id.startsWith('usb:arr:')).map((e) => e.toJson()).toList()));
+      try { await _persistLibraryNow(); } catch (e) { debugPrint('save library failed: $e'); }
     });
   }
 
@@ -877,6 +897,8 @@ class AppState extends ChangeNotifier {
 
   /// Pages through everything added since the persisted high-water mark (DATE_ADDED seconds).
   Future<void> scan() async {
+    // Resume also reconciles the app-owned FTP inbox, even without gallery-listing permission.
+    unawaited(scanFtpInbox());
     if (isDemo || !permissionPlatform || !mediaPermitted) return;
     if (_scanning) {
       _rescan = true;
@@ -918,7 +940,7 @@ class AppState extends ChangeNotifier {
   void _addIncoming(List<IncomingFile> files) {
     var added = false;
     for (final f in files) {
-      if (_photos.containsKey(f.id)) continue;
+      if (_photos.containsKey(f.id) || _excludedLibraryIds.contains(f.id)) continue;
       _photos[f.id] = _withDefaultBase(Photo(id: f.id, name: f.name, addedMs: f.addedMs, uri: f.uri, path: f.path));
       if (frozen) _held.add(f.id);
       added = true;
@@ -1010,6 +1032,97 @@ class AppState extends ChangeNotifier {
       _photos[ph.id] = ph;
       changed();
     });
+  }
+
+  AlbumDeletionBackend albumDeletion = ChannelAlbumDeletion();
+  bool deletingPhotos = false;
+  final Set<String> _deletingPhotoIds = {};
+  bool isDeletingPhoto(String id) => _deletingPhotoIds.contains(id);
+  final Map<String, Future<void>> _developingPhotos = {};
+  String? ftpRootPath;
+
+  bool hasAlbumOriginal(Photo ph) => ph.id.startsWith('ms:') ||
+      (ph.uri?.startsWith('content://media/') ?? false) ||
+      (ph.path?.startsWith('/storage/') ?? false) || (ph.path?.startsWith('/sdcard/') ?? false);
+
+  /// Destructive album operations are delegated to the OS; only confirmed-success entries leave the library.
+  Future<PhotoDeletionResult> deletePhotos(List<String> ids, {bool deleteOriginals = false, void Function()? beforeRemove}) async {
+    final result = PhotoDeletionResult();
+    if (deletingPhotos) {
+      result.failed.addEntries(ids.map((id) => MapEntry(id, '正在删除，请稍后')));
+      return result;
+    }
+    final photos = ids.toSet().map((id) => _photos[id]).whereType<Photo>().toList();
+    deletingPhotos = true;
+    notifyListeners();
+    try {
+      final candidates = <Photo>[];
+      for (final ph in photos) {
+        if (ph.status == PhotoStatus.arriving) { result.failed[ph.id] = '照片仍在接收，请稍后'; } else { candidates.add(ph); }
+      }
+      final allowed = candidates.map((ph) => ph.id).toSet();
+      if (deleteOriginals) {
+        final originals = candidates.where(hasAlbumOriginal).toList();
+        if (originals.isNotEmpty) {
+          final outcome = albumDeletion.available
+              ? await albumDeletion.deleteItems(originals.map(AlbumDeleteItem.fromPhoto).toList())
+              : PhotoDeletionResult(failed: {for (final ph in originals) ph.id: '当前平台不支持删除相册原图'});
+          final originalIds = originals.map((ph) => ph.id).toSet();
+          allowed.removeAll(originalIds.difference(outcome.deleted));
+          result.cancelled.addAll(outcome.cancelled.intersection(originalIds));
+          result.failed.addAll(outcome.failed);
+          for (final id in originalIds.difference(outcome.deleted).difference(outcome.cancelled)) {
+            result.failed.putIfAbsent(id, () => '未确认原图删除，照片已保留');
+          }
+        }
+      }
+      _deletingPhotoIds.addAll(allowed);
+      _queue.removeWhere(allowed.contains);
+      if (allowed.isNotEmpty) beforeRemove?.call();
+      for (final commit in _commitsInFlight.toList()) {
+        try { await commit; } catch (_) { /* A failed render must not prevent an explicit deletion. */ }
+      }
+      for (final ph in candidates.where((ph) => allowed.contains(ph.id))) {
+        await _developingPhotos[ph.id];
+        await sessions.close(ph.id);
+      }
+      final remaining = _photos.values.where((ph) => !allowed.contains(ph.id));
+      final keep = <String>{for (final ph in remaining) ...[ph.path, ph.previewPath, ph.pairedJpeg, ph.liveSrc].whereType<String>()};
+      for (final ph in candidates.where((ph) => allowed.contains(ph.id))) {
+        if (!isDemo) {
+          final roots = [_docs.path, _cache.path, ?ftpRootPath];
+          result.warnings.addAll(await deleteManagedPhotoFiles([ph.path, ph.previewPath, ph.pairedJpeg], roots: roots, keep: keep));
+        }
+        _photos.remove(ph.id);
+        _excludedLibraryIds.add(ph.id);
+        _previewSig.remove(ph.id);
+        _previewRetried.remove(ph.id);
+        _galleryJpegPending.remove(ph.id);
+        _undo.remove(ph.id);
+        result.deleted.add(ph.id);
+      }
+      _selected.removeWhere(result.deleted.contains);
+      _held.removeWhere(result.deleted.contains);
+      // Retain surviving membership; presentation expands single survivors.
+      if (result.deleted.isNotEmpty) {
+        _refreshCollectionBadges();
+        await _saveDetection();
+        await _persistLibraryNow();
+        _dropImageCache();
+        changed(save: false);
+      }
+      return result;
+    } catch (e) {
+      for (final ph in photos) {
+        if (!result.deleted.contains(ph.id)) result.failed.putIfAbsent(ph.id, () => '删除未完成，请重试');
+      }
+      debugPrint('delete photos failed: $e');
+      return result;
+    } finally {
+      _deletingPhotoIds.clear();
+      deletingPhotos = false;
+      notifyListeners();
+    }
   }
 
   /// A photo that cannot be opened in the editor (its original is gone, or cannot be decoded): the entry and its thumbnail go, the phone's
@@ -1136,6 +1249,7 @@ class AppState extends ChangeNotifier {
         } else if (it.file == null) {
           failed++;
         } else if (!fresh.any((f) => f.id == it.file!.id)) {
+          _excludedLibraryIds.remove(it.file!.id); // a deliberate manual pick restores a removed library photo
           fresh.add(it.file!);
           only = it.file!.id;
         }
@@ -1167,6 +1281,7 @@ class AppState extends ChangeNotifier {
   @visibleForTesting
   void useFoldersForTest(Directory docs) {
     _docs = docs;
+    _cache = Directory(p.join(docs.path, 'cache'));
     inbox = Directory(p.join(docs.path, 'inbox'));
   }
 
@@ -1195,7 +1310,7 @@ class AppState extends ChangeNotifier {
         ratio: spec.ratio,
         exif: spec.exif,
         place: '外滩');
-    _photos[id] = ph;
+    _photos[id] = _withDefaultBase(ph);
     if (frozen) _held.add(id);
     notifyListeners();
   }
@@ -1282,8 +1397,10 @@ class AppState extends ChangeNotifier {
       while (_queue.isNotEmpty) {
         _queue.sort((a, b) => (_photos[b]?.addedMs ?? 0).compareTo(_photos[a]?.addedMs ?? 0));
         final ph = _photos[_queue.removeAt(0)];
-        if (ph == null || ph.status == PhotoStatus.done) continue;
-        await _develop(ph);
+        if (ph == null || ph.status == PhotoStatus.done || _deletingPhotoIds.contains(ph.id)) continue;
+        final work = _develop(ph);
+        _developingPhotos[ph.id] = work;
+        try { await work; } finally { _developingPhotos.remove(ph.id); }
         if (ph.status == PhotoStatus.done && _galleryJpegPending.contains(ph.id)) await saveCaptureJpegToGallery(ph);
       }
     } finally {
@@ -1319,28 +1436,8 @@ class AppState extends ChangeNotifier {
       final src = await resolveSource(ph);
       if (src.temp) tempPath = src.path;
       s = await DappleSession.open(src.path, full: false, longEdge: 2048);
-      final info = await s.info();
-      ph.camera = ((info['camera'] as Map?)?['displayName'] ?? info['model'])?.toString();
-      final w = (info['width'] as num?)?.toDouble(), h = (info['height'] as num?)?.toDouble();
-      if (w != null && h != null && h > 0) {
-        ph.ratio = w / h;
-        ph.pxW = w.round();
-        ph.pxH = h.round();
-      }
-      final ts = (info['timestamp'] as num?)?.toInt() ?? 0;
-      if (ts > 0 && ph.takenMs == null) ph.takenMs = ts * 1000;
-      final auto = await s.auto(settings.toneStrength / 100);
-      ph.correction = (auto['correction'] as Map?)?.cast<String, dynamic>();
-      ph.correctionV = kAutoVersion;
-      final an = await s.analyze();
-      if (an != null) ph.nearest = an['nearest'] as String?;
-      final out = previewPathFor(ph);
-      final wp = wireParams(ph);
-      await s.exportJpeg(wp, longEdge: 2048, quality: 88, outPath: out);
-      _previewSig[ph.id] = jsonEncode(wp);
-      ph.previewPath = out;
-      _dropImageCache();
-      if ((ph.kind == PhotoKind.hdr || ph.kind == PhotoKind.pano) && await isBlankImageFile(out)) {
+      await _preparePhotoPreview(ph, s);
+      if (ph.isMerged && await isBlankImageFile(ph.previewPath!)) {
         _removeBlankMerge(ph);
         return;
       }
@@ -1363,6 +1460,30 @@ class AppState extends ChangeNotifier {
     changed();
   }
 
+  Future<void> _preparePhotoPreview(Photo ph, DappleSession s) async {
+    final info = await s.info();
+    ph.camera = ((info['camera'] as Map?)?['displayName'] ?? info['model'])?.toString();
+    final w = (info['width'] as num?)?.toDouble(), h = (info['height'] as num?)?.toDouble();
+    if (w != null && h != null && h > 0) {
+      ph.ratio = w / h;
+      ph.pxW = w.round();
+      ph.pxH = h.round();
+    }
+    final ts = (info['timestamp'] as num?)?.toInt() ?? 0;
+    if (ts > 0 && ph.takenMs == null) ph.takenMs = ts * 1000;
+    final auto = await s.auto(settings.toneStrength / 100);
+    ph.correction = (auto['correction'] as Map?)?.cast<String, dynamic>();
+    ph.correctionV = kAutoVersion;
+    final an = await s.analyze();
+    if (an != null) ph.nearest = an['nearest'] as String?;
+    final out = previewPathFor(ph);
+    final wp = wireParams(ph);
+    await s.exportJpeg(wp, longEdge: 2048, quality: 88, outPath: out);
+    _previewSig[ph.id] = jsonEncode(wp);
+    ph.previewPath = out;
+    _dropImageCache();
+  }
+
   /// A merge result that renders completely black is useless (old builds could save one); drop it instead of showing a black tile.
   void _removeBlankMerge(Photo ph) {
     _photos.remove(ph.id);
@@ -1375,7 +1496,7 @@ class AppState extends ChangeNotifier {
   /// One-off startup audit of already-saved HDR/panorama results.
   Future<void> _auditMerged() async {
     if (isDemo) return;
-    for (final ph in _photos.values.where((e) => (e.kind == PhotoKind.hdr || e.kind == PhotoKind.pano) && e.status == PhotoStatus.done && e.previewPath != null).toList()) {
+    for (final ph in _photos.values.where((e) => e.isMerged && e.status == PhotoStatus.done && e.previewPath != null).toList()) {
       if (await isBlankImageFile(ph.previewPath!)) _removeBlankMerge(ph);
     }
   }
@@ -1450,6 +1571,8 @@ class AppState extends ChangeNotifier {
     final key = '${ph.id}|${jsonEncode(params)}';
     return _wideGamut.putIfAbsent(key, () async {
       try {
+        final resident = sessions.residentMerged(ph.id);
+        if (resident != null) return await resident.exportRange(params, hdr: false);
         final src = await resolveSource(ph);
         try {
           return await DappleSession.wideGamutFraction(src.path, params);
@@ -1475,6 +1598,8 @@ class AppState extends ChangeNotifier {
     final key = '${ph.id}|${jsonEncode(params)}';
     return _hdrHeadroom.putIfAbsent(key, () async {
       try {
+        final resident = sessions.residentMerged(ph.id);
+        if (resident != null) return await resident.exportRange(params, hdr: true);
         final src = await resolveSource(ph);
         try {
           return await DappleSession.hdrHeadroom(src.path, params);
@@ -1489,8 +1614,8 @@ class AppState extends ChangeNotifier {
 
   /// Does the clip of [ph] go through the node graph? (the still has an edit, the automatic correction applies, or a destination crop is asked for)
   bool liveEdited(Photo ph, {String? cropOverride}) => liveClipEdited(
-      userEdited: jsonEncode(ph.edit.toJson()) != jsonEncode(freshEdit.toJson()),
-      autoCorrectionApplied: settings.autoProcess && ph.edit.auto && (ph.correction?.isNotEmpty ?? false),
+      userEdited: jsonEncode(ph.edit.copyWith(auto: false).toJson()) != jsonEncode(freshEdit.copyWith(auto: false).toJson()),
+      autoCorrectionApplied: ph.edit.auto && autoCorrectionParams(ph.correction).isNotEmpty,
       cropOverride: cropOverride);
 
   /// The Motion Photo export: the edited still ([exportStill]) + the clip trimmed with [LiveBridge.trim] (with the still's edit when the still is
@@ -1574,8 +1699,14 @@ class AppState extends ChangeNotifier {
     if (await File(out).exists()) return out;
     final skin = SkinPlanes.wanted(params);
     if (skin) await AiMasks.instance.prepare().then<void>((_) {}, onError: (_) {});
-    final src = await _resolveWithOriginal(ph);
     if (le == 0 || le > 4096) await MemoryPolicy.beforeExport(ph.id); // full size: the sessions the export does not use go first (42.9)
+    final resident = sessions.residentMerged(ph.id);
+    if (resident != null && ph.path != null) {
+      await resident.exportJpeg(params, longEdge: le, quality: settings.jpegQuality, hdr: hdr, skinPlanes: skin,
+          exportJson: exportMetaJson(original: ph.path!, stripLocation: strip, wideGamut: wideGamut), outPath: out);
+      return out;
+    }
+    final src = await _resolveWithOriginal(ph);
     try {
       await DappleSession.exportOneShot(src.path, params,
           full: true,
@@ -1691,8 +1822,10 @@ class AppState extends ChangeNotifier {
   List<DetectedGroup> detected = [];
   final Set<String> _detectScanned = {};
   final Set<String> _dismissed = {};
+  final Set<String> _ungrouped = {};
   Timer? _detectTimer;
   bool _detecting = false;
+  bool _detectPending = false, _disposed = false;
   bool get detecting => _detecting;
 
   File get _detectFile => File(p.join(_docs.path, 'detected1.json'));
@@ -1701,12 +1834,16 @@ class AppState extends ChangeNotifier {
     try {
       if (await _detectFile.exists()) {
         final j = jsonDecode(await _detectFile.readAsString()) as Map;
-        _detectScanned.addAll((j['scanned'] as List).cast<String>());
+        _detectScanned.clear();
+        _dismissed.clear();
+        _ungrouped.clear();
+        if (j['version'] == 2) _detectScanned.addAll((j['scanned'] as List).cast<String>());
         _dismissed.addAll(((j['dismissed'] as List?) ?? const []).cast<String>());
+        _ungrouped.addAll(((j['ungrouped'] as List?) ?? const []).cast<String>());
         detected = [
           for (final g in (j['groups'] as List)) DetectedGroup.fromJson((g as Map).cast<String, dynamic>())
-        ].where((g) => g.photoIds.every(_photos.containsKey)).toList();
-        applyGroupBadges(detected, (id) => _photos[id]);
+        ].where((g) => ['bracket', 'panorama', 'burst'].contains(g.kind)).toList();
+        _refreshCollectionBadges();
       }
     } catch (e) {
       debugPrint('load detection failed: $e');
@@ -1717,8 +1854,10 @@ class AppState extends ChangeNotifier {
     if (isDemo) return;
     try {
       await _detectFile.writeAsString(jsonEncode({
+        'version': 2,
         'scanned': _detectScanned.toList(),
         'dismissed': _dismissed.toList(),
+        'ungrouped': _ungrouped.toList(),
         'groups': detected.map((g) => g.toJson()).toList(),
       }));
     } catch (_) {}
@@ -1726,9 +1865,59 @@ class AppState extends ChangeNotifier {
 
   /// Groups shown as cards on the home screen, newest first.
   List<DetectedGroup> get detectedCards =>
-      (detected.where((g) => !_dismissed.contains(g.key)).toList()..sort((a, b) => b.startMs.compareTo(a.startMs)))
+      (captureCollections.where((g) => !g.isBurst && !_dismissed.contains(g.key)).toList()..sort((a, b) => b.startMs.compareTo(a.startMs)))
           .take(4)
           .toList();
+
+  /// One ownership projection across the whole library, before date sections.
+  /// Missing members and user-ungrouped collections never hide surviving photos.
+  List<DetectedGroup> get captureCollections {
+    final claimed = <String>{};
+    final ordered = [...detected]..sort((a, b) =>
+      (a.isBracket ? 0 : a.isBurst ? 2 : 1).compareTo(b.isBracket ? 0 : b.isBurst ? 2 : 1));
+    final out = <DetectedGroup>[];
+    for (final g in ordered) {
+      if (!['bracket', 'panorama', 'burst'].contains(g.kind)) continue;
+      if (g.photoIds.any(_ungrouped.contains)) continue;
+      final ids = <String>[], evs = <double?>[];
+      for (var i = 0; i < g.photoIds.length; i++) {
+        final id = g.photoIds[i], ph = _photos[g.photoIds[i]];
+        if (ph == null || ph.isMerged || ph.kind == PhotoKind.live || ph.kind == PhotoKind.video || claimed.contains(id) || ids.contains(id)) continue;
+        ids.add(id); evs.add(i < g.evSteps.length ? g.evSteps[i] : null);
+      }
+      if (ids.length < 2) continue;
+      claimed.addAll(ids);
+      out.add(DetectedGroup(kind: g.kind, confidence: g.confidence, photoIds: ids, evSteps: evs, startMs: g.startMs, reason: g.reason));
+    }
+    return out;
+  }
+
+  void _refreshCollectionBadges() {
+    for (final ph in _photos.values) {
+      if ([PhotoKind.bracket, PhotoKind.frame, PhotoKind.burst].contains(ph.kind)) {
+        ph.kind = PhotoKind.photo;
+        ph.badge = null;
+      }
+    }
+    applyGroupBadges(captureCollections, (id) => _photos[id]);
+  }
+
+  Future<void> ungroupCollection(DetectedGroup g) async {
+    final added = g.photoIds.where((id) => !_ungrouped.contains(id)).toSet();
+    _ungrouped.addAll(added);
+    _refreshCollectionBadges();
+    await _saveDetection();
+    showToast('已取消集合，原照片保留', actionLabel: '撤销', onAction: () {
+      _ungrouped.removeAll(added);
+      _refreshCollectionBadges();
+      unawaited(_saveDetection());
+      notifyListeners();
+    });
+    notifyListeners();
+  }
+
+  @visibleForTesting
+  Future<void> loadDetectionForTest() => _loadDetection();
 
   void dismissDetected(DetectedGroup g) {
     _dismissed.add(g.key);
@@ -1749,7 +1938,8 @@ class AppState extends ChangeNotifier {
   }
 
   void _scheduleDetect() {
-    if (isDemo || !ready) return;
+    if (isDemo || !ready || _disposed) return;
+    if (_detecting) { _detectPending = true; return; }
     _detectTimer?.cancel();
     _detectTimer = Timer(const Duration(seconds: 3), () => unawaited(runDetection()));
   }
@@ -1757,14 +1947,15 @@ class AppState extends ChangeNotifier {
   /// Runs dapple_detect_sequences_json in a background isolate over the photos that were not scanned yet
   /// (plus their time neighbours, so a set that continues an older one is joined).
   Future<void> runDetection() async {
-    if (isDemo || _detecting || !engine.available) return;
+    if (isDemo || _disposed || !engine.available) return;
+    if (_detecting) { _detectPending = true; return; }
+    _detectPending = false;
     _detecting = true;
     final handle = MergeHandle();
     try {
       final cands = _photos.values
           .where((e) =>
-              e.kind != PhotoKind.hdr &&
-              e.kind != PhotoKind.pano &&
+              !e.isMerged &&
               e.kind != PhotoKind.live &&
               e.status != PhotoStatus.arriving &&
               e.status != PhotoStatus.interrupted &&
@@ -1780,17 +1971,33 @@ class AppState extends ChangeNotifier {
       for (final e in recent) {
         if (_detectScanned.contains(e.id) && fresh.any((f) => (f.sortMs - e.sortMs).abs() <= 30000)) sub.add(e);
       }
+      // Replacing an intersecting group requires all its surviving candidates,
+      // including its prefix outside the time/recent window. Close transitively
+      // for persisted overlapping suggestions without scanning unrelated files.
+      final candidatesById = {for (final ph in cands) ph.id: ph};
+      final subIds = {for (final ph in sub) ph.id};
+      bool expanded;
+      do {
+        expanded = false;
+        for (final g in detected) {
+          if (!g.photoIds.any(subIds.contains)) continue;
+          for (final id in g.photoIds) {
+            final ph = candidatesById[id];
+            if (ph != null && subIds.add(id)) { sub.add(ph); expanded = true; }
+          }
+        }
+      } while (expanded);
       final list = sub.toList()..sort((a, b) => a.sortMs.compareTo(b.sortMs));
       final idByPath = {for (final e in list) e.path!: e.id};
       final res = await engine.detect([for (final e in list) e.path!], handle);
-      if (res == null) return;
+      if (_disposed || res == null) return;
       final timeById = {for (final e in list) e.id: e.sortMs};
       final groups = parseDetection(res, idByPath, timeById);
       final ids = {for (final e in list) e.id};
       for (final g in detected.where((g) => g.photoIds.any(ids.contains))) {
         for (final id in g.photoIds) {
           final ph = _photos[id];
-          if (ph != null && (ph.kind == PhotoKind.bracket || ph.kind == PhotoKind.frame)) {
+          if (ph != null && (ph.kind == PhotoKind.bracket || ph.kind == PhotoKind.frame || ph.kind == PhotoKind.burst)) {
             ph.kind = PhotoKind.photo;
             ph.badge = null;
           }
@@ -1798,7 +2005,7 @@ class AppState extends ChangeNotifier {
       }
       detected.removeWhere((g) => g.photoIds.any(ids.contains));
       detected.addAll(groups);
-      applyGroupBadges(detected, (id) => _photos[id]);
+      _refreshCollectionBadges();
       _detectScanned.addAll(ids);
       await _saveDetection();
       notifyListeners();
@@ -1807,11 +2014,16 @@ class AppState extends ChangeNotifier {
     } finally {
       handle.dispose();
       _detecting = false;
+      if (_detectPending && !_disposed) {
+        _detectPending = false;
+        unawaited(runDetection());
+      }
     }
   }
 
   /// The tool draft for a detected group (source = auto detected).
   MergeDraft draftForGroup(DetectedGroup g) {
+    if (g.isBurst) throw ArgumentError('连拍集合需要先选择合成方式');
     final kind = g.isBracket ? ToolKind.hdr : ToolKind.pano;
     final srcs = <DraftSource>[];
     for (var i = 0; i < g.photoIds.length; i++) {
@@ -1838,7 +2050,7 @@ class AppState extends ChangeNotifier {
   }
 
   /// Bottom label of a candidate: EV / n/N when it is part of a detected set, else the capture time.
-  String candidateLabel(Photo ph) => (ph.kind == PhotoKind.bracket || ph.kind == PhotoKind.frame) && ph.badge != null
+  String candidateLabel(Photo ph) => (ph.kind == PhotoKind.bracket || ph.kind == PhotoKind.frame || ph.kind == PhotoKind.burst) && ph.badge != null
       ? ph.badge!
       : _hhmm(DateTime.fromMillisecondsSinceEpoch(ph.sortMs));
 
@@ -1924,13 +2136,19 @@ class AppState extends ChangeNotifier {
     return '${t.year}${two(t.month)}${two(t.day)}_${two(t.hour)}${two(t.minute)}${two(t.second)}';
   }
 
+  int _mergeSerial = 0;
+
   Future<void> _runMerge(ToolJob j) async {
     final d = j.draft!;
+    final autoForResult = settings.autoProcess;
     final h = MergeHandle();
     j.handle = h;
     final temps = <String>[];
     Timer? poll;
-    String? out;
+    String? out, preview, resultId;
+    DappleSession? owned;
+    var published = false;
+    bool abandoned() => _disposed || j.status == JobStatus.cancelled;
     try {
       final srcs = [for (final s in d.checked) if (_photos[s.photoId] != null) _photos[s.photoId]!];
       if (srcs.length < 2) throw '至少选 2 张';
@@ -1944,9 +2162,15 @@ class AppState extends ChangeNotifier {
           if (r.temp) temps.add(r.path);
         }
       }
-      final stamp = _stamp();
-      final name = '${d.kind == ToolKind.hdr ? 'HDR' : 'PANO'}_$stamp.dng';
-      out = isDemo ? name : p.join(merged.path, name);
+      final prefix = d.kind == ToolKind.focus ? 'FOCUS' : (d.kind == ToolKind.hdr ? 'HDR' : 'PANO');
+      final time = _stamp();
+      late String name;
+      do {
+        final stamp = '${time}_${_mergeSerial++}';
+        resultId = 'mrg:$stamp';
+        name = '${prefix}_$stamp.dng';
+        out = isDemo ? name : p.join(merged.path, name);
+      } while (_photos.containsKey(resultId) || (!isDemo && File(out).existsSync()));
       poll = Timer.periodic(const Duration(milliseconds: 120), (_) {
         if (j.status == JobStatus.running && !h.disposed) j.update(fraction: h.fraction * 0.96);
       });
@@ -1954,29 +2178,33 @@ class AppState extends ChangeNotifier {
           kind: d.kind.engineKind,
           paths: paths,
           handle: h,
-          options: d.options(longEdge: d.kind == ToolKind.hdr ? hdrLongEdge : panoLongEdge),
+          options: d.options(longEdge: d.kind == ToolKind.pano ? panoLongEdge : hdrLongEdge),
+          keepSession: true,
           dngOut: out));
       poll.cancel();
       poll = null;
-      if (j.status == JobStatus.cancelled) {
-        if (!isDemo) _tryDelete(out);
+      if (abandoned()) {
+        await r.discard();
         return;
       }
+      owned = r.takeSession();
       if (!r.ok) {
-        if (!isDemo) _tryDelete(out);
         j.update(status: r.cancelled ? JobStatus.cancelled : JobStatus.failed, error: r.error ?? '合成失败');
         _jobFinished(j);
         return;
       }
       final first = srcs.first;
       final ph = Photo(
-        id: 'mrg:$stamp',
+        id: resultId,
         name: name,
         addedMs: now.millisecondsSinceEpoch,
         path: isDemo ? null : out,
         status: isDemo ? PhotoStatus.done : PhotoStatus.pending,
         camera: first.camera,
         kind: d.kind.photoKind,
+        edit: EditState.empty.copyWith(auto: autoForResult),
+        mergeSources: srcs.map((p) => p.id).toList(),
+        mergeReport: r.report,
         badge: d.kind.resultName,
         takenMs: now.millisecondsSinceEpoch,
         demo: isDemo ? first.demo : null,
@@ -1984,21 +2212,42 @@ class AppState extends ChangeNotifier {
         exif: isDemo ? first.exif : null,
         place: first.place,
       );
+      if (!isDemo) {
+        if (owned == null) throw StateError('合成结果缺少会话');
+        preview = previewPathFor(ph);
+        await _preparePhotoPreview(ph, owned);
+        if (abandoned()) return;
+        if (await isBlankImageFile(preview)) throw StateError('合成预览为空白');
+        if (abandoned()) return;
+      }
+      if (owned != null) {
+        sessions.adoptMerged(ph.id, owned);
+        owned = null;
+      }
       _photos[ph.id] = ph;
+      published = true;
+      ph.status = PhotoStatus.done;
       changed();
-      if (!isDemo) _enqueue(ph.id);
       j.result = ph;
       j.update(fraction: 1, status: JobStatus.done);
       _jobFinished(j);
     } catch (e) {
+      if (_disposed) return;
       j.update(status: j.status == JobStatus.cancelled ? JobStatus.cancelled : JobStatus.failed, error: '$e');
       _jobFinished(j);
     } finally {
-      poll?.cancel();
-      h.dispose();
-      j.handle = null;
-      for (final t in temps) {
-        _tryDelete(t);
+      try {
+        await owned?.close();
+      } finally {
+        if (!published && !isDemo) {
+          _previewSig.remove(resultId);
+          _tryDelete(out);
+          _tryDelete(preview);
+        }
+        poll?.cancel();
+        h.dispose();
+        j.handle = null;
+        for (final t in temps) { _tryDelete(t); }
       }
     }
   }
@@ -2240,6 +2489,8 @@ class AppState extends ChangeNotifier {
   List<FtpAddress> ftpAddresses = [];
   int ftpReceived = 0;
   final Map<String, String> _ftpArriving = {}; // file name -> placeholder photo id
+  Future<void>? _ftpReconciliation;
+  bool _ftpReconcileAgain = false, _ftpClosed = false;
 
   String? get ftpAddressText {
     final a = preferredAddress(ftpAddresses);
@@ -2247,8 +2498,8 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> initFtp() async {
-    if (isDemo || !Platform.isAndroid) return;
-    _ftpSub ??= ftpBackend.events.listen(_onFtpEvent, onError: (_) {});
+    if (isDemo || !ftpPlatform) return;
+    _ftpSub ??= ftpBackend.events.listen(_onFtpEvent, onError: (Object e) => ingestLog('FTP event stream failed: $e'));
     await refreshFtpStatus();
     if (settings.ftpEnabled && !ftpRunning) await setFtpEnabled(true, persist: false);
     await scanFtpInbox();
@@ -2261,6 +2512,7 @@ class AppState extends ChangeNotifier {
       ftpClients = st.clients;
       ftpError = st.error;
       ftpAddresses = st.addresses;
+      ftpRootPath = st.root;
       _syncCameraSource();
       notifyListeners();
     } catch (_) {}
@@ -2292,9 +2544,15 @@ class AppState extends ChangeNotifier {
   }
 
   /// New random password (the running server is restarted with it).
-  Future<void> regenerateFtpPassword() async {
-    await updateSettings((s) => s.ftpPass = generateFtpPassword());
+  Future<void> setFtpPassword(String value) async {
+    final error = ftpPasswordError(value);
+    if (error != null) throw ArgumentError(error);
+    await updateSettings((s) => s.ftpPass = value);
     if (ftpRunning && !isDemo) await setFtpEnabled(true, persist: false);
+  }
+
+  Future<void> regenerateFtpPassword() async {
+    await setFtpPassword(generateFtpPassword());
   }
 
   void _syncCameraSource() {
@@ -2303,6 +2561,7 @@ class AppState extends ChangeNotifier {
   }
 
   void _onFtpEvent(FtpEvent e) {
+    if (_ftpClosed) return;
     switch (e.type) {
       case 'state':
         ftpRunning = e.running ?? ftpRunning;
@@ -2313,6 +2572,9 @@ class AppState extends ChangeNotifier {
       case 'clients':
         ftpClients = e.count ?? 0;
         notifyListeners();
+        break;
+      case 'addresses':
+        unawaited(refreshFtpStatus());
         break;
       case 'start':
         final name = e.name!;
@@ -2342,29 +2604,65 @@ class AppState extends ChangeNotifier {
         }
         break;
       case 'done':
-        final id = _ftpArriving.remove(e.name);
+        // A completed camera send is an explicit new import, even if the earlier local copy was deleted.
+        if (e.name != null) _excludedLibraryIds.remove('ftp:${e.name}');
+        final id = _ftpArriving.remove(e.sourceName ?? e.name);
         if (id != null) _photos.remove(id);
         ftpReceived++;
-        unawaited(scanFtpInbox());
+        final name = e.name, path = e.path, size = e.size;
+        if (name != null && name.isNotEmpty && !p.basename(name).startsWith('.') && path != null && path.isNotEmpty && size != null && size > 0) {
+          final added = _ingestFtpFiles([IncomingFile(id: 'ftp:$name', name: name, path: path, size: size,
+            addedMs: e.modifiedMs != null && e.modifiedMs! > 0 ? e.modifiedMs! : DateTime.now().millisecondsSinceEpoch)]);
+          if (!added) changed(); // Counter/placeholder/exclusion changes still need publishing for a known file.
+        } else {
+          changed();
+          unawaited(scanFtpInbox());
+        }
         break;
     }
   }
 
+  @visibleForTesting
+  void simulateFtpEventForTest(FtpEvent event) => _onFtpEvent(event);
+
   /// Adds everything the service finished receiving that the library does not know yet.
-  Future<void> scanFtpInbox() async {
-    if (isDemo || !Platform.isAndroid) return;
-    try {
-      ingestFtpFiles(await ftpSource.scan());
-    } catch (e) {
-      debugPrint('ftp scan failed: $e');
-    }
+  Future<void> scanFtpInbox() {
+    if (isDemo || !ftpPlatform || _ftpClosed) return Future.value();
+    _ftpReconcileAgain = true;
+    final running = _ftpReconciliation;
+    if (running != null) return running;
+    final completed = Completer<void>();
+    _ftpReconciliation = completed.future;
+    unawaited(() async {
+      try {
+        do {
+          _ftpReconcileAgain = false;
+          try {
+            final files = await ftpSource.completedFiles();
+            if (_ftpClosed) break;
+            ingestFtpFiles(files);
+          } catch (e) {
+            ingestLog('FTP inbox reconciliation failed: $e');
+          }
+        } while (_ftpReconcileAgain && !_ftpClosed);
+      } finally {
+        _ftpReconciliation = null;
+        completed.complete();
+      }
+    }());
+    return completed.future;
   }
 
   /// RAW+JPEG pairing: a RAW and a JPEG with the same name are one photo (the RAW; the JPEG is kept as
   /// its in-camera look and instant thumbnail). Works whichever of the two arrives first.
   void ingestFtpFiles(List<IncomingFile> files) {
+    _ingestFtpFiles(files);
+  }
+
+  bool _ingestFtpFiles(List<IncomingFile> files) {
     var added = false;
     for (final f in files) {
+      if (_excludedLibraryIds.contains(f.id)) continue;
       if (_photos.values.any((e) => e.id == f.id || e.pairedJpeg == f.path)) continue;
       final stem = pairStem(f.name);
       if (isJpegName(f.name)) {
@@ -2391,12 +2689,13 @@ class AppState extends ChangeNotifier {
       _photos[f.id] = _withDefaultBase(ph);
       added = true;
     }
-    if (!added) return;
+    if (!added) return false;
     changed();
     for (final ph in _photos.values) {
       if (ph.status == PhotoStatus.pending) _enqueue(ph.id);
     }
     _scheduleDetect();
+    return true;
   }
 
   // ---------------------------------------------------------------- camera on the USB cable (有线导入)
@@ -2543,6 +2842,9 @@ class AppState extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
+    _detectPending = false;
+    _ftpClosed = true;
     _watchSub?.cancel();
     _ftpSub?.cancel();
     usb.dispose();

@@ -1,0 +1,21 @@
+{
+  "apk": "app/build/app/outputs/flutter-apk/app-debug.apk",
+  "apkSha256": "2C2CE2A3765A3A664CAD36513D5206E725FADC1CA15DE165CAD56A5DD9239559",
+  "nativeEntry": "lib/x86_64/libdapple.so",
+  "nativeSha256": "5F7A8D48B176B0A113DE470884713214B40F933C112EA85C69446430BD1DBB91",
+  "nativeExtractedSha256": "5F7A8D48B176B0A113DE470884713214B40F933C112EA85C69446430BD1DBB91",
+  "gitHead": "2e3e41f1e89ca6659120e608c732e135e447b783",
+  "abi": "x86_64",
+  "nativeBuildDir": "app/android/app/.cxx/Release/h55c614v/x86_64",
+  "nativeBuildType": "Release",
+  "nativeOptimization": "-O3 -DNDEBUG -g",
+  "flutterBuild": "debug",
+  "hdrState": "unshipped base registration and feature cache candidate",
+  "baselineVariant": "HEAD hdr.cpp object substituted into isolated copy of same core archive; other objects unchanged",
+  "adbServerPort": 5038,
+  "emulatorSerial": "emulator-5580",
+  "hardware": "WHPX + host GPU NVIDIA GeForce RTX 4090; not Find N5",
+  "aiRuntime": "x86_64 runtimes absent; CMake AUTO disables AI",
+  "softwareVideo": "FFmpeg x86_64 absent; stub backend",
+  "productChangesDuringAudit": false
+}

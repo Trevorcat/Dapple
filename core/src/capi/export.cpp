@@ -1,5 +1,5 @@
 #include "session.h"
-#include "../json_lite.h"
+#include "../support/json_lite.h"
 
 namespace capi {
 
@@ -63,10 +63,6 @@ bool applyExportMeta(DappleSession* s, const char* optionsJson, const Image8& im
 int streamExportJpeg(DappleSession* s, const EditParams& ep, const char* lutPath, int32_t outLongEdge, int32_t quality, const char* outPath,
                      const char* exportJson, bool hdr, float headroom, DappleHdrInfo* info) {
   const auto t0 = std::chrono::steady_clock::now();
-  struct DropBands {  // the band source and its row cache go with the export, whatever its outcome
-    DappleSession* s;
-    ~DropBands() { s->bands.reset(); }
-  } dropBands{s};
   mem::Sampler smp;
   struct Mark {
     explicit Mark(mem::Sampler* m) { mem::current() = m; }
@@ -86,21 +82,9 @@ int streamExportJpeg(DappleSession* s, const EditParams& ep, const char* lutPath
   };
   auto sink = [&](int, int n, const std::uint8_t* rgb) { return metaOk && enc && enc->push(rgb, n); };
   int quarter = 0;
-  std::vector<int> extra;
-  if (hdr) {  // the gain map's renders are at a quarter of the output's long edge: build that reduction in the same pass
-    int fw = 0, fh = 0;
-    engine::point::fastSize(engine::point::resolve(ep, *s->camera, nullptr), xstream::sizeOnly(s->lazy->meta, s->lazy->width, s->lazy->height), RenderRegion{}, fw, fh);
-    if (outLongEdge > 0 && std::max(fw, fh) > outLongEdge) {
-      const double k = double(outLongEdge) / std::max(fw, fh);
-      fw = int(std::lround(fw * k)), fh = int(std::lround(fh * k));
-    }
-    quarter = std::max(1, (std::max(fw, fh) + 3) / 4);
-    extra.push_back(quarter);
-  }
   const double preMs = msSince(t0);
   const auto tr0 = std::chrono::steady_clock::now();
-  const int r = streamRender(s, ep, lutPath, outLongEdge, onSize, sink, extra);
-  if (r <= 0) return r;
+  if(!renderOutputBands(s,ep,lutPath,outLongEdge,onSize,sink))return -1;
   if (!metaOk) return -1;
   const double renderMs = msSince(tr0), encWaitMs = enc ? enc->waitedMs() : 0.0;
   mem::mark("encode");
@@ -133,7 +117,7 @@ int streamExportJpeg(DappleSession* s, const EditParams& ep, const char* lutPath
       if (plain(d) < 0) return -1;
     } else {
       Image8 sdr4;
-      if (!renderSessionParams(s, ep, lutPath, quarter, sdr4)) return -1;
+      if (!renderOutputFrame(s, ep, lutPath, quarter, sdr4)) return -1;
       if (sdr4.width != d.bright.width || sdr4.height != d.bright.height) {
         d.reason = 3;
         if (plain(d) < 0) return -1;
@@ -166,7 +150,6 @@ int streamExportJpeg(DappleSession* s, const EditParams& ep, const char* lutPath
     }
     writeMs = msSince(tw0);
   }
-  s->bands.reset();  // the row cache goes with the export
   smp.finish();
   stageLog("export_stream stages: before the render %.0f + render (analyses, windows, GPU, hand-off) %.0f [encoder waits inside it: %.0f] + encoder finish %.0f + file write %.0f + other %.0f = %.0f ms", preMs,
            renderMs, encWaitMs, finishMs, writeMs, msSince(t0) - preMs - renderMs - finishMs - writeMs, msSince(t0));
@@ -184,47 +167,13 @@ int32_t exportJpegImpl(DappleSession* session, const char* params_json, const ch
                        const char* out_path, const char* export_json) {
   return guarded(
       [&]() -> int32_t {
-        Image8 img;
-        const auto t0 = std::chrono::steady_clock::now();
-        mem::Sampler memSmp;  // peak footprint of the export for the stage log (section 42: the whole-frame path, for comparison)
-        const std::size_t memAvail0 = mem::available();
-        {
-          EditParams ep;
-          if (!session) {
-            setError("null session");
-            return DAPPLE_ERROR;
-          }
-          if (!parseParams(params_json, ep)) return DAPPLE_ERROR;
-          ep.outputSpace = exportSpaceOf(export_json);
-          if (session->lazyOpen.load() && !missingRasterIds(ep).empty() && !ensureSource(session)) return DAPPLE_ERROR;  // re-creating a plane needs the picture
-          if (!ensureLocalRasters(session, ep)) return DAPPLE_ERROR;  // a plane the edit needs must exist: never export a silently empty mask
-          demoteToStream(session, ep);
-          if (session->lazyOpen.load()) {  // streaming export (section 42)
-            const int r = streamExportJpeg(session, ep, lut_path, out_long_edge, jpeg_quality, out_path, export_json, false, 0.f, nullptr);
-            if (r != 0) return r > 0 ? DAPPLE_OK : DAPPLE_ERROR;
-            if (!wholeFrameFits(session, ep)) return DAPPLE_ERROR;
-          }
-          const ExportCallScope exportCall;
-          if (!renderSessionParams(session, ep, lut_path, out_long_edge, img)) {
-            if (!retryInBands(session, ep)) return DAPPLE_ERROR;
-            const int r = streamExportJpeg(session, ep, lut_path, out_long_edge, jpeg_quality, out_path, export_json, false, 0.f, nullptr);  // 42.9
-            return r > 0 ? DAPPLE_OK : DAPPLE_ERROR;
-          }
-        }
-        const double renderMs = msSince(t0);
-        JpegOptions jo;
-        if (jpeg_quality > 0) jo.quality = jpeg_quality > 100 ? 100 : jpeg_quality;
-        if (!applyExportMeta(session, export_json, img, jo)) return DAPPLE_ERROR;
-        auto r = writeJpeg(img, toPath(out_path), jo);
-        memSmp.finish();
-        stageLog("export_jpeg %dx%d render %.0f ms, encode+write %.0f ms; peak footprint %.0f MB (+%.0f over the start, available at the start %.0f MB)", img.width,
-                 img.height, renderMs, msSince(t0) - renderMs, double(memSmp.peak()) / 1048576.0,
-                 double(memSmp.peak() - std::min(memSmp.peak(), memSmp.base())) / 1048576.0, double(memAvail0) / 1048576.0);
-        if (!r) {
-          setError(r.error().message);
-          return DAPPLE_ERROR;
-        }
-        return DAPPLE_OK;
+        if (!session) { setError("null session"); return DAPPLE_ERROR; }
+        EditParams params;
+        if (!parseParams(params_json,params)) return DAPPLE_ERROR;
+        params.outputSpace=exportSpaceOf(export_json);
+        if (session->lazyOpen.load()&&!missingRasterIds(params).empty()&&!ensureSource(session)) return DAPPLE_ERROR;
+        if (!ensureLocalRasters(session,params)) return DAPPLE_ERROR;
+        return streamExportJpeg(session,params,lut_path,out_long_edge,jpeg_quality,out_path,export_json,false,0.f,nullptr)>0?DAPPLE_OK:DAPPLE_ERROR;
       },
       DAPPLE_ERROR);
 }
@@ -242,64 +191,7 @@ int32_t exportJpegHdrImpl(DappleSession* session, const char* params_json, const
         params.outputSpace = exportSpaceOf(export_json);
         if (session->lazyOpen.load() && !missingRasterIds(params).empty() && !ensureSource(session)) return DAPPLE_ERROR;
         if (!ensureLocalRasters(session, params)) return DAPPLE_ERROR;
-        demoteToStream(session, params);
-        if (session->lazyOpen.load()) {  // streaming export (section 42)
-          const int r = streamExportJpeg(session, params, lut_path, out_long_edge, jpeg_quality, out_path, export_json, true, headroom_stops, info);
-          if (r != 0) return r > 0 ? DAPPLE_OK : DAPPLE_ERROR;
-          if (!wholeFrameFits(session, params)) return DAPPLE_ERROR;
-        }
-        Image8 img;
-        {
-          const ExportCallScope exportCall;
-          if (!renderSessionParams(session, params, lut_path, out_long_edge, img)) {
-            if (!retryInBands(session, params)) return DAPPLE_ERROR;
-            const int r = streamExportJpeg(session, params, lut_path, out_long_edge, jpeg_quality, out_path, export_json, true, headroom_stops, info);  // 42.9
-            return r > 0 ? DAPPLE_OK : DAPPLE_ERROR;
-          }
-        }
-        JpegOptions jo;
-        if (jpeg_quality > 0) jo.quality = jpeg_quality > 100 ? 100 : jpeg_quality;
-        if (!applyExportMeta(session, export_json, img, jo)) return DAPPLE_ERROR;
-        auto plain = [&](const HdrDecision& d) -> int32_t {
-          auto r = writeJpeg(img, toPath(out_path), jo);
-          if (!r) {
-            setError(r.error().message);
-            return DAPPLE_ERROR;
-          }
-          fillHdrInfo(info, d, false, 0.f, 0.f);
-          return DAPPLE_OK;
-        };
-        const int quarter = std::max(1, (std::max(img.width, img.height) + 3) / 4);
-        HdrDecision d;
-        if (!hdrDecide(session, params, lut_path, quarter, headroom_stops, d)) return DAPPLE_ERROR;
-        if (d.reason != 0) return plain(d);
-        Image8 sdr4;
-        if (!renderSessionParams(session, params, lut_path, quarter, sdr4)) return DAPPLE_ERROR;
-        if (sdr4.width != d.bright.width || sdr4.height != d.bright.height) {
-          d.reason = 3;
-          return plain(d);
-        }
-        const dapple::uhdr::GainMap gm = dapple::uhdr::makeGainMap(sdr4, d.bright, d.H, params.outputSpace == 1);
-        if (gm.meta.gainMax <= 0.f) {
-          d.reason = 1;
-          return plain(d);
-        }
-        auto base = encodeJpeg(img, jo);
-        if (!base) {
-          setError(base.error().message);
-          return DAPPLE_ERROR;
-        }
-        auto file = dapple::uhdr::assemble(*base, gm);
-        if (!file) {
-          setError(file.error().message);
-          return DAPPLE_ERROR;
-        }
-        if (!writeBytesAtomic(toPath(out_path), *file)) {
-          setError("Cannot write " + std::string(out_path ? out_path : ""));
-          return DAPPLE_ERROR;
-        }
-        fillHdrInfo(info, d, true, gm.meta.gainMax, gm.meta.capacityMax);
-        return DAPPLE_OK;
+        return streamExportJpeg(session,params,lut_path,out_long_edge,jpeg_quality,out_path,export_json,true,headroom_stops,info)>0?DAPPLE_OK:DAPPLE_ERROR;
       },
       DAPPLE_ERROR);
 }

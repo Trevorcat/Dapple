@@ -1,3 +1,4 @@
+#include "../capi_frame.h"
 // AI masks end to end through the C API (desktop with ORT, Android with LiteRT + ORT): timings (cold / warm / cached), memory, plane files and overlay sheets.
 //   dapple_ai_e2e <model_dir> <cache_dir> <out_dir> <photo> [--tasks N] [--taps "x,y;x,y;-x,y"] [--maxfaces N] [--name NAME] [--long N] [--bands]
 // For every plane the service reports, the sheet shows the photo with the plane (refined through the engine's raster refinement, refine 60, at preview
@@ -196,7 +197,7 @@ int main(int argc, char** argv) {
   DappleImage ph{};
   Sheet sheet;
   std::string legend;
-  if (dapple_session_render(s, "{}", nullptr, longEdge, &ph) != DAPPLE_OK) {
+  if (dappleTestFrame(s, "{}", nullptr, longEdge, &ph) != DAPPLE_OK) {
     std::printf("render failed\n");
     return 1;
   }

@@ -3,7 +3,7 @@
 #pragma once
 
 #include "dapple/dapple_c.h"
-#include "../file_util.h"
+#include "../support/file_util.h"
 
 #include <algorithm>
 #include <array>
@@ -33,29 +33,29 @@
 #include "engine/nodes/demosaic/demosaic.h"
 #include "dapple/edit_params.h"
 #include "dapple/encode.h"
-#include "../exif_writer.h"
+#include "../io/exif_writer.h"
 #include "dapple/film.h"
 #include "dapple/film_match.h"
 #include "dapple/look.h"
 #include "dapple/lut.h"
 #include "engine/nodes/point/point.h"
-#include "../dng_thumbnail.h"
+#include "../io/dng_thumbnail.h"
 #include "dapple/tone.h"
 #include "dapple/ultrahdr.h"
-#include "../parallel.h"
-#include "../determinism.h"
-#include "../sysperf.h"
+#include "../support/parallel.h"
+#include "../support/determinism.h"
+#include "../support/sysperf.h"
 #include "dapple/xmp_preset.h"
 #include "engine/exec/engine_session.h"  // the frame engine: every frame and export
 #include "engine/nodes/point/cpu.h"
-#include "../local_eval.h"
-#include "../warp_field.h"
-#include "../ai_masks.h"
+#include "../adjustments/local/local_eval.h"
+#include "../adjustments/warp/warp_field.h"
+#include "../masks/ai_masks.h"
 #include "engine/nodes/film/film_async.h"
 #include "engine/nodes/film/frame_trace.h"
-#include "../color.h"
-#include "../export_stream.h"  // streaming (band) export, docs/engine/pipeline-architecture.md section 42
-#include "../mem_probe.h"
+#include "../color/color.h"
+#include "../pipeline/export_stream.h"  // streaming (band) export, docs/engine/pipeline-architecture.md section 42
+#include "../support/mem_probe.h"
 #include "engine/nodes/film/film_nodes.h"  // releaseFrameWorkspaces (dapple_memory_trim)
 #ifdef DAPPLE_HAVE_GPU
 #include "engine/exec/gpu_runtime.h"  // optional GPU executor (core/gpu): runtime flag, status; frames go through EngineSession
@@ -68,10 +68,14 @@
 #endif
 
 struct DappleSession {
-  DappleSession();
+  explicit DappleSession(std::shared_ptr<dapple::SourceImage> backing = {});
   DappleSession(const DappleSession&) = delete;
   DappleSession& operator=(const DappleSession&) = delete;
-  dapple::SourceImage source;
+  // The reference keeps existing source access syntax; the immutable owner
+  // pointer cannot be rebound while stores/renderers share its host allocation.
+  const std::shared_ptr<dapple::SourceImage> sourceOwned;
+  dapple::SourceImage& source = *sourceOwned;
+  std::atomic<bool> storeSourcePending{false}, deviceSourceBacked{false};
   std::once_flag photoIdOnce;  // photoId: the 16 hex digits of the AI plane ids (aimask::photoIdOf), computed on first use
   std::string photoId;
   const dapple::CameraProfile* camera = nullptr;  // &cameraOwned: the profile with this file's exposure anchor
@@ -123,20 +127,17 @@ struct DappleSession {
   ~DappleSession();
   dapple::FilmMatchCache filmCache;  // image statistics + remembered medians of the match (film_match.h)
   // Where the executors read the full-resolution source from (the GPU keeps a device copy per store identity)
-  std::once_flag storeOnce;
-  std::unique_ptr<dapple::engine::MemorySourceStore> store;
+  std::mutex storeMtx;
+  std::shared_ptr<dapple::engine::SourceStore> store;
+  std::shared_ptr<dapple::engine::SourceTransfers> sourceTransfers;  // survives an explicit CPU fallback
   // ---- streaming export (docs/engine/pipeline-architecture.md section 42) ----
   // A FULL open of a large mosaic RAW keeps the cached mosaic instead of the float picture: source.linear stays empty (meta and scene flag are
-  // set) until a call needs the whole picture (ensureSource); exports stream from the mosaic in bands (streamRender).
+  // set) until a call needs the whole picture (ensureSource); explicit outputs consume the same source through GPU tiles.
   std::unique_ptr<dapple::LazyFull> lazy;
   std::atomic<bool> lazyOpen{false};
   std::recursive_mutex lazyMtx;
-  std::shared_ptr<dapple::xstream::Analyses> streamA;  // exact reductions of the lazy picture (first streamed render)
   std::shared_ptr<dapple::xstream::BandSource> bands;  // the band source of the export in flight: its row cache carries the analysis pass's rows to the render
-  bool streamFilm = false;                             // the export in flight is a film edit (its bands need more memory: a smaller row cache)
-  bool gpuOom = false;                                 // the last GPU export of this session failed to allocate on the device (42.9)
-  bool retryBands = false;                             // ... and the whole-frame render gave up for the export to switch to bands
-  std::filesystem::path fullRawPath;                   // a FULL open of a RAW at natural size (an export may switch it to bands: demoteToStream)
+  std::filesystem::path fullRawPath;                   // a FULL open of a RAW at natural size (retained input identity for explicit archive metadata)
   DappleProgressFn exportProgress = nullptr;           // dapple_session_set_export_progress
   void* exportProgressUser = nullptr;
 };
@@ -170,14 +171,6 @@ bool fillImage(const Image8& img, DappleImage* out);
 void stageLog(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 double msSince(std::chrono::steady_clock::time_point t0);
 
-// Inside dapple_session_export_jpeg(_hdr)(_ex): a GPU allocation failure may switch the export to bands (42.9).
-extern thread_local bool tlExportCall;
-struct ExportCallScope {
-  bool prev = tlExportCall;
-  ExportCallScope() { tlExportCall = true; }
-  ~ExportCallScope() { tlExportCall = prev; }
-};
-
 // Runs `fn`; an exception becomes the error message and `failure`.
 template <class Fn>
 auto guarded(Fn&& fn, decltype(fn()) failure) -> decltype(fn()) {
@@ -210,16 +203,11 @@ EditParams withFilmKey(DappleSession* s, EditParams params, const char* lutPath 
 // Clock of the match easing in seconds (tests inject one; null = steady_clock). Not part of the C API.
 void setFilmClockForTest(double (*fn)());
 
-// ---- whole-frame rendering (render.cpp) ----
-// The exact (reference / export) variant through the Planner and the CpuExecutor. Frames of more than 16 MP are split into tiles.
-bool engineRenderExact(DappleSession* s, const EditParams& params, const engine::point::Params& point, const SourceImage& src, Image8& out);
-// Renders the session with already parsed params. Returns false (with last error set) on failure.
-bool renderSessionParams(DappleSession* s, const EditParams& params, const char* lutPath, int32_t outLongEdge, Image8& out, float toneReach = 1.f);
-// The same from a params JSON.
-bool renderSession(DappleSession* s, const char* paramsJson, const char* lutPath, int32_t outLongEdge, Image8& out);
-#ifdef DAPPLE_HAVE_GPU
+// All encoded output is a sink of the same frame assembly.
+bool renderOutputFrame(DappleSession*,const EditParams&,const char* lutPath,int32_t longEdge,Image8&,float toneReach=1.f);
 // Where the executors read the full-resolution source from (the GPU keeps a device copy per store identity).
-dapple::engine::SourceStore* sourceStoreOf(DappleSession* s);
+std::shared_ptr<dapple::engine::SourceStore> sourceStoreShared(DappleSession* s);
+#ifdef DAPPLE_HAVE_GPU
 // What a whole-frame GPU export of a W x H picture adds on this device (42.9). `extra` counts on unified memory (the GPU's images come out of the RAM
 // the CPU budget is about); `fits` = false when the driver's budget (VK_EXT_memory_budget) cannot hold the resident source, the film images and the
 // pool. No active device: nothing to add, fits.
@@ -233,15 +221,12 @@ GpuWhole gpuWholeCheck(int W, int H, bool film);
 // ---- streaming export of a lazy session (stream.cpp), section 42 ----
 // A lazy FULL session gets its float picture here when a call needs the whole of it (no-op otherwise).
 bool ensureSource(DappleSession* s);
+Result<std::shared_ptr<SourceImage>> sourceGuide(DappleSession*,int longEdge);
 using RowSink = std::function<bool(int y0, int n, const std::uint8_t* rgb)>;
-// The render of a lazy session in bands. 1 = done, 0 = this edit cannot stream, -1 = failed.
-int streamRender(DappleSession* s, const EditParams& paramsIn, const char* lutPath, int32_t outLongEdge, const std::function<void(int, int)>& onSize,
-                 const RowSink& sink, const std::vector<int>& extraLongEdges = {});
-// An edit that cannot stream on a lazy session: the whole frame if it fits the device, else a clean error (never a kill by the OS).
-bool wholeFrameFits(DappleSession* s, const EditParams& ep);
-void demoteToStream(DappleSession* s, const EditParams& ep, bool force = false);
-bool retryInBands(DappleSession* s, const EditParams& ep);
-
+bool exportProgressOk(DappleSession*,float);
+void srgb8RowsToDisplayP3(std::uint8_t*,std::size_t);
+bool renderOutputBands(DappleSession*,const EditParams&,const char* lutPath,int32_t longEdge,
+                       const std::function<void(int,int)>& onSize,const RowSink&,float toneReach=1.f);
 // ---- export (export.cpp, hdr.cpp) ----
 int exportSpaceOf(const char* optionsJson);
 bool applyExportMeta(DappleSession* s, const char* optionsJson, const Image8& img, JpegOptions& jo);

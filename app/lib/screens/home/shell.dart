@@ -9,6 +9,7 @@ import '../library/settings_page.dart';
 import '../library/styles_page.dart';
 import '../../services/tool_models.dart';
 import '../publish/publish_page.dart';
+import '../photo_actions.dart';
 import '../tools/launcher.dart';
 import 'home_page.dart';
 import '../../services/perf_probe.dart';
@@ -170,11 +171,11 @@ class _SelectBar extends StatelessWidget {
       backgroundColor: context.c.surface,
       showDragHandle: true,
       shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(Rd.sheet))),
-      builder: (ctx) => _ComposeSheet(
+      builder: (ctx) => ComposeSheet(
         count: n,
         onPick: (what) {
           Navigator.of(ctx).pop();
-          openComposeFromSelection(context, app, what == 'hdr' ? ToolKind.hdr : ToolKind.pano).then((_) {
+          openComposeFromSelection(context, app, what == 'focus' ? ToolKind.focus : (what == 'hdr' ? ToolKind.hdr : ToolKind.pano)).then((_) {
             if (app.selectMode && app.job?.status == JobStatus.done) app.exitSelect();
           });
         },
@@ -187,11 +188,12 @@ class _SelectBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final on = app.selectedIds.isNotEmpty;
+    final itemWidth = ((MediaQuery.sizeOf(context).width - Sp.l * 2) / (app.engine.available ? 4 : 3)).clamp(56.0, _selW);
     return FloatBar(
       capsuleKey: const ValueKey('select-bar'),
       children: [
         // three items of one width, one icon-over-word layout; 发布 is the filled one
-        FloatBarItem(key: const ValueKey('sel-save'), label: '存相册', icon: DI.save, width: _selW, onTap: on ? () => _save(context) : null),
+        FloatBarItem(key: const ValueKey('sel-save'), label: '存相册', icon: DI.save, width: itemWidth, onTap: on ? () => _save(context) : null),
         // HDR / panorama need the engine's merge build (not on iOS yet): no entry rather than a tool that can only fail.
         // always there (the row does not change with the count); with fewer than two photos it is drawn off and the tap says why
         if (app.engine.available)
@@ -199,51 +201,14 @@ class _SelectBar extends StatelessWidget {
               key: const ValueKey('sel-compose'),
               label: '合成',
               icon: DI.merge,
-              width: _selW,
+              width: itemWidth,
               dimmed: app.selectedIds.length < 2,
               semantics: app.selectedIds.length < 2 ? '合成，至少选 2 张' : '合成',
               onTap: () => _compose(context)),
-        FloatBarItem(key: const ValueKey('sel-publish'), label: '发布', icon: DI.publish, width: _selW, primary: true, onTap: on ? () => _publish(context) : null),
+        FloatBarItem(key: const ValueKey('sel-delete'), label: '删除', icon: DI.trash, width: itemWidth,
+          onTap: on && !app.deletingPhotos ? () => showPhotoDeleteDialog(context, app, app.selectedIds) : null),
+        FloatBarItem(key: const ValueKey('sel-publish'), label: '发布', icon: DI.publish, width: itemWidth, primary: true, onTap: on ? () => _publish(context) : null),
       ],
-    );
-  }
-}
-
-class _ComposeSheet extends StatelessWidget {
-  const _ComposeSheet({required this.count, required this.onPick});
-  final int count;
-  final ValueChanged<String> onPick;
-
-  @override
-  Widget build(BuildContext context) {
-    final c = context.c;
-    final bottom = MediaQuery.paddingOf(context).bottom;
-    Widget row(String t, String sub, String id) => InkWell(
-          onTap: () => onPick(id),
-          child: Container(
-            height: 56,
-            padding: const EdgeInsets.symmetric(horizontal: Sp.l),
-            child: Row(children: [
-              Expanded(
-                child: Column(mainAxisAlignment: MainAxisAlignment.center, crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Text(t, style: T.body17(c.text)),
-                  Text(sub, style: T.smallL(c.text2)),
-                ]),
-              ),
-              DIcon(DI.forward, size: 18, color: c.text2),
-            ]),
-          ),
-        );
-    return Padding(
-      padding: EdgeInsets.fromLTRB(0, 0, 0, bottom + Sp.s),
-      child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Padding(
-            padding: const EdgeInsets.symmetric(horizontal: Sp.l),
-            child: Text('合成 $count 张', style: T.body17(c.text, w: FontWeight.w500))),
-        const SizedBox(height: Sp.s),
-        row('HDR 合成', '包围曝光', 'hdr'),
-        row('全景拼接', '连续拍摄', 'pano'),
-      ]),
     );
   }
 }

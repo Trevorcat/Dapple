@@ -9,7 +9,7 @@
 #include "engine/nodes/point/cpu.h"
 #include "engine/nodes/point/kernels.h"
 #include "engine/nodes/point/point.h"
-#include "parallel.h"
+#include "src/support/parallel.h"
 
 namespace dapple::engine::point {
 
@@ -160,7 +160,7 @@ NodeDesc pack8Desc() {
 
 NodeDesc latticeDesc() {
   ParamMask m = ParamGroups::get().colour;
-  m.add(keys({"ctx.camera", "ctx.source", "ctx.lutIdentity", "ctx.filmOnly"}));
+  m.add(keys({"ctx.camera", "ctx.source", "ctx.tableSize", "ctx.lutIdentity", "ctx.filmOnly"}));
   NodeDesc d = table("ColourLattice", 0, m, latticeCpu());
   d.orderKey = key("ctx.bakeSize");
   return d;
@@ -168,7 +168,7 @@ NodeDesc latticeDesc() {
 
 NodeDesc overflowDesc() {
   ParamMask m = ParamGroups::get().colour;
-  m.add(keys({"ctx.camera", "ctx.source", "ctx.lutIdentity", "ctx.filmOnly"}));
+  m.add(keys({"ctx.camera", "ctx.source", "ctx.tableSize", "ctx.lutIdentity", "ctx.filmOnly"}));
   return table("LatticeOverflow", 1, m, overflowCpu());
 }
 
@@ -177,7 +177,7 @@ NodeDesc tonePreDesc() { return table("ToneAnalysisPre", 1, ParamGroups::get().a
 NodeDesc toneTableDesc() {
   ParamMask m = ParamGroups::get().tone;
   // WB: the modern end points are measured after the white balance
-  m.add(keys({"toneStrength", "modern", "ctx.proxy", "ctx.camera", "ctx.source", "ctx.fastAnalysis"})).add(ParamGroups::get().wb);
+  m.add(keys({"toneStrength", "modern", "ctx.proxy", "ctx.camera", "ctx.source", "ctx.tableSize", "ctx.fastAnalysis"})).add(ParamGroups::get().wb);
   return table("ToneTable", 1, m, toneTableCpu());  // input: ToneAnalysisPre when toneStrength > 0
 }
 

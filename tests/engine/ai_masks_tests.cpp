@@ -1,3 +1,4 @@
+#include "../capi_frame.h"
 // AI masks service, the parts that need no model (docs/engine/pipeline-architecture.md section 41). The C API is compiled in (as local_capi_tests).
 //   dapple_ai_masks_tests <id>      ids: polygon faces parts taps depth cache ensure export sky status
 //     polygon  rasteriser: area, even-odd ring, soft edge conserves coverage
@@ -24,12 +25,12 @@
 #include <string>
 #include <vector>
 
-#include "ai_masks.h"
+#include "src/masks/ai_masks.h"
 #include "dapple/dapple_c.h"
 #include "dapple/edit_params.h"
 #include "dapple/local_adjust.h"
-#include "json_value.h"
-#include "local_eval.h"
+#include "src/support/json_value.h"
+#include "src/adjustments/local/local_eval.h"
 #include "../test_tmp.h"
 
 namespace fs = std::filesystem;
@@ -615,8 +616,8 @@ static void testExport() {
   local::rasterRemove(id);
   fs::remove_all(root / "cache");
   DappleImage plain{}, masked{};
-  CHECK(dapple_session_render(s, "{}", nullptr, 0, &plain) == DAPPLE_OK);
-  CHECK(dapple_session_render(s, withMask.c_str(), nullptr, 0, &masked) == DAPPLE_OK);
+  CHECK(dappleTestFrame(s, "{}", nullptr, 0, &plain) == DAPPLE_OK);
+  CHECK(dappleTestFrame(s, withMask.c_str(), nullptr, 0, &masked) == DAPPLE_OK);
   CHECK_NEAR(meanLuma(masked, true), meanLuma(plain, true), 0.01);  // empty mask: nothing changes
   dapple_free_image(&plain), dapple_free_image(&masked);
   CHECK(dapple_session_export_jpeg(s, withMask.c_str(), nullptr, 0, 92, outC.string().c_str()) == DAPPLE_ERROR);

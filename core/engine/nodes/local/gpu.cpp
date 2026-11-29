@@ -7,8 +7,8 @@
 #include <vector>
 
 #include "engine/nodes/gpu_common.h"
-#include "local_eval.h"
-#include "local_retouch.h"
+#include "src/adjustments/local/local_eval.h"
+#include "src/adjustments/local/local_retouch.h"
 
 namespace dapple::engine::gpu {
 

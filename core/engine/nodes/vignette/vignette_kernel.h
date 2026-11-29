@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
-#include "color.h"
+#include "src/color/color.h"
 #include "engine/nodes/vignette/vignette.h"
 
 namespace dapple::engine::vignette {

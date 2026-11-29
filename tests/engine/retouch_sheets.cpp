@@ -1,3 +1,4 @@
+#include "../capi_frame.h"
 // Evidence sheets of the portrait-retouch local ops through the C API (not a regression test; docs/engine/pipeline-architecture.md sections 40, 41).
 //   dapple_retouch_sheets <outdir> [portrait names...]      (run from the repository root)
 //   dapple_retouch_sheets --r2 <outdir> [names...]          default / maximum portrait recipe + invariance table (section 43)
@@ -38,7 +39,7 @@ struct Pic {
 Pic render(DappleSession* s, const std::string& params, int longEdge) {
   DappleImage im{};
   Pic p;
-  if (dapple_session_render(s, params.c_str(), "", longEdge, &im) != DAPPLE_OK) {
+  if (dappleTestFrame(s, params.c_str(), "", longEdge, &im) != DAPPLE_OK) {
     std::printf("  render failed: %s\n", dapple_last_error());
     return p;
   }
@@ -624,10 +625,10 @@ int runLumBlock(const fs::path& out, const char* raw, float feather) {
       const double b = blockiness(m.d, m.w, m.h, 3, &n);
       DappleImage ri{};
       Pic r;
-      if (dapple_session_render(s, params.c_str(), "", le, &ri) == DAPPLE_OK) r = take3(ri);
+      if (dappleTestFrame(s, params.c_str(), "", le, &ri) == DAPPLE_OK) r = take3(ri);
       Pic r0;
       DappleImage ri0{};
-      if (dapple_session_render(s, "{}", "", le, &ri0) == DAPPLE_OK) r0 = take3(ri0);
+      if (dappleTestFrame(s, "{}", "", le, &ri0) == DAPPLE_OK) r0 = take3(ri0);
       double br = 1;
       int nr = 0;
       if (r.ok() && r0.ok() && r.w == r0.w) {  // the block structure of the effect: |render - render without the adjustment| (green)

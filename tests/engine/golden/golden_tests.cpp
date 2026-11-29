@@ -22,7 +22,7 @@
 #include "../../deterministic.h"
 #include "../../../core/src/capi/session.h"
 #include "dapple/merge.h"
-#include "local_eval.h"
+#include "src/adjustments/local/local_eval.h"
 #include "../../../cli/colour_metrics.h"
 
 #include <chrono>

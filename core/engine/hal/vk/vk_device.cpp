@@ -181,6 +181,8 @@ class VkDev final : public Device {
   }
   std::vector<std::uint8_t> pipelineCacheBlob() const override;
   void trim() override;
+  std::uint64_t descriptorTrimCount() const override { return descriptorTrims_; }
+  std::uint64_t descriptorTrims_ = 0;
   double splitGroups() const override { return splitGroups_; }
   std::size_t poolBudget() const override { return budget_; }
   bool memoryBudget(std::uint64_t* budget, std::uint64_t* usage) const override {
@@ -1243,6 +1245,7 @@ void VkDev::waitIdle() {
   for (Slot& s : slots_) s.inFlight = false;
 }
 void VkDev::trim() {
+  ++descriptorTrims_;
   waitIdle();
   vkResetDescriptorPool(dev_, dpool_, 0);
   sets_.clear();

@@ -22,7 +22,7 @@
 #endif
 #include "presenter.h"
 #include "render_loop.h"
-#include "src/sysperf.h"
+#include "src/support/sysperf.h"
 
 using namespace dapple::present;
 

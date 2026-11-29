@@ -338,20 +338,6 @@ struct Mix3 {
     pass("film_d3", {}, u, {GpuGraph::R(src), GpuGraph::W(d)}, dw, dh);
     return d;
   }
-  // The box average of the window `src` (sw x sh) for the output pixels [sx, sx + cw) x [sy, sy + ch) of its down plane, written into `dst` (a plane of
-  // the whole picture's size) at (dx, dy): the tile's share of a plane that is assembled window by window.
-  void downInto(H src, int sw, int sh, int sx, int sy, int cw, int ch, H dst, int dx, int dy) {
-    Mix3U u{};
-    u.dim[0] = cw;
-    u.dim[1] = ch;
-    u.sz[0] = sw;
-    u.sz[1] = sh;
-    u.org[0] = dx;
-    u.org[1] = dy;
-    u.org[2] = sx;
-    u.org[3] = sy;
-    pass("film_d3", {}, u, {GpuGraph::R(src), GpuGraph::W(dst)}, cw, ch);
-  }
   // dst = w0 * src + comps(src) (+ upsample of `up`), size w x h; comps[c] = the components of channel c at this level
   // `upSame`: `up` is a plane of the output's size that is added as it is (the quarter-scale evaluation), not a lower level that is upsampled
   H combine(H src, int w, int h, const double w0[3], std::vector<Comp3> comps[3], H up, int upW, int upH, int orgX = 0, int orgY = 0, bool upSame = false) {

@@ -19,7 +19,7 @@
 #include <fstream>
 #include <sstream>
 
-#include "color.h"
+#include "src/color/color.h"
 #include "colour_metrics.h"
 #include "dapple/developer.h"
 #include "engine/nodes/point/point.h"

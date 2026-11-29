@@ -152,6 +152,8 @@ class GpuProvider {
   virtual bool recover(std::string& why) = 0;
   virtual std::string statusJson() = 0;
   virtual std::size_t pooledBytes() = 0;
+  // All HAL-owned allocations, without creating a device; used by shared CPU-memory admission.
+  virtual std::uint64_t ownedBytes() const { return 0; }
   // Zero-readback seam for the presenter: native handles of the active Vulkan device (null/false on GLES).
   virtual bool nativeHandles(hal::NativeHandles* out) = 0;
   // Adopted-device mode of the presenter (docs/engine/present.md): the native handles plus what makes using them safe.

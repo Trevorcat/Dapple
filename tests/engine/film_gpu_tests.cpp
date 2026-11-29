@@ -23,7 +23,7 @@
 #include "dapple/camera.h"
 #include "engine/nodes/point/point.h"
 #include "gpu_rig.h"
-#include "local_eval.h"
+#include "src/adjustments/local/local_eval.h"
 #include "parity.h"
 #include "engine/nodes/film/film_gpu.h"
 #include "engine/nodes/film/film_node_internal.h"

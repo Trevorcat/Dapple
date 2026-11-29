@@ -10,10 +10,10 @@
 #include "engine/graph/graph.h"
 #include "engine/nodes/film/film_nodes.h"
 #include "engine/nodes/point/kernels.h"
-#include "film_kernels.h"
-#include "film_skin.h"
-#include "hdr_field.h"
-#include "warp_field.h"
+#include "src/film/film_kernels.h"
+#include "src/film/film_skin.h"
+#include "src/adjustments/tone/hdr_field.h"
+#include "src/adjustments/warp/warp_field.h"
 
 namespace dapple::engine::point {
 

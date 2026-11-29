@@ -54,7 +54,7 @@ H recordResize(GpuRecorder& r, H src, const SrcWin& win, const resize::Block& b,
 }
 
 bool recordConvert(GpuRecorder& r, hal::BufferH staging, H dst, int w, int h, int dx, int dy) {
-  const hal::PipelineH p = r.pl("convert", {});
+  const hal::PipelineH p = r.pl(r.g.image(dst).fmt == hal::Format::RGBA32F ? "convert_f32" : "convert", {});
   if (!p) return false;
   const H in = r.g.externalBuf(staging);
   const std::int32_t u[4] = {w, h, dx, dy};

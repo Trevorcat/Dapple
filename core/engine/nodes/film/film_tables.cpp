@@ -17,8 +17,8 @@
 #include <thread>
 #include <vector>
 
-#include "parallel.h"
-#include "determinism.h"
+#include "src/support/parallel.h"
+#include "src/support/determinism.h"
 #include "engine/nodes/film/film_async.h"
 #include "engine/nodes/film/frame_trace.h"
 

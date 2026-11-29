@@ -29,6 +29,8 @@ class _MergeToolPageState extends State<MergeToolPage> {
   AppState get app => widget.app;
   MergeDraft get d => widget.draft;
   bool get isHdr => d.kind == ToolKind.hdr;
+  bool get isPano => d.kind == ToolKind.pano;
+  bool get isFocus => d.kind == ToolKind.focus;
 
   // ---- live preview (a small merge, run in the background; never blocks the page)
   Timer? _debounce;
@@ -105,6 +107,8 @@ class _MergeToolPageState extends State<MergeToolPage> {
         options: d.options(quality: 'preview', longEdge: 900),
         previewJpeg: out,
         previewEdge: 900,
+        autoPreview: app.settings.autoProcess,
+        autoStrength: app.settings.toneStrength / 100,
       ));
       if (!mounted || _handle != h) return;
       if (res.ok) {
@@ -139,7 +143,7 @@ class _MergeToolPageState extends State<MergeToolPage> {
     final verdict = await app.checkMergeDraft(d);
     if (!mounted) return;
     if (!verdict.isOk) {
-      final goOn = await showMergeDoubt(context, message: verdict.message!, goOnLabel: isHdr ? '仍然合成' : '仍然拼接');
+      final goOn = await showMergeDoubt(context, message: verdict.message!, goOnLabel: isPano ? '仍然拼接' : '仍然合成');
       if (!mounted) return;
       if (!goOn) {
         await _pick();
@@ -176,7 +180,7 @@ class _MergeToolPageState extends State<MergeToolPage> {
     final base = app.photoById(d.effectiveBaseId ?? '');
     final boxW = size.width - 32;
     // the preview is the most important thing on the page: a panorama box is 2.2 : 1 (it was 3 : 1, about 100 dp high) and may take more of the height
-    final aspect = isHdr ? 1.5 : 2.2;
+    final aspect = isPano ? 2.2 : (isFocus ? (base?.ratio ?? 1.5) : 1.5);
     final maxH = size.height * 0.36;
     var w = boxW, h = boxW / aspect;
     if (h > maxH) {
@@ -185,19 +189,19 @@ class _MergeToolPageState extends State<MergeToolPage> {
     }
     Widget preview;
     if (_previewPath != null && n >= 2 && _previewSig == d.signature) {
-      preview = Image.file(File(_previewPath!), fit: BoxFit.cover, gaplessPlayback: true, errorBuilder: (_, _, _) => const SizedBox.shrink());
+      preview = Image.file(File(_previewPath!), fit: isFocus ? BoxFit.contain : BoxFit.cover, gaplessPlayback: true, errorBuilder: (_, _, _) => const SizedBox.shrink());
     } else if (base != null) {
-      preview = PhotoArt(base, cacheWidth: 800);
+      preview = PhotoArt(base, cacheWidth: 800, fit: isFocus ? BoxFit.contain : BoxFit.cover);
     } else {
       preview = const SizedBox.shrink();
     }
     return ToolScaffold(
-      title: isHdr ? 'HDR 合成' : '全景合成',
+      title: isFocus ? '景深合成' : (isHdr ? 'HDR 合成' : '全景合成'),
       onCancel: () {
         _handle?.requestCancel();
         Navigator.of(context).pop();
       },
-      mainLabel: n < 2 ? '至少选 2 张' : (isHdr ? '开始合成' : '开始拼接'),
+      mainLabel: n < 2 ? '至少选 2 张' : (isPano ? '开始拼接' : '开始合成'),
       onMain: n < 2 ? null : _start,
       body: ListView(padding: const EdgeInsets.only(bottom: Sp.l), children: [
         Center(
@@ -213,7 +217,7 @@ class _MergeToolPageState extends State<MergeToolPage> {
           padding: const EdgeInsets.symmetric(horizontal: Sp.l),
           child: Row(children: [
             Expanded(
-                child: Text('${isHdr ? '参与合成' : '参与拼接'} · $n 张',
+                child: Text('${isPano ? '参与拼接' : '参与合成'} · $n 张',
                     key: const ValueKey('tool-count'), style: T.body(c.text2, w: FontWeight.w500, tabular: true))),
             KeyedSubtree(
                 key: const ValueKey('tool-pick'),
@@ -271,7 +275,7 @@ class _MergeToolPageState extends State<MergeToolPage> {
                   d.align = v;
                   _changed();
                 }),
-          ] else ...[
+          ] else if (isPano) ...[
             Text('拼成', style: T.body17(c.text)),
             const SizedBox(height: Sp.s),
             KeyedSubtree(
@@ -315,6 +319,12 @@ class _MergeToolPageState extends State<MergeToolPage> {
                   d.fill = v;
                   _changed();
                 }),
+          ],
+          if (isFocus) ...[
+            Text('同一静止场景、不同对焦位置；保持相同曝光，建议使用三脚架。',
+              key: const ValueKey('tool-focus-guide'), style: T.smallL(c.text2)),
+            ToolSwitchRow(switchKey: const ValueKey('tool-align'), label: '自动对齐', value: d.align,
+              onChanged: (v) { d.align = v; _changed(); }),
           ],
         ]),
       ]),

@@ -13,9 +13,10 @@ import '../editor/editor_page.dart';
 
 /// One square grid cell with the per-photo state badges of requirements 3.1 / guidelines 10.12.
 class PhotoTile extends StatelessWidget {
-  const PhotoTile({super.key, required this.app, required this.photo});
+  const PhotoTile({super.key, required this.app, required this.photo, this.viewerIds});
   final AppState app;
   final Photo photo;
+  final List<String>? viewerIds;
 
   String get _tone {
     final id = photo.nearest ?? (photo.demo != null ? toneClassId(demoPhotos[photo.demo!].key, demoPhotos[photo.demo!].range) : null);
@@ -68,7 +69,7 @@ class PhotoTile extends StatelessWidget {
     if (app.selectMode) {
       app.toggleSelect(photo.id);
     } else {
-      openEditor(context, app, photo.id);
+      openEditor(context, app, photo.id, viewerIds: viewerIds);
     }
   }
 
@@ -206,6 +207,7 @@ class PhotoTile extends StatelessWidget {
     switch (photo.kind) {
       case PhotoKind.bracket:
       case PhotoKind.frame:
+      case PhotoKind.burst:
         return pill(photo.badge ?? '');
       case PhotoKind.video:
         return Row(mainAxisSize: MainAxisSize.min, children: [
@@ -219,6 +221,7 @@ class PhotoTile extends StatelessWidget {
         ]);
       case PhotoKind.hdr:
       case PhotoKind.pano:
+      case PhotoKind.focus:
       case PhotoKind.live:
         return pill(photo.badge ?? '', accent: true);
       case PhotoKind.photo:

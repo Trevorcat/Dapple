@@ -12,15 +12,15 @@
 #include <string>
 #include <vector>
 
-#include "color.h"
+#include "src/color/color.h"
 #include "dapple/film.h"
 #include "dapple/look.h"
 #include "dapple/modern.h"
 #include "dapple/tone.h"
 #include "engine/nodes/frame_facts.h"
 #include "engine/nodes/point/point.h"
-#include "look_internal.h"
-#include "parallel.h"
+#include "src/color/look_internal.h"
+#include "src/support/parallel.h"
 
 namespace dapple::engine::point {
 

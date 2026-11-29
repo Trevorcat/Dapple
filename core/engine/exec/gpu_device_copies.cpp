@@ -5,14 +5,16 @@
 #include <cstring>
 
 #include "dapple/film.h"
-#include "determinism.h"
+#include "src/support/determinism.h"
 #include "engine/exec/gpu_executor_internal.h"
-#include "film_skin.h"
+#include "src/film/film_skin.h"
 #include "engine/nodes/film/film_async.h"
 #include "engine/nodes/film/frame_trace.h"
-#include "hdr_field.h"
-#include "warp_field.h"
-#include "local_eval.h"
+#include "src/adjustments/tone/hdr_field.h"
+#include "engine/nodes/merge/merge_gpu.h"
+#include "engine/nodes/merge/source_gpu.h"
+#include "src/adjustments/warp/warp_field.h"
+#include "src/adjustments/local/local_eval.h"
 
 namespace dapple::engine::gpu {
 
@@ -29,6 +31,7 @@ DisplayBind DeviceDisplay::bind(GpuGraph& g) const {
 }
 
 void Executor::bindSource(SourceStore& s) {
+  sourceLease_ = s.deviceImage();  // producer/cache callbacks may acquire their own device turn
   if (store_ == &s && rs_ && srcId_ == s.identity() && W_ == s.width() && H_ == s.height()) return;
   store_ = &s;
   srcId_ = s.identity();
@@ -48,13 +51,35 @@ void Executor::bindSource(SourceStore& s) {
 // submissions; it is published at the end, inside the turn. Another executor of the same store that published meanwhile wins (ours is retired).
 bool Executor::ensureResident() {
   if (!rs_ || !store_) return fail(GpuReason::SourceTooLarge, "no source");
-  if (rs_->have) return true;
+  if (sourceLease_) {
+    const auto& lease = *sourceLease_;
+    const bool format = lease.image.fmt == hal::Format::RGBA32F || lease.image.fmt == hal::Format::RGBA16F;
+    if (lease.context.get() != ctx_.get() || lease.epoch != epoch_ || !lease.image || !lease.lifetime ||
+        !lease.completed || !lease.completed->load(std::memory_order_acquire) ||
+        lease.width != W_ || lease.height != H_ || lease.sceneReferred != store_->sceneReferred() ||
+        lease.image.w < std::uint32_t(W_) || lease.image.h < std::uint32_t(H_) || lease.image.d != 1 ||
+        !format || !dev().caps().format[int(lease.image.fmt)].sampled)
+      return fail(GpuReason::FrameUnsupported, "foreign, stale or incompatible device source lease");
+    rs_->img = lease.image;
+    rs_->adopted = sourceLease_;  // strong owner; only this owner retires the original image
+    rs_->have = true;
+    return true;
+  }
+  if (rs_->have) return rs_->current() || fail(GpuReason::DeviceError, "stale resident source");
   if (!canResident(W_, H_)) return fail(GpuReason::SourceTooLarge, "source too large for a resident GPU copy");
   hal::ImageH img;
   hal::Status s = dev().createImage({hal::Format::RGBA16F, std::uint32_t(W_), std::uint32_t(H_), 1}, &img);
   if (s != hal::Status::Ok) return failStatus(s, "");
   std::size_t pitch = 0;
-  const float* px = store_->window(0, 0, W_, H_, pitch);
+  // A lazy CPU adapter can reconstruct/read back and take its own gate. Never
+  // invoke it under the consumer's turn, including when it throws.
+  auto* allocationOwner = &core();
+  if (turn_) turn_->release();
+  const float* px = nullptr;
+  try { px = store_->window(0, 0, W_, H_, pitch); }
+  catch (...) { if (turn_) turn_->acquire(); allocationOwner->retire(img); throw; }
+  if (turn_) turn_->acquire();
+  if (!turnOk()) { allocationOwner->retire(img); return false; }
   std::string err;
   bool rebuilt = false;
   const std::function<bool()> between = [&] { return yieldTurn() || (rebuilt = true, false); };
@@ -70,14 +95,33 @@ bool Executor::ensureResident() {
   }
   rs_->img = img;
   rs_->have = true;
+  if (auto transfers = store_->transfers()) {
+    ++transfers->sourceUploads;
+    transfers->sourceUploadBytes += std::uint64_t(W_) * H_ * 3 * sizeof(float);
+  }
   return true;
 }
 
 // The level-2 reduction of the source (the store's, reduce_l2.h) on the device: 1/16 of the source's pixels, uploaded once per store.
 std::shared_ptr<const hal::ImageH> Executor::reducedSource() {
   if (!rs_ || !store_) return fail(GpuReason::SourceTooLarge, "no source"), nullptr;
+  if (!rs_->haveL2 && store_->supportsDeviceWindows()) {
+    if(turn_)turn_->release();
+    Result<std::shared_ptr<const DeviceImageLease>> reduced;
+    try{reduced=merge::deviceReducedL2(*store_,ctx_);}catch(...){if(turn_)turn_->acquire();throw;}
+    if(turn_)turn_->acquire();
+    if(!turnOk())return nullptr;
+    if(!reduced)return fail(GpuReason::DeviceError,reduced.error().message),nullptr;
+    if(!rs_->haveL2){rs_->l2adopted=std::move(*reduced);rs_->l2img=rs_->l2adopted->image;
+      rs_->l2w=rs_->l2adopted->width;rs_->l2h=rs_->l2adopted->height;rs_->haveL2=true;}
+  }
   if (!rs_->haveL2) {
-    const ReducedL2* l2 = store_->reducedL2();
+    if (turn_) turn_->release();
+    const ReducedL2* l2 = nullptr;
+    try { l2 = store_->reducedL2(); }
+    catch (...) { if (turn_) turn_->acquire(); throw; }
+    if (turn_) turn_->acquire();
+    if (!turnOk()) return nullptr;
     if (!l2 || l2->w <= 0 || l2->h <= 0) return fail(GpuReason::DeviceError, "source store cannot be reduced"), nullptr;
     hal::ImageH img;
     hal::Status s = dev().createImage({hal::Format::RGBA16F, std::uint32_t(l2->w), std::uint32_t(l2->h), 1}, &img);
@@ -99,7 +143,9 @@ std::shared_ptr<const hal::ImageH> Executor::reducedSource() {
   return std::shared_ptr<const hal::ImageH>(rs_, &rs_->l2img);
 }
 
-// The resident source resized (Lanczos-3) to w x h; cached (two sizes). The result holds the image (aliasing pointer) for the frame.
+// Source working specifications use the same fractional-footprint area filter
+// as the CPU. Effect/output geometry continues to use recordResize (Lanczos).
+// This cache contains area source views only, never geometric resize results.
 std::shared_ptr<const hal::ImageH> Executor::resizedSource(int w, int h) {
   if (w == W_ && h == H_) return std::shared_ptr<const hal::ImageH>(rs_, &rs_->img);
   for (auto& r : rs_->resized)
@@ -113,7 +159,7 @@ std::shared_ptr<const hal::ImageH> Executor::resizedSource(int w, int h) {
   r->epoch = epoch_;
   r->w = w;
   r->h = h;
-  hal::Status s = dev().createImage({hal::Format::RGBA16F, std::uint32_t(w), std::uint32_t(h), 1}, &r->img);
+  hal::Status s = dev().createImage({hal::Format::RGBA32F, std::uint32_t(w), std::uint32_t(h), 1}, &r->img);
   if (s != hal::Status::Ok) return r->img = {}, failStatus(s, ""), nullptr;
   auto cl = dev().begin();
   if (!cl) {
@@ -125,8 +171,9 @@ std::shared_ptr<const hal::ImageH> Executor::resizedSource(int w, int h) {
   GpuRecorder rec(dev(), g, err);
   recorderFor(rec, cl->slot());
   const H src = g.external(rs_->img);
-  const SrcWin full{0, 0, W_, H_};
-  const H out = recordResize(rec, src, full, resize::resolve(W_, H_, w, h), WRect{0, 0, w, h});
+  merge::View source{src, W_, H_, rs_->img.fmt};
+  source.fullWidth = W_; source.fullHeight = H_;
+  const H out = merge::recordBox(rec, source, {0, 0, w, h}, w, h).handle;
   if (out < 0) {
     dev().destroy(r->img);
     return failRecord(rec, err), nullptr;

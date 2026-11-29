@@ -112,7 +112,8 @@ struct GpuRecorder {
 
   // One direction of a separable filter. kind: 0 rgba16f -> luma r32f, 1 rgba32f -> min r32f, 2 rgba32f, 3 r32f.
   // op: 0 box, 1 weight table, 2 minimum.
-  H sep(int kind, H in, int w, int h, int dir, int op, const std::array<int, 4>& rad, Format outFmt);
+  H sep(int kind, H in, int w, int h, int dir, int op, const std::array<int, 4>& rad, Format outFmt,
+        int boundary = 0, int luma = 0);
   // iters x (horizontal, vertical). `first` = kind of the first pass, `work` = kind of the following ones.
   H blur(int first, int work, H in, int w, int h, const std::array<int, 4>& rad, int iters, int op, Format outFmt);
   // Area average by an integer factor of a window of D into a (larger) low-resolution grid.

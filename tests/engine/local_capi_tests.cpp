@@ -1,3 +1,4 @@
+#include "../capi_frame.h"
 // Local adjustments through the C API (docs/engine/pipeline-architecture.md section 40.5): the same edit through every render / export call, the UI helpers
 // (mask preview, point mapping, range sampling, raster store) and the Motion Photo cover render path. The C API is compiled in (as in uhdr_tests).
 //   dapple_local_capi_tests <id>   exit 77: build/rawsamples/Fujifilm/X-T50/DSCF0118.RAF absent (ids render exports ui)
@@ -115,8 +116,8 @@ static void testRender() {
   CHECK(se.s != nullptr);
   if (!se.s) return;
   DappleImage ia{}, ib{};
-  CHECK(dapple_session_render(se.s, kA, "", 1200, &ia) == DAPPLE_OK);
-  CHECK(dapple_session_render(se.s, kB, "", 1200, &ib) == DAPPLE_OK);
+  CHECK(dappleTestFrame(se.s, kA, "", 1200, &ia) == DAPPLE_OK);
+  CHECK(dappleTestFrame(se.s, kB, "", 1200, &ib) == DAPPLE_OK);
   const Pic a = fromImage(ia), b = fromImage(ib);
   CHECK(a.ok() && b.ok() && a.w == b.w && a.h == b.h);
   if (!a.ok() || !b.ok() || a.w != b.w || a.h != b.h) return;

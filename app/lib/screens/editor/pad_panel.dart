@@ -292,7 +292,7 @@ class PanelBodyOf extends StatelessWidget {
     final extra = ctl.extra;
     if (extra != null) return ExtraEditor(ctl: ctl, cat: cat, extra: extra);
     if (ctl.itemised) return ItemisedView(ctl: ctl, cat: cat);
-    if (cat == PadCat.film && ctl.filmMapOpen) return FilmMapView(key: const ValueKey('film-map'), ctl: ctl);
+    if (cat == PadCat.film && ctl.filmMapOpen) return _FoldMapInset(child: FilmMapView(key: const ValueKey('film-map'), ctl: ctl));
     return PadRow(ctl: ctl, cat: cat);
   }
 
@@ -300,22 +300,31 @@ class PanelBodyOf extends StatelessWidget {
   Widget build(BuildContext context) {
     final cat = PadCatX.ofGroup(group);
     final local = group == EGroup.local;
+    final body = Padding(
+      padding: const EdgeInsets.fromLTRB(Sp.m, kPanelTopGap, Sp.m, kPanelBottomPad),
+      child: _inner(cat),
+    );
     return LayoutBuilder(builder: (context, bc) {
       // a window too low for photo + panel gives the photo its minimum and the body less than it needs: the body keeps its least
       // height inside a clipped, scrollable viewport instead of overflowing (docs/design/foldables.md has the real layout for it)
-      final body = Padding(
-        padding: const EdgeInsets.fromLTRB(Sp.m, kPanelTopGap, Sp.m, kPanelBottomPad),
-        child: _inner(cat),
-      );
       final actions = local && localActionsShown(ctl.local);
-      final need = (ctl.itemised ? kRadarContentH : (actions ? 72.0 : kPadMinH)) + kPanelTopGap + kPanelBottomPad;
-      if (side || bc.maxHeight >= need) return body;
-      return SingleChildScrollView(physics: const ClampingScrollPhysics(), child: SizedBox(height: need, child: body));
+      final horizontal = FoldPadLayout.of(context);
+      final padNeed = horizontal > .99 ? math.max(kPadMinH, bc.maxWidth - 2 * Sp.m + 48 + Sp.m) : kPadMinH;
+      final need = (ctl.itemised ? kRadarContentH : (actions ? 72.0 : padNeed)) + kPanelTopGap + kPanelBottomPad;
+      if (side && bc.maxHeight >= need) return body;
+      // Keep this scroll host mounted while fold surfaces morph through shorter heights.
+      return SingleChildScrollView(physics: const ClampingScrollPhysics(), child: SizedBox(height: math.max(need, bc.maxHeight), child: body));
     });
   }
 }
 
 // ------------------------------------------------------------------ handle
+
+class _FoldMapInset extends StatelessWidget {
+  const _FoldMapInset({required this.child});
+  final Widget child;
+  @override Widget build(BuildContext context) => Padding(padding: EdgeInsets.only(top: FoldPadLayout.of(context) * (48 + Sp.m)), child: child);
+}
 
 class _Handle extends StatelessWidget {
   const _Handle({required this.ctl, required this.group, required this.collapsed});
@@ -710,11 +719,10 @@ class PadRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      StrengthStrip(ctl: ctl, cat: cat),
-      const SizedBox(width: Sp.m),
-      Expanded(child: PadFace(ctl: ctl, cat: cat, presets: cat == PadCat.color)),
-    ]);
+    return AdaptivePadRow(
+      strip: StrengthStrip(ctl: ctl, cat: cat, followFoldLayout: true),
+      pad: PadFace(ctl: ctl, cat: cat, presets: cat == PadCat.color),
+    );
   }
 }
 

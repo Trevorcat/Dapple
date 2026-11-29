@@ -102,7 +102,7 @@ const double kBenchGap = 48; // the gap between the two halves when there is no 
 const double kBenchGapPlain = 16; // the gap between the halves when no vertical fold lies there
 const double kBenchWorkShare = 0.58; // the pad half's share of the width without a vertical fold
 const double kHalfBenchMinW = 600; // a half-opened window this wide gets the workbench's two halves under the fold
-const double kFoldTopGap = 6; // the photo keeps this much under the top safe area (the status bar), and still sits at the top
+const double kFoldTopGap = 64; // 8 above the 48 dp toolbar, then an 8 dp gap before the fitted photo
 const double kCreaseClear = 24; // what stays free beside a fold
 // the column takes what the photo leaves, between these; at its narrowest (inner width colW - 12) it still holds the five categories in
 // one row of 48 dp items inside a 4 dp inset
@@ -209,17 +209,23 @@ class FoldPlan {
         }
         // the photo is shown whole at the full height; the column takes the width it leaves (within its limits), on the holding side, so
         // no empty strip is left beside the photo: only when the column is at its widest does the photo sit in the middle of the rest
-        final photoW = math.min((bottom - top) * aspect, w - kColumnMin);
-        final colW = (w - photoW).clamp(kColumnMin, kColumnMax).toDouble();
+        const gap = 16.0;
+        final usable = w - 2 * edge - gap;
+        final photoW = math.min((bottom - top) * aspect, usable - kColumnMin);
+        final colW = (usable - photoW).clamp(kColumnMin, kColumnMax).toDouble();
         final holdRight = hand == Hand.right;
-        final col = holdRight ? Rect.fromLTRB(w - colW, top + 8, w - edge + 4, bottom - 8) : Rect.fromLTRB(edge - 4, top + 8, colW, bottom - 8);
-        final area = holdRight ? Rect.fromLTRB(0, top, w - colW, bottom) : Rect.fromLTRB(colW, top, w, bottom);
+        final col = holdRight ? Rect.fromLTWH(w - edge - colW, top + 8, colW, bottom - top - 16) : Rect.fromLTWH(edge, top + 8, colW, bottom - top - 16);
+        final area = holdRight ? Rect.fromLTRB(edge, top, col.left - gap, bottom) : Rect.fromLTRB(col.right + gap, top, w - edge, bottom);
         (double, double)? split;
         if (crease != null && crease.horizontal && crease.bounds.bottom > col.top + 160 && crease.bounds.top < col.bottom - 200) {
           split = (crease.bounds.top - 8, crease.bounds.bottom + 8);
         }
         final photoH = math.min(area.height, area.width / aspect);
-        return FoldPlan(mode: mode, photo: Rect.fromLTWH(area.left, area.top, area.width, photoH), controls: col, split: split);
+        if (split != null) return FoldPlan(mode: mode, photo: Rect.fromLTWH(area.left, area.top, area.width, photoH), controls: col, split: split);
+        // The whole equal-height pair is centered below the toolbar; extra letterbox is symmetric.
+        final pairTop = top + (bottom - top - photoH) / 2;
+        return FoldPlan(mode: mode, photo: Rect.fromLTWH(area.left, pairTop, area.width, photoH),
+          controls: Rect.fromLTWH(col.left, pairTop, col.width, photoH));
       case FoldMode.half:
         final c = crease!.bounds;
         final bottom = h - bottomInset;

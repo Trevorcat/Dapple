@@ -1,3 +1,4 @@
+#include "capi_frame.h"
 // Tests for HDR merge, panorama stitching, Motion Photo and sequence detection.
 //
 // Real files: the owner's ARWs (read-only, private) are used as scene content when present
@@ -14,6 +15,9 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <map>
+#include <limits>
+#include <set>
 #include <string>
 
 #include <stb_image_write.h>
@@ -23,7 +27,11 @@
 #include "dapple/encode.h"
 #include "dapple/merge.h"
 #include "dapple/motion_photo.h"
-#include "file_util.h"
+#include "src/support/file_util.h"
+#include "src/io/exif_writer.h"
+#include "src/catalog/exposure_anchor.h"
+#include "src/io/dng_thumbnail.h"
+#include "dapple/mosaic.h"
 
 #ifdef DAPPLE_HAVE_OPENCV
 #include <opencv2/calib3d.hpp>
@@ -157,7 +165,7 @@ cv::Mat affine(double dx, double dy, double deg, double scale, int w, int h) {
 
 // Scene "radiance" is the ARW (or procedural) upsampled 2x; every frame is a warped *sample* of that hi-res scene
 // (area-downsampled), so base and warped frames have equal sharpness, like real exposures from a sensor.
-HdrCase makeHdrCase(const ImageF& base, bool movingPatch, std::uint32_t seed, bool moved = true) {
+HdrCase makeHdrCase(const ImageF& base, bool movingPatch, std::uint32_t seed, bool moved = true, bool recoverablePatch = true) {
   HdrCase c;
   const int w = base.width, h = base.height;
   cv::Mat hi;
@@ -179,10 +187,11 @@ HdrCase makeHdrCase(const ImageF& base, bool movingPatch, std::uint32_t seed, bo
   c.patchW = w / 8;
   c.patchH = h / 8;
   const int shift = int(w * 0.09);
-  // choose a patch in mid-tones (base not clipped, not black) so that the base frame can show what is "really" there
+  // Legacy green-channel selection is retained only for the clipped difficult
+  // fixture. It does not guarantee recoverable, unclipped RGB scene values.
   c.patchX0 = int(w * 0.3);
   c.patchY0 = int(h * 0.4);
-  if (movingPatch) {
+  if (movingPatch && !recoverablePatch) {
     double best = -1;
     for (int py = h / 8; py < h - h / 8 - c.patchH; py += h / 32)
       for (int px = shift + w / 16; px < w - w / 16 - c.patchW; px += w / 32) {
@@ -204,6 +213,27 @@ HdrCase makeHdrCase(const ImageF& base, bool movingPatch, std::uint32_t seed, bo
           c.patchY0 = py;
         }
       }
+  }
+  if (movingPatch && recoverablePatch) {
+    // Build a known recoverable motion target in the SAME radiance source as
+    // all exposures. Both destination and shifted source stay below clipping
+    // in every channel; texture and the horizontal ramp distinguish motion.
+    const int margin = 48;
+    const int x0 = std::max(0, c.patchX0 - shift - margin);
+    const int x1 = std::min(w, c.patchX0 + c.patchW + margin);
+    const int y0 = std::max(0, c.patchY0 - margin);
+    const int y1 = std::min(h, c.patchY0 + c.patchH + margin);
+    for (int y = y0 * 2; y < y1 * 2; ++y) {
+      float* row = hi.ptr<float>(y);
+      for (int x = x0 * 2; x < x1 * 2; ++x) {
+        const float ramp = float(x - x0 * 2) / float((x1 - x0) * 2);
+        const float texture = 0.025f * std::sin(x * 0.11f) * std::cos(y * 0.09f);
+        for (int ch = 0; ch < 3; ++ch)
+          row[3 * x + ch] = 0.14f + 0.40f * ramp + texture + 0.015f * ch;
+      }
+    }
+    cv::Mat dst(h, w, CV_32FC3, c.scene.data.data());
+    cv::resize(hi, dst, cv::Size(w, h), 0, 0, cv::INTER_AREA);
   }
   std::mt19937 rng(seed);
   std::normal_distribution<float> N(0.f, 1.f);
@@ -333,6 +363,29 @@ double expectedShift(const cv::Mat& A, int w, int h) {
 
 }  // namespace
 
+void testHdrClippedMovingFixture() {
+  const HdrCase c = makeHdrCase(proceduralScene(1500, 2000), true, 11, true, false);
+  const double baseError = scoreHdr(c, c.frames[1].linear).patch;
+  std::printf("    retained clipped-motion fixture patch=%d,%d baseTruthRmsEV=%.17g\n", c.patchX0, c.patchY0, baseError);
+  CHECK(baseError > 0.12);  // This original scene cannot be recovered from the clipped base.
+  HdrOptions options;
+  options.baseIndex = 1;
+  options.deghost = Deghost::Mid;
+  auto result = mergeHdrImages(c.frames, options);
+  CHECK(result.has_value());
+  if (!result) {
+    std::fprintf(stderr, "%s\n", result.error().message.c_str());
+    return;
+  }
+  CHECK(std::all_of(result->image.linear.data.begin(), result->image.linear.data.end(), [](float v) { return std::isfinite(v); }));
+  const HdrStats stats = scoreHdr(c, result->image.linear);
+  CHECK_LT(stats.mid, 0.12);
+  if (stats.nH > 500) {
+    CHECK_LT(stats.highlight, 0.2);
+    CHECK_LT(stats.highlight * 2.0, stats.baseHighlight);
+  }
+  if (stats.nS > 500) CHECK_LT(stats.shadow, stats.baseShadow * 0.95);
+}
 void testHdrSynthetic() {
   bool real = false;
   ImageF base = loadScene(2000, real);
@@ -341,6 +394,15 @@ void testHdrSynthetic() {
 
   // --- with a moving object, deghost mid ---
   HdrCase c = makeHdrCase(base, true, 11);
+  bool patchUnclipped = true;
+  for (int y = c.patchY0 + 8; y < c.patchY0 + c.patchH - 8; ++y)
+    for (int x = c.patchX0 + 8; x < c.patchX0 + c.patchW - 8; ++x)
+      for (int ch = 0; ch < 3; ++ch) {
+        const float truth = c.scene.row(y)[3 * x + ch];
+        patchUnclipped &= truth >= 0.08f && truth <= 0.7f;
+      }
+  CHECK(patchUnclipped);
+  CHECK_LT(scoreHdr(c, c.frames[1].linear).patch, 0.02);
   {
     auto frames = c.frames;
     HdrOptions o;
@@ -520,6 +582,51 @@ void testHdrSynthetic() {
   }
 }
 
+void testHdrStageCancellation() {
+  // The CAPI progress bridge sets the same atomic when its callback returns nonzero.
+  // Assert semantic boundaries rather than timing: no next stage or unrelated failure
+  // may escape after a stage callback has cancelled the operation.
+  const auto fixture = makeHdrCase(proceduralScene(320, 240), false, 20261129, false);
+  auto run = [&](bool display, const char* target, bool brokenAlignment, bool emptyBase) {
+    auto frames = fixture.frames;
+    for (auto& frame : frames) frame.sceneReferred = !display;
+    if (emptyBase) frames[1].linear = ImageF();
+    if (brokenAlignment) {
+      std::mt19937 rng(20261129);
+      std::uniform_real_distribution<float> noise(.05f, .7f);
+      for (float& value : frames[0].linear.data) value = noise(rng);
+    }
+    std::atomic<bool> cancelled{false};
+    bool reached = false;
+    int laterStages = 0;
+    MergeControl ctl;
+    ctl.cancel = &cancelled;
+    ctl.progress = [&](float, const char* stage) {
+      if (cancelled.load()) { ++laterStages; return; }
+      if (std::strcmp(stage, target) == 0) { reached = true; cancelled = true; }
+    };
+    HdrOptions options;
+    options.baseIndex = 1;
+    options.align = brokenAlignment || std::strcmp(target, "align") == 0;
+    options.deghost = Deghost::Mid;
+    auto result = mergeHdrImages(std::move(frames), options, ctl);
+    std::printf("    stage cancel %s/%s brokenAlign=%d emptyBase=%d reached=%d later=%d result=%s\n",
+                display ? "JPEG" : "RAW", target, brokenAlignment, emptyBase, reached, laterStages,
+                result ? "success" : result.error().message.c_str());
+    CHECK(reached);
+    CHECK(!result.has_value());
+    if (!result) CHECK(result.error().message == "cancelled");
+    CHECK(laterStages == 0);
+  };
+  for (bool display : {false, true}) {
+    for (const char* stage : {"load", "align", "merge"}) run(display, stage, false, false);
+    // Cancellation must win before base validation / known-bad registration runs.
+    run(display, "load", false, true);
+    run(display, "align", true, false);
+  }
+}
+
+
 void testHdrJpegFusionAndErrors() {
   bool real = false;
   ImageF base = loadScene(1200, real);
@@ -624,6 +731,45 @@ ImageF renderView(const ImageF& world, double hAngleDeg, const Cam& cam, int w, 
   return out;
 }
 
+// Only panorama fallback worlds receive landmarks. HDR and public RAW fixtures
+// retain their original scene; every synthetic view and truth uses this world.
+ImageF loadPanoScene(int longEdge, bool& real) {
+  ImageF scene = loadScene(longEdge, real);
+  if (real) return scene;
+  cv::Mat view(scene.height, scene.width, CV_32FC3, scene.data.data());
+  std::mt19937 rng(20261129);
+  const double scale = double(longEdge) / 5200;
+  std::uniform_int_distribution<int> x(0, scene.width - 1), y(0, scene.height - 1), radius(6, 30), kind(0, 2);
+  std::uniform_real_distribution<double> value(0.08, 0.65);
+  for (int i = 0; i < 2500; ++i) {
+    const cv::Point center(x(rng), y(rng));
+    const int r = std::max(2, int(radius(rng) * scale));
+    const cv::Scalar color(value(rng), value(rng), value(rng));
+    if (kind(rng) == 0) cv::circle(view, center, r, color, -1, cv::LINE_AA);
+    else cv::rectangle(view, center - cv::Point(r, r / 2), center + cv::Point(r, r / 2), color, -1);
+    // Random notches give each local landmark a nonrepeating internal shape.
+    const cv::Point endpoint = center + cv::Point(int(radius(rng) * scale), -int(radius(rng) * scale));
+    cv::line(view, center, endpoint, cv::Scalar(value(rng), value(rng), value(rng)), std::max(1, r / 4));
+  }
+  return scene;
+}
+
+bool checkPanoMapping(const PanoReport& report, std::size_t inputCount) {
+  bool valid = report.framesUsed >= 2 && std::size_t(report.framesUsed) == report.frames.size() &&
+               report.frames.size() == report.usedIndices.size();
+  std::vector<bool> seen(inputCount, false);
+  for (int index : report.usedIndices) {
+    if (index < 0 || std::size_t(index) >= inputCount || seen[std::size_t(index)]) valid = false;
+    else seen[std::size_t(index)] = true;
+  }
+  CHECK(valid);
+  if (report.usedIndices.size() < inputCount) {
+    const std::string missing = std::to_string(inputCount - report.usedIndices.size()) +
+                                " frame(s) did not match the others and were left out";
+    CHECK(std::find(report.warnings.begin(), report.warnings.end(), missing) != report.warnings.end());
+  }
+  return valid;
+}
 struct PanoCase {
   ImageF world;
   double worldAngle = 120;
@@ -665,14 +811,14 @@ PanoCase makePanoCase(const ImageF& scene, int w, int h, double hfov, const std:
 
 void testPanoSynthetic() {
   bool real = false;
-  ImageF scene = loadScene(5200, real);  // world; the long edge is 120 degrees wide -> transpose if portrait
+  ImageF scene = loadPanoScene(5200, real);  // world; the long edge is 120 degrees wide -> transpose if portrait
   if (scene.height > scene.width) {
     ImageF t(scene.height, scene.width);
     for (int y = 0; y < scene.height; ++y)
       for (int x = 0; x < scene.width; ++x) std::copy_n(scene.row(y) + 3 * x, 3, t.row(scene.width - 1 - x) + 3 * y);
     scene = std::move(t);
   }
-  std::printf("    world: %s %dx%d over 120 deg\n", real ? "owner ARW" : "procedural", scene.width, scene.height);
+  std::printf("    world: %s %dx%d over 120 deg\n", real ? "public RAW" : "procedural landmarks", scene.width, scene.height);
   const int w = 1500, h = 1000;
   const double hfov = 40;
   const std::vector<Cam> cams = {{-27, 1.0, 0.6}, {-9, -0.8, -0.7}, {9, 0.9, 1.1}, {27, -1.0, -0.5}};
@@ -694,16 +840,17 @@ void testPanoSynthetic() {
               r->image.linear.width, r->image.linear.height, rep.framesUsed, rep.secFeatures, rep.secEstimate, rep.secCompose,
               rep.validFraction);
   CHECK(rep.framesUsed == 4);
+  if (!checkPanoMapping(rep, cams.size())) return;
 
   // --- geometry: relative yaw between neighbours and focal length ---
   const double regScale = std::sqrt(0.6e6 / (double(w) * h));
   const double fTrue = (w * 0.5) / std::tan(hfov * 0.5 * CV_PI / 180.0) * regScale;
   double yawErrMax = 0, rollErrMax = 0;
-  for (int j = 1; j < 4; ++j) {
+  for (std::size_t j = 1; j < rep.frames.size(); ++j) {
     const double dyEst = rep.frames[j].yawDeg - rep.frames[0].yawDeg;
-    const double dyTrue = cams[j].yaw - cams[0].yaw;
+    const double dyTrue = cams[rep.usedIndices[j]].yaw - cams[rep.usedIndices[0]].yaw;
     yawErrMax = std::max(yawErrMax, std::fabs(std::fabs(dyEst) - std::fabs(dyTrue)));
-    std::printf("    frame %d: yaw offset est %+.3f true %+.3f   pitch %+.3f   roll %+.3f\n", j, dyEst, dyTrue,
+    std::printf("    frame %zu: yaw offset est %+.3f true %+.3f   pitch %+.3f   roll %+.3f\n", j, dyEst, dyTrue,
                 rep.frames[j].pitchDeg, rep.frames[j].rollDeg);
   }
   (void)rollErrMax;
@@ -777,8 +924,8 @@ void testPanoSynthetic() {
       if (colN[x] < 50) continue;
       const double lon = lonOfColumn(x);
       int cover = 0;
-      for (const Cam& c : cams)
-        if (std::fabs(lon - c.yaw) < hfov * 0.5 - 2.5) ++cover;
+      for (int index : rep.usedIndices)
+        if (std::fabs(lon - cams[index].yaw) < hfov * 0.5 - 2.5) ++cover;
       if (cover >= 2) { eOv += colErr[x]; nOv += colN[x]; }
       else if (cover == 1) { eSingle += colErr[x]; nSingle += colN[x]; }
     }
@@ -831,7 +978,18 @@ void testPanoSynthetic() {
     auto rb = stitchPanoramaImages(pc.frames, ob);
     CHECK(rb.has_value());
     if (rb) {
-      CHECK(std::fabs(rb->report.frames[1].yawDeg) < 1e-6 || rb->report.frames[0].yawDeg != 0);
+      // Projection base changes the canvas centre. Report rotations remain
+      // relative to the first retained input, not the requested projection base.
+      if (checkPanoMapping(rb->report, cams.size())) {
+        CHECK(std::fabs(rb->report.frames[0].yawDeg) < 1e-6);
+        CHECK(rb->report.frames[0].pitchDeg == 0);
+        CHECK(rb->report.frames[0].rollDeg == 0);
+        for (std::size_t j = 1; j < rb->report.frames.size(); ++j) {
+          const double truth = cams[rb->report.usedIndices[j]].yaw - cams[rb->report.usedIndices[j - 1]].yaw;
+          const double measured = rb->report.frames[j].yawDeg - rb->report.frames[j - 1].yawDeg;
+          CHECK_LT(std::fabs(std::fabs(measured) - std::fabs(truth)), 0.35);
+        }
+      }
       saveGamma(rb->image.linear, out / "pano_cylindrical_base1.jpg", 1.f, 2400);
     }
     // preview resolution cap
@@ -880,9 +1038,35 @@ void testPanoSynthetic() {
 
 // Regression: portrait (upright, EXIF-rotated) frames must come out upright. OpenCV's wave correction is
 // arbitrary for two frames and used to turn the result by 90 degrees.
+void testPanoLowTextureDifficult() {
+  // Preserve the exact original procedural world as a difficult, ambiguous
+  // input. Partial success is honest only with explicit retained-input mapping.
+  ImageF scene = proceduralScene(3900, 5200);
+  ImageF world(scene.height, scene.width);
+  for (int y = 0; y < scene.height; ++y)
+    for (int x = 0; x < scene.width; ++x) std::copy_n(scene.row(y) + 3 * x, 3, world.row(scene.width - 1 - x) + 3 * y);
+  const std::vector<Cam> cams = {{-27, 1.0, 0.6}, {-9, -0.8, -0.7}, {9, 0.9, 1.1}, {27, -1.0, -0.5}};
+  for (bool portrait : {false, true}) {
+    PanoCase inputs = makePanoCase(world, portrait ? 1000 : 1500, portrait ? 1500 : 1000, portrait ? 30 : 40, cams, true);
+    PanoOptions options;
+    options.projection = PanoProjection::Spherical;
+    auto result = stitchPanoramaImages(inputs.frames, options);
+    if (!result) {
+      std::printf("    original low-texture portrait=%d: %s\n", int(portrait), result.error().message.c_str());
+      const std::string& error = result.error().message;
+      CHECK(error == "Panorama: the frames do not overlap enough to be stitched (no matching features)" ||
+            error == "Panorama: camera estimation failed" || error == "Panorama: bundle adjustment failed");
+      continue;
+    }
+    std::printf("    original low-texture portrait=%d used=%d/%zu\n", int(portrait), result->report.framesUsed, cams.size());
+    checkPanoMapping(result->report, cams.size());
+    CHECK(std::all_of(result->image.linear.data.begin(), result->image.linear.data.end(), [](float v) { return std::isfinite(v); }));
+    CHECK(!result->image.linear.empty());
+  }
+}
 void testPanoPortrait() {
   bool real = false;
-  ImageF scene = loadScene(5200, real);
+  ImageF scene = loadPanoScene(5200, real);
   if (scene.height > scene.width) {
     ImageF t(scene.height, scene.width);
     for (int y = 0; y < scene.height; ++y)
@@ -902,7 +1086,9 @@ void testPanoPortrait() {
                                    {{{-4, 0.3, 0.3}, {4, -0.6, -0.5}, {12, 0.4, 0.6}}},
                                    {{{-27, 1.0, 0.6}, {-9, -0.8, -0.7}, {9, 0.9, 1.1}, {27, -1.0, -0.5}}}};
   cases.insert(cases.end(), more.begin() + 1, more.end());
+  int caseIndex = 0;
   for (const auto& c : cases) {
+    ++caseIndex;
     PanoCase pc = makePanoCase(scene, w, h, 30, c.cams, true);
     for (auto proj : {PanoProjection::Cylindrical, PanoProjection::Spherical}) {
       PanoOptions o;
@@ -910,10 +1096,15 @@ void testPanoPortrait() {
       o.crop = true;
       auto r = stitchPanoramaImages(pc.frames, o);
       CHECK(r.has_value());
-      if (!r) continue;
+      if (!r) {
+        std::fprintf(stderr, "    portrait case %d %s failed: %s\n", caseIndex, toString(proj), r.error().message.c_str());
+        continue;
+      }
+      CHECK(r->report.framesUsed == int(c.cams.size()));
+      if (!checkPanoMapping(r->report, c.cams.size())) continue;
       const int ow = r->image.linear.width, oh = r->image.linear.height;
       std::printf("    portrait %zu frames %s: %dx%d\n", c.cams.size(), toString(proj), ow, oh);
-      saveGamma(r->image.linear, outDir() / ("pano_portrait_" + std::to_string(c.cams.size()) + ".jpg"), 1.f, 1200);
+      saveGamma(r->image.linear, outDir() / ("pano_portrait_case" + std::to_string(caseIndex) + "_" + toString(proj) + ".jpg"), 1.f, 1200);
       CHECK(oh > ow * 0.9 || c.cams.size() == 4);  // a 2-3 frame portrait pan stays portrait-ish, never turned 90 degrees
       // The centre column must still match the upright world: correlate it with frame 0's vertical profile.
       CHECK(oh >= int(0.8 * h));
@@ -940,6 +1131,340 @@ void testPanoPortrait() {
 // ===========================================================================
 // Sequence detection
 // ===========================================================================
+void testBurstSequenceEvidence() {
+  auto frame = [](int file, int number, int length = 3) {
+    FrameInfo f;
+    f.path = "burst_" + std::to_string(file) + ".ARW";
+    f.meta.make = "Sony"; f.meta.model = "ILCE-7RM5";
+    f.meta.timestamp = 1700000000;
+    f.meta.shutterSeconds = .008f; f.meta.iso = 100; f.meta.aperture = 4; f.meta.focalLengthMm = 85;
+    f.meta.sensorWidth = 6240; f.meta.sensorHeight = 4160; f.orientationKey = "6240x4160";
+    f.exposureKnown = true; f.exposureStops = std::log2(.008 * 100 / 16);
+    f.hasSequence = true; f.sequenceLength = length;
+    f.sequenceImageNumber = number; f.sequenceFileNumber = file; f.releaseMode = 0;
+    return f;
+  };
+  DetectOptions options; options.verifyContent = false;
+  std::vector<FrameInfo> frames;
+  for (int burst = 0; burst < 2; ++burst) for (int i = 1; i <= 3; ++i) frames.push_back(frame(100 + burst * 3 + i, i));
+  const auto groups = detectSequences(frames, options);
+  CHECK(groups.size() == 2);
+  std::set<int> used;
+  for (const auto& g : groups) {
+    CHECK(g.kind != SequenceGroup::Kind::Bracket && g.kind != SequenceGroup::Kind::Panorama);
+    CHECK(g.indices.size() == 3);
+    for (int index : g.indices) CHECK(used.insert(index).second);
+  }
+  CHECK(used.size() == 6);
+  auto different = std::vector<FrameInfo>{frame(1, 1, 2), frame(2, 2, 2)};
+  different[1].meta.model = "ILCE-1";
+  CHECK(detectSequences(different, options).empty());
+  different[1] = frame(2, 2, 2); different[1].meta.focalLengthMm = 200;
+  CHECK(detectSequences(different, options).empty());
+  different[1] = frame(2, 2, 2); different[1].meta.aperture = 8;
+  CHECK(detectSequences(different, options).empty());
+  different[0] = frame(1, 1, 6); different[1] = frame(2, 5, 6);
+  CHECK(detectSequences(different, options).empty());
+  const auto partial = detectSequences({frame(101, 1, 50), frame(105, 5, 50)}, options);
+  CHECK(partial.size() == 1);
+  if (!partial.empty()) CHECK(partial.front().kind != SequenceGroup::Kind::Panorama && partial.front().indices.size() == 2);
+  for (auto& f : different) { f.hasSequence = false; f.meta.timestamp = 0; }
+  CHECK(detectSequences(different, options).empty());
+  std::vector<FrameInfo> bracket{frame(1, 1), frame(2, 2), frame(3, 3)};
+  bracket[0].exposureStops = -2; bracket[1].exposureStops = 0; bracket[2].exposureStops = 2;
+  const auto preferred = detectSequences(bracket, options);
+  CHECK(preferred.size() == 1);
+  if (!preferred.empty()) CHECK(preferred.front().kind == SequenceGroup::Kind::Bracket);
+  // Real ILCE-7RM5 focus-bracket facts: zero-based ordinals, unknown file
+  // counter, release mode 23, equal exposure, 50 captures over 33 seconds.
+  std::vector<FrameInfo> focus;
+  for (int number : {0, 23, 24, 25, 49}) {
+    auto f = frame(0, number, 50);
+    f.path = "DSC" + std::to_string(100001 + number).substr(1) + "_3.ARW";
+    f.releaseMode = 23; f.meta.timestamp += (number * 33) / 49;
+    f.meta.iso = 200; f.meta.aperture = 2.8f; f.meta.shutterSeconds = .1f; f.meta.focalLengthMm = 24;
+    f.exposureStops = std::log2(.1 * 200 / (2.8 * 2.8));
+    focus.push_back(f);
+  }
+  const auto realFocus = detectSequences(focus, options);
+  CHECK(realFocus.size() == 1);
+  if (!realFocus.empty()) CHECK(realFocus.front().kind == SequenceGroup::Kind::Burst && realFocus.front().indices.size() == 5);
+  auto noTime = focus; for (auto& f : noTime) f.meta.timestamp = 0;
+  CHECK(detectSequences(noTime, options).empty());
+  auto reset = focus;
+  reset[3].sequenceImageNumber = 0; reset[4].sequenceImageNumber = 1;
+  reset[4].meta.timestamp = reset[3].meta.timestamp + 1;
+  const auto resetGroups = detectSequences(reset, options);
+  CHECK(resetGroups.size() == 2);
+  auto tooLate = focus; tooLate[1].meta.timestamp += 1000;
+  // The distant fragment cannot rejoin the initial capture across a reset.
+  for (const auto& g : detectSequences(tooLate, options)) CHECK(g.indices.size() < 5);
+  auto realBracket = std::vector<FrameInfo>{focus[0], focus[0], focus[0]};
+  for (int i = 0; i < 3; ++i) {
+    realBracket[i].sequenceLength = 3; realBracket[i].sequenceImageNumber = i;
+    realBracket[i].meta.timestamp += i; realBracket[i].exposureStops = (i - 1) * 2;
+  }
+  const auto bracketWithoutFileCounter = detectSequences(realBracket, options);
+  CHECK(bracketWithoutFileCounter.size() == 1);
+  if (!bracketWithoutFileCounter.empty()) CHECK(bracketWithoutFileCounter.front().kind == SequenceGroup::Kind::Bracket);
+}
+
+void testJpegCaptureEvidence() {
+  const auto dir = outDir() / "capture_exif"; fs::create_directories(dir);
+  const auto plain = dir / "plain.jpg";
+  std::vector<unsigned char> pixels(64 * 48 * 3, 140);
+  std::mt19937 random(71);
+  for (auto& v : pixels) v = static_cast<unsigned char>(30 + random() % 190);
+  CHECK(stbi_write_jpg(plain.string().c_str(), 64, 48, 3, pixels.data(), 95) != 0);
+  auto original = readFile(plain); CHECK(original.has_value()); if (!original) return;
+  ExportMeta meta; meta.make = "Sony"; meta.model = "ILCE-7RM5";
+  meta.dateTimeOriginal = "2026:11:29 12:34:56"; meta.offsetTime = "+08:00";
+  meta.shutterSeconds = .008f; meta.iso = 100; meta.aperture = 4; meta.focalLengthMm = 85;
+  auto write = [&](const std::string& name, std::vector<std::uint8_t> exif) {
+    const auto file = dir / name;
+    std::ofstream out(file, std::ios::binary); out.write(reinterpret_cast<const char*>(original->data()), 2);
+    out.write(reinterpret_cast<const char*>(exif.data()), std::streamsize(exif.size()));
+    out.write(reinterpret_cast<const char*>(original->data() + 2), std::streamsize(original->size() - 2));
+    out.close(); return file;
+  };
+  const auto capture = write("DSC00101.jpg", buildExifSegment(meta));
+  auto info = probeFrame(capture); CHECK(info.has_value());
+  if (info) {
+    CHECK(info->meta.timestamp == 1795926896LL);
+    CHECK(info->exposureKnown);
+    CHECK(std::fabs(info->meta.focalLengthMm - 85) < .01);
+  }
+  const auto registry = DecoderRegistry::withBuiltins(); const auto* dec = registry.find(capture);
+  auto decoded = dec->decode(capture, {}); CHECK(decoded.has_value());
+  if (decoded && info) CHECK(decoded->meta.timestamp == info->meta.timestamp);
+  // Remove both capture-date tags, leaving IFD0 ModifyDate intact. It is not
+  // capture evidence even though the general export reader keeps its fallback.
+  auto modifyOnly = buildExifSegment(meta);
+  for (std::size_t p = 10; p + 12 <= modifyOnly.size(); ++p)
+    if ((modifyOnly[p] == 3 || modifyOnly[p] == 4) && modifyOnly[p + 1] == 0x90 &&
+        modifyOnly[p + 2] == 2 && modifyOnly[p + 3] == 0) modifyOnly[p] = 5;
+  auto modified = probeFrame(write("modified.jpg", modifyOnly));
+  CHECK(modified && modified->meta.timestamp == 0);
+  auto badDate = buildExifSegment(meta);
+  const std::string good = "2026:11:29", bad = "2026:02:30";
+  for (std::size_t p = 0; p + good.size() <= badDate.size(); ++p)
+    if (std::memcmp(badDate.data() + p, good.data(), good.size()) == 0)
+      std::memcpy(badDate.data() + p, bad.data(), bad.size());
+  auto invalid = probeFrame(write("bad-date.jpg", badDate)); CHECK(invalid && invalid->meta.timestamp == 0);
+  const auto capture2 = write("DSC00102.jpg", buildExifSegment(meta));
+  const auto capture3 = write("DSC00103.jpg", buildExifSegment(meta));
+  auto two = probeFrame(capture2), three = probeFrame(capture3);
+  CHECK(two && three);
+  if (info && two && three) {
+    const auto generic = detectSequences({*info, *two, *three});
+    CHECK(generic.size() == 1);
+    if (!generic.empty()) CHECK(generic.front().kind == SequenceGroup::Kind::Burst && generic.front().indices.size() == 3);
+    auto unrelated = *three; unrelated.path = dir / "other00500.jpg";
+    CHECK(detectSequences({*info, *two, unrelated}).empty());
+  }
+}
+
+void testDecoderPreviewHandoff() {
+  struct Environment {
+    std::map<std::string, std::string> old;
+    std::set<std::string> missing;
+    static void write(const char* name, const char* value) {
+#ifdef _WIN32
+      _putenv_s(name, value ? value : "");
+#else
+      if (value) setenv(name, value, 1); else unsetenv(name);
+#endif
+    }
+    void set(const char* name, const char* value) {
+      if (!old.count(name) && !missing.count(name)) {
+        if (const char* p = std::getenv(name)) old[name] = p; else missing.insert(name);
+      }
+      write(name, value);
+    }
+    ~Environment() { for (const auto& [k, v] : old) write(k.c_str(), v.c_str()); for (const auto& k : missing) write(k.c_str(), nullptr); }
+  } env;
+  env.set("DAPPLE_ANCHOR", "on"); env.set("DAPPLE_DEMOSAIC", nullptr); env.set("DAPPLE_PREVIEW_MOSAIC", nullptr);
+  const auto dir = outDir() / "preview_handoff"; fs::create_directories(dir);
+  SourceImage source; source.linear = ImageF(256, 192); source.sceneReferred = true;
+  for (int y = 0; y < 192; ++y) for (int x = 0; x < 256; ++x) for (int c = 0; c < 3; ++c)
+    source.linear.row(y)[3 * x + c] = .04f + .2f * float((x + y * 3 + c * 17) % 127) / 127.f;
+  const auto dng = dir / "linear.dng", jpeg = dir / "thumbnail.jpg";
+  CHECK(writeLinearDng(source, dng).has_value());
+  saveGamma(source.linear, jpeg, 1.f, 256);
+  std::string error; CHECK(embedDngThumbnailFile(dng, jpeg, &error));
+  const auto registry = DecoderRegistry::withBuiltins(); const auto* decoder = registry.find(dng); CHECK(decoder != nullptr);
+  if (!decoder) return;
+  for (const auto quality : {DecodeQuality::Preview, DecodeQuality::Full}) {
+    DecodeOptions options; options.quality = quality;
+    clearMosaicCache(); env.set("DAPPLE_NO_ASYNC_PREVIEW", nullptr);
+    auto before = embeddedAnchorPreviewCount();
+    auto async = decoder->decode(dng, options); CHECK(async.has_value());
+    const auto attempts = embeddedAnchorPreviewCount() - before;
+    std::printf("    %s async anchor preview attempts %llu\n", quality == DecodeQuality::Full ? "full" : "preview", attempts);
+    CHECK(attempts == 1);
+    clearMosaicCache(); env.set("DAPPLE_NO_ASYNC_PREVIEW", "1");
+    before = embeddedAnchorPreviewCount();
+    auto sync = decoder->decode(dng, options); CHECK(sync.has_value());
+    CHECK(embeddedAnchorPreviewCount() - before == 1);
+    if (async && sync) {
+      CHECK(async->linear.data == sync->linear.data);
+      CHECK(async->meta.exposureAnchorTier == sync->meta.exposureAnchorTier);
+      CHECK(async->meta.exposureAnchorEv == sync->meta.exposureAnchorEv);
+    }
+    clearMosaicCache(); env.set("DAPPLE_NO_ASYNC_PREVIEW", nullptr);
+    options.referenceImage = jpeg; before = embeddedAnchorPreviewCount();
+    auto referenced = decoder->decode(dng, options); CHECK(referenced.has_value());
+    CHECK(embeddedAnchorPreviewCount() == before);
+    options.referenceImage.clear();
+    clearMosaicCache(); env.set("DAPPLE_ANCHOR", "off");
+    before = embeddedAnchorPreviewCount();
+    CHECK(decoder->decode(dng, options).has_value());
+    CHECK(embeddedAnchorPreviewCount() == before);
+    env.set("DAPPLE_ANCHOR", "on"); env.set("DAPPLE_DEMOSAIC", "off");
+    before = embeddedAnchorPreviewCount();
+    CHECK(decoder->decode(dng, options).has_value());
+    CHECK(embeddedAnchorPreviewCount() - before == 1);
+    env.set("DAPPLE_DEMOSAIC", nullptr);
+    before = embeddedAnchorPreviewCount();
+    CHECK(!decoder->decode(dir / "missing.dng", options).has_value());
+    // The failed decode joins its one outstanding extraction before returning.
+    CHECK(embeddedAnchorPreviewCount() - before == 1);
+  }
+}
+
+void testJpegHdrNoExifGain() {
+#ifdef DAPPLE_HAVE_OPENCV
+  auto inputs = makeHdrCase(proceduralScene(640, 480), false, 19);
+  for (auto& frame : inputs.frames) {
+    frame.sceneReferred = false;
+    frame.meta.iso = 0;
+    frame.meta.aperture = 0;
+    frame.meta.shutterSeconds = 0;
+  }
+  HdrOptions options;
+  options.baseIndex = 1;
+  options.align = true;
+  auto result = mergeHdrImages(inputs.frames, options);
+  CHECK(result.has_value());
+  if (!result) {
+    std::fprintf(stderr, "no-EXIF JPEG HDR: %s\n", result.error().message.c_str());
+    return;
+  }
+  CHECK(result->report.exposureFusion);
+  CHECK(result->image.linear.width == 640 && result->image.linear.height == 480);
+  CHECK(result->report.frames.size() == 3);
+  for (int i : {0, 2}) {
+    const auto& report = result->report.frames[i];
+    std::printf("    no-EXIF frame %d method=%.0f score=%.17g shift=%.17g truth=%.17g\n", i, report.alignMethod,
+                report.alignScore, report.shiftPx, expectedShift(inputs.M[i], 640, 480));
+    CHECK(report.aligned);
+    CHECK(report.alignScore >= 0.3);
+    CHECK(std::fabs(report.shiftPx - expectedShift(inputs.M[i], 640, 480)) < 0.5);
+  }
+#endif
+}
+void testJpegHdrReference() {
+#ifdef DAPPLE_HAVE_OPENCV
+  const char* edgeEnv = std::getenv("DAPPLE_HDR_REF_EDGE");
+  const int edge = edgeEnv ? std::clamp(std::atoi(edgeEnv), 320, 3000) : 640;
+  auto inputs = makeHdrCase(proceduralScene(edge, edge * 3 / 4), false, 20261129);
+  for (auto& frame : inputs.frames) frame.sceneReferred = false;
+  if (const char* count = std::getenv("DAPPLE_HDR_REF_FRAMES"); count && std::atoi(count) == 9) {
+    const auto originals = inputs.frames;
+    for (int i = 3; i < 9; ++i) inputs.frames.push_back(originals[std::size_t(i % 3)]);
+  }
+  // OpenCV Mertens sums image contributions in lock-arrival order. The old
+  // implementation itself differs by <1e-6 across runs; guides and reports
+  // remain exact. Compare RGB against that measured rounding envelope only.
+  const auto equivalent = [&](const std::vector<std::uint8_t>& a, const std::vector<std::uint8_t>& b) {
+    const std::size_t pixels = std::size_t(edge) * (edge * 3 / 4) * 3;
+    const std::size_t reportBytes = inputs.frames.size() * 8 * sizeof(double);
+    const std::size_t stride = pixels * sizeof(float) + reportBytes;
+    if (a.size() != stride * 2 || b.size() != a.size()) return false;
+    bool same = true;
+    for (int aligned = 0; aligned < 2; ++aligned) {
+      const auto offset = std::size_t(aligned) * stride;
+      double maximum = 0, squared = 0;
+      for (std::size_t i = 0; i < pixels; ++i) {
+        float old, value;
+        std::memcpy(&old, a.data() + offset + i * sizeof(float), sizeof(float));
+        std::memcpy(&value, b.data() + offset + i * sizeof(float), sizeof(float));
+        if (!std::isfinite(old) || !std::isfinite(value)) { same = false; continue; }
+        const double delta = std::abs(double(old) - value);
+        maximum = std::max(maximum, delta); squared += delta * delta;
+      }
+      std::printf("    RGB align=%d maxabs=%.12g rms=%.12g (limit 2e-6)\n", aligned, maximum, std::sqrt(squared / pixels));
+      if (maximum > 2e-6) same = false;
+      for (std::size_t i = 0; i < inputs.frames.size() * 8; ++i) {
+        double old, value; const auto p = offset + pixels * sizeof(float) + i * sizeof(double);
+        std::memcpy(&old, a.data() + p, sizeof(double)); std::memcpy(&value, b.data() + p, sizeof(double));
+        if (!(old == value || (std::isnan(old) && std::isnan(value)))) {
+          same = false;
+          std::printf("    report differs align=%d frame=%zu field=%zu old=%.17g new=%.17g\n", aligned, i / 8, i % 8, old, value);
+        }
+      }
+    }
+    return same;
+  };
+  std::vector<std::uint8_t> snapshot;
+  auto append = [&](const void* data, std::size_t n) {
+    const auto* p = static_cast<const std::uint8_t*>(data); snapshot.insert(snapshot.end(), p, p + n);
+  };
+  std::vector<std::uint8_t> firstSnapshot;
+  const int repeats = std::getenv("DAPPLE_HDR_REPEAT") ? 2 : 1;
+  for (int repeat = 0; repeat < repeats; ++repeat) {
+  snapshot.clear();
+  for (bool align : {false, true}) {
+    HdrOptions options; options.baseIndex = 1; options.align = align;
+    const auto start = std::chrono::steady_clock::now();
+    auto result = mergeHdrImages(inputs.frames, options); CHECK(result.has_value());
+    const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    if (!result) { std::fprintf(stderr, "%s\n", result.error().message.c_str()); continue; }
+    CHECK(result->report.exposureFusion);
+    CHECK(!result->image.sceneReferred && result->image.meta.make == inputs.frames[1].meta.make &&
+      result->image.meta.model == inputs.frames[1].meta.model && result->image.meta.iso == inputs.frames[1].meta.iso &&
+      result->image.meta.aperture == inputs.frames[1].meta.aperture &&
+      result->image.meta.shutterSeconds == inputs.frames[1].meta.shutterSeconds);
+    const auto& image = result->image.linear;
+    CHECK(image.width == edge && image.height == edge * 3 / 4);
+    append(image.data.data(), image.data.size() * sizeof(float));
+    for (const auto& frame : result->report.frames) {
+      const double values[] = {frame.evExif, frame.evUsed, double(frame.evFromData), double(frame.aligned),
+        frame.alignMethod, frame.alignScore, frame.shiftPx, frame.ghostFraction};
+      append(values, sizeof(values));
+    }
+    std::printf("    JPEG HDR %dx%d frames=%zu align=%d wall=%.6f align_s=%.6f merge_s=%.6f\n",
+      edge, edge * 3 / 4, inputs.frames.size(), int(align), wall, result->report.secAlign, result->report.secMerge);
+  }
+  if (repeat == 0) firstSnapshot = snapshot;
+  else { CHECK(equivalent(firstSnapshot, snapshot)); }
+  }
+  if (const char* reference = std::getenv("DAPPLE_HDR_REFERENCE")) {
+    const auto path = fromUtf8(reference);
+    if (fs::exists(path)) {
+      auto expected = readFile(path); CHECK(expected.has_value());
+      if (expected) {
+        const bool same = equivalent(*expected, snapshot);
+        CHECK(same);
+        if (!same) {
+          std::ofstream actual(path.string() + ".actual", std::ios::binary);
+          actual.write(reinterpret_cast<const char*>(snapshot.data()), std::streamsize(snapshot.size()));
+        }
+      }
+      std::printf("    compared %zu full-float/align-report bytes with reference\n", snapshot.size());
+    } else {
+      if (!path.parent_path().empty()) fs::create_directories(path.parent_path());
+      std::ofstream out(path, std::ios::binary);
+      out.write(reinterpret_cast<const char*>(snapshot.data()), std::streamsize(snapshot.size()));
+      CHECK(out.good());
+      std::printf("    saved %zu full-float/align-report reference bytes\n", snapshot.size());
+    }
+  }
+#else
+  ++g_skipped;
+#endif
+}
+
 void testSequenceDetection() {
   auto mk = [](const char* name, long long t, float shutter, float iso, float ap, float focal) {
     FrameInfo f;
@@ -1431,7 +1956,7 @@ void testCApiMerge() {
     std::printf("    progress callbacks: %d, monotonic %d, last %.2f\n", log.calls, log.monotonic, log.last);
     CHECK(log.calls >= 4 && log.monotonic && log.last > 0.99f);
     DappleImage img{};
-    CHECK(dapple_session_render(s, nullptr, nullptr, 800, &img) == DAPPLE_OK);
+    CHECK(dappleTestFrame(s, nullptr, nullptr, 800, &img) == DAPPLE_OK);
     CHECK(img.width > 0 && img.rgba != nullptr);
     const int mergedW = img.width, mergedH = img.height;
     dapple_free_image(&img);
@@ -1443,7 +1968,7 @@ void testCApiMerge() {
       CHECK(re != nullptr);
       if (re) {
         DappleImage ri{};
-        CHECK(dapple_session_render(re, nullptr, nullptr, 800, &ri) == DAPPLE_OK);
+        CHECK(dappleTestFrame(re, nullptr, nullptr, 800, &ri) == DAPPLE_OK);
         CHECK(ri.width == mergedW && ri.height == mergedH && ri.rgba != nullptr);
         dapple_free_image(&ri);
         dapple_session_close(re);
@@ -1485,7 +2010,7 @@ void testCApiMerge() {
   }
   // panorama through the C API (DNG frames)
   {
-    ImageF scene = loadScene(5200, real);
+    ImageF scene = loadPanoScene(5200, real);
     if (scene.height > scene.width) {
       ImageF t(scene.height, scene.width);
       for (int y = 0; y < scene.height; ++y)
@@ -1510,7 +2035,7 @@ void testCApiMerge() {
       CHECK(pr && std::string(pr).find(R"("framesUsed":3)") != std::string::npos);
       CHECK(l3.monotonic && l3.last > 0.99f);
       DappleImage img{};
-      CHECK(dapple_session_render(ps, nullptr, nullptr, 1000, &img) == DAPPLE_OK);
+      CHECK(dappleTestFrame(ps, nullptr, nullptr, 1000, &img) == DAPPLE_OK);
       dapple_free_image(&img);
       dapple_session_close(ps);
     }
@@ -1682,14 +2207,22 @@ int main() {
   const T tests[] = {
 #ifdef DAPPLE_HAVE_OPENCV
       {"hdr synthetic", testHdrSynthetic},
+      {"hdr clipped moving fixture", testHdrClippedMovingFixture},
       {"hdr fusion + errors", testHdrJpegFusionAndErrors},
+      {"hdr stage cancellation", testHdrStageCancellation},
       {"degenerate merge", testDegenerateMergeRejected},
       {"pano synthetic", testPanoSynthetic},
       {"pano portrait", testPanoPortrait},
+      {"pano low texture difficult", testPanoLowTextureDifficult},
       {"c api merge", testCApiMerge},
       {"performance", testPerformance},
 #endif
       {"sequence detection", testSequenceDetection},
+      {"sequence burst evidence", testBurstSequenceEvidence},
+      {"JPEG capture evidence", testJpegCaptureEvidence},
+      {"decoder preview handoff", testDecoderPreviewHandoff},
+      {"JPEG HDR no EXIF gain", testJpegHdrNoExifGain},
+      {"JPEG HDR reference", testJpegHdrReference},
       {"motion photo synthetic", testMotionPhotoSynthetic},
       {"motion photo real video", testMotionPhotoRealVideo},
   };

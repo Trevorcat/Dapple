@@ -29,7 +29,7 @@ const ParamGroups& ParamGroups::get() {
     p.filmCtx = keys({"ctx.filmActive", "ctx.filmOnly"});
     // The tonal analysis is the histogram of the cropped / straightened / vignetted proxy render: it depends on the frame geometry and the
     // vignette.
-    p.analysis = keys({"exposure", "toneTarget", "toneStrength", "ctx.camera", "ctx.source", "ctx.proxy", "ctx.toneReach", "ctx.lutIdentity",
+    p.analysis = keys({"exposure", "toneTarget", "toneStrength", "ctx.camera", "ctx.source", "ctx.tableSize", "ctx.proxy", "ctx.toneReach", "ctx.lutIdentity",
                        "ctx.fastAnalysis"});
     p.analysis.add(p.wb).add(p.tone).add(p.colour).add(p.filmCtx).add(keys({"crop", "straighten", "rotate", "flip", "vignette"}));
     p.filmPitch = keys({"ctx.srcSize", "ctx.outLongEdge", "ctx.region", "ctx.filmLib", "filmStock"});

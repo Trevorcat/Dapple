@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cctype>
 #include <thread>
 #include <array>
 #include <chrono>
@@ -16,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include <libraw/libraw.h>
 #include "de2000.h"
 #include "dapple/mosaic.h"
 #include "engine/nodes/demosaic/demosaic.h"
@@ -378,6 +380,122 @@ int testWireArw2() {
   return g_fail ? 1 : 0;
 }
 
+// Independent mandatory-preparation oracle. Public LibRaw raw2image() stops
+// after codec calibration and CFA packing, before scale_colors/demosaicing.
+// It never calls Dapple's MosaicPreparedRaw helper or consumes its SourceStore.
+class PhaseOneOracle final : public LibRaw {
+ public:
+  using LibRaw::is_phaseone_compressed;  // expose the capability query only
+};
+int testWirePhaseOne() {
+  std::vector<std::filesystem::path> files;
+  if (const char* configured = std::getenv("DAPPLE_PHASEONE_SAMPLES")) {
+    std::string list = configured;
+    for (std::size_t first = 0; first < list.size();) {
+      const auto end = list.find(';', first);
+      files.emplace_back(list.substr(first, end == std::string::npos ? end : end - first));
+      if (end == std::string::npos) break;
+      first = end + 1;
+    }
+  } else {
+    const std::filesystem::path p45 = "tools/_dl/unified-gpu-pipeline/fixtures/phase-one-p45.iiq";
+    if (std::filesystem::exists(p45)) files.push_back(p45);
+    if (std::filesystem::exists("build/rawsamples"))
+      for (const auto& entry : std::filesystem::recursive_directory_iterator("build/rawsamples")) {
+        auto extension = entry.path().extension().string();
+        std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        if (entry.is_regular_file() && extension == ".iiq" &&
+            std::find(files.begin(), files.end(), entry.path()) == files.end()) files.push_back(entry.path());
+      }
+  }
+  if (files.empty()) { std::printf("  PHASEONE_COVERAGE mandatoryprep=UNTESTED (no IIQ fixture)\n"); return 77; }
+  int eligible = 0, refused = 0;
+  for (const auto& path : files) {
+    CHECK(std::filesystem::exists(path), "configured PhaseOne fixture missing: %s", path.string().c_str());
+    if (!std::filesystem::exists(path)) continue;
+    auto oracle = std::make_unique<PhaseOneOracle>();
+    auto& params = oracle->imgdata.params;
+    params.output_color = 4; params.output_bps = 16;
+    params.gamm[0] = params.gamm[1] = 1.0;
+    params.no_auto_bright = 1; params.use_camera_wb = 1;
+    params.adjust_maximum_thr = 0.f; params.highlight = 0; params.half_size = 0;
+    int status = oracle->open_file(path.string().c_str());
+    CHECK(status == LIBRAW_SUCCESS, "oracle open %s: %s", path.string().c_str(), libraw_strerror(status));
+    if (status != LIBRAW_SUCCESS) continue;
+    if (!oracle->is_phaseone_compressed()) {
+      std::printf("  %s: not compressed PhaseOne (not counted as preparation coverage)\n", path.filename().string().c_str());
+      continue;
+    }
+    status = oracle->unpack();
+    CHECK(status == LIBRAW_SUCCESS, "oracle unpack: %s", libraw_strerror(status));
+    if (status != LIBRAW_SUCCESS) continue;
+    const auto unpackSizes = oracle->imgdata.sizes;
+    const int w = unpackSizes.width, h = unpackSizes.height;
+    const bool zeroIsBad = oracle->imgdata.rawdata.ioparams.zero_is_bad != 0;
+    CHECK(oracle->imgdata.rawdata.raw_alloc && oracle->imgdata.rawdata.raw_image && params.use_p1_correction,
+          "fixture does not exercise raw_alloc plus enabled PhaseOne preparation");
+    if (!oracle->imgdata.rawdata.raw_alloc || !oracle->imgdata.rawdata.raw_image || !params.use_p1_correction) continue;
+    std::vector<std::uint16_t> unpacked(std::size_t(w) * h), calibrated(unpacked.size());
+    const std::size_t pitch = unpackSizes.raw_pitch / sizeof(std::uint16_t);
+    for (int y = 0; y < h; ++y)
+      std::copy_n(oracle->imgdata.rawdata.raw_image + (std::size_t(y) + unpackSizes.top_margin) * pitch + unpackSizes.left_margin,
+                  w, unpacked.data() + std::size_t(y) * w);
+    status = oracle->raw2image();
+    CHECK(status == LIBRAW_SUCCESS, "independent public raw2image oracle: %s", libraw_strerror(status));
+    if (status != LIBRAW_SUCCESS) continue;
+    const auto& sizes = oracle->imgdata.sizes;
+    CHECK(sizes.width == w && sizes.height == h && sizes.iwidth == w && sizes.iheight == h,
+          "oracle must stop at full-size, unshrunk active CFA coordinates");
+    if (sizes.width != w || sizes.height != h || sizes.iwidth != w || sizes.iheight != h) continue;
+    std::array<std::uint8_t,4> phase{};
+    for (int y = 0; y < 2; ++y) for (int x = 0; x < 2; ++x) phase[y * 2 + x] = std::uint8_t(oracle->COLOR(y,x) & 3);
+    std::size_t changed = 0;
+    for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+      const auto index = std::size_t(y) * w + x;
+      calibrated[index] = oracle->imgdata.image[std::size_t(y) * sizes.iwidth + x][oracle->COLOR(y,x) & 3];
+      changed += calibrated[index] != unpacked[index];
+    }
+    oracle.reset();
+    std::vector<std::uint16_t>().swap(unpacked);
+    auto mosaic = decodeRawMosaic(path, {});
+    CHECK(bool(mosaic), "Dapple mosaic decode failed: %s", mosaic ? "" : mosaic.error().message.c_str());
+    if (!mosaic) continue;
+    if (mosaic->cfa == CfaKind::None) {
+      ++refused;
+      CHECK(zeroIsBad && mosaic->reason == "zero pixels are dead pixels in this format (LibRaw removes them): LibRaw demosaic",
+            "unexpected eligibility refusal (zero_is_bad=%d): %s", int(zeroIsBad), mosaic->reason.c_str());
+      std::printf("  %s: oracle changed %zu samples; conservative refusal: %s\n", path.filename().string().c_str(), changed, mosaic->reason.c_str());
+      std::vector<std::uint16_t>().swap(calibrated);
+      DecodeOptions options; options.quality = DecodeQuality::Full; options.computeExposureAnchor = false;
+      auto full = makeLibRawDecoder()->decode(path, options);
+      CHECK(bool(full), "public FULL capability fallback failed: %s", full ? "" : full.error().message.c_str());
+      if (full) {
+        CHECK(full->sceneReferred && !full->linear.empty() && full->linear.data.size() == std::size_t(full->linear.width) * full->linear.height * 3, "FULL fallback must provide complete scene-referred pixels");
+        // Public metadata exposes the upright full extent independently of
+        // the oracle's unrotated packed bitmap.
+        CHECK(full->linear.width == full->meta.sensorWidth && full->linear.height == full->meta.sensorHeight,
+              "public FULL fallback dimensions must match oriented sensor metadata");
+        CHECK(std::all_of(full->linear.data.begin(), full->linear.data.end(), [](float v) { return std::isfinite(v); }),
+              "FULL fallback contains non-finite pixels");
+      }
+      continue;
+    }
+    ++eligible;
+    CHECK(mosaic->cfa == CfaKind::Bayer && mosaic->period == 2 && mosaic->width == w && mosaic->height == h,
+          "eligible PhaseOne mosaic dimensions/CFA differ from independent oracle");
+    CHECK(changed > 0, "fixture produced no calibration delta; mandatory-preparation coverage is not established");
+    for (int k = 0; k < 4; ++k) CHECK(mosaic->cfaIdx[k] == phase[k], "active CFA phase mismatch at %d", k);
+    std::size_t different = calibrated.size();
+    if (mosaic->data.size() == calibrated.size()) {
+      different = 0;
+      for (std::size_t i = 0; i < calibrated.size(); ++i) different += mosaic->data[i] != calibrated[i];
+    }
+    CHECK(different == 0, "prepared scalar samples differ from independent raw2image oracle at %zu sites", different);
+    std::printf("  %s: oracle calibration changed %zu samples, exact comparison %zu differences\n", path.filename().string().c_str(), changed, different);
+  }
+  std::printf("  PHASEONE_COVERAGE eligible=%d refused=%d mandatoryprep=%s\n", eligible, refused, eligible ? "CHECKED" : "UNTESTED");
+  return g_fail ? 1 : eligible ? 0 : 77;
+}
 // Every file under build/rawsamples (the anchor tests run on all of them; files LibRaw cannot open are skipped inside the tests)
 std::vector<std::filesystem::path> allSampleFiles() {
   std::vector<std::filesystem::path> v;
@@ -1441,7 +1559,7 @@ int testHalfGpu() {
 }  // namespace
 
 int main(int argc, char** argv) {
-  const std::vector<std::string> all = {"flat", "pair", "edges", "zoneplate", "blockzone", "hotpixel", "hotfilter", "clip", "tiles", "threads", "bayer_vec", "cache", "wire_region", "wire_anchor", "wire_anchor_fast", "wire_preview", "wire_cache", "wire_cancel", "wire_arw2", "gpu_parity", "gpu_tiles", "gpu_real", "wire_gpu", "gpu_verdict", "gpu_slots", "half_zone", "half_tiles", "half_flatclip", "half_real", "half_gpu"};
+  const std::vector<std::string> all = {"flat", "pair", "edges", "zoneplate", "blockzone", "hotpixel", "hotfilter", "clip", "tiles", "threads", "bayer_vec", "cache", "wire_region", "wire_anchor", "wire_anchor_fast", "wire_preview", "wire_cache", "wire_cancel", "wire_arw2", "wire_phaseone", "gpu_parity", "gpu_tiles", "gpu_real", "wire_gpu", "gpu_verdict", "gpu_slots", "half_zone", "half_tiles", "half_flatclip", "half_real", "half_gpu"};
   std::vector<std::string> ids;
   for (int i = 1; i < argc; ++i) {
     if (std::string(argv[i]) == "--list") {
@@ -1483,6 +1601,7 @@ int main(int argc, char** argv) {
     else if (id == "wire_cache") { const int r = testWireCache(); if (r == 77 && g_fail == before) return 77; }
     else if (id == "wire_cancel") { const int r = testWireCancel(); if (r == 77 && g_fail == before) return 77; }
     else if (id == "wire_arw2") { const int r = testWireArw2(); if (r == 77 && g_fail == before) return 77; }
+    else if (id == "wire_phaseone") { const int r = testWirePhaseOne(); if (r == 77 && g_fail == before) return 77; }
 #ifdef DAPPLE_HAVE_GPU
     else if (id == "gpu_parity") { const int r = testGpuParity(); if (r == 77 && g_fail == before) return 77; }
     else if (id == "gpu_tiles") { const int r = testGpuTiles(); if (r == 77 && g_fail == before) return 77; }

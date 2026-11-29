@@ -6,8 +6,8 @@
 
 #include "dapple/film.h"
 #include "dapple/look.h"
-#include "edit_params_fields.h"
-#include "film_skin.h"
+#include "src/params/edit_params_fields.h"
+#include "src/film/film_skin.h"
 
 namespace dapple::engine {
 
@@ -175,6 +175,9 @@ ParamRegistry::ParamRegistry() {
         return true;
       });
   add("ctx.proxy", C, [](const ParamInputs& in, Hasher& h) { h.boolean(in.ctx.hasProxy); }, nullptr);
+  add("ctx.tableSize", C, [](const ParamInputs& in, Hasher& h) {
+    h.i32(in.ctx.tableW); h.i32(in.ctx.tableH); h.i32(in.ctx.proxyW); h.i32(in.ctx.proxyH);
+  }, nullptr);
   add("ctx.camera", C, [](const ParamInputs& in, Hasher& h) { h.str(in.ctx.cameraId); }, nullptr);  // needs a real profile
   add("ctx.lutIdentity", C, [](const ParamInputs& in, Hasher& h) { h.u64(in.ctx.lutIdentity); }, nullptr);  // needs a real LUT
   add("ctx.filmLib", C, [](const ParamInputs& in, Hasher& h) { h.u64(std::uintptr_t(in.ctx.filmLib)); }, nullptr);

@@ -4,8 +4,8 @@
 #include "engine/graph/param_groups.h"
 #include <cstring>
 
-#include "local_eval.h"
-#include "local_retouch.h"
+#include "src/adjustments/local/local_eval.h"
+#include "src/adjustments/local/local_retouch.h"
 
 namespace dapple::engine::localadj {
 

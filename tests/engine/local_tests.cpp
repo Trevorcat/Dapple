@@ -33,7 +33,7 @@
 #include "engine/exec/cpu_executor.h"
 #include "engine/exec/engine_session.h"
 #include "engine/nodes/point/cpu.h"
-#include "local_eval.h"
+#include "src/adjustments/local/local_eval.h"
 #ifdef DAPPLE_LOCAL_GPU
 #include "engine/exec/gpu_executor.h"
 #include "gpu_rig.h"

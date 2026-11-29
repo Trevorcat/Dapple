@@ -1,0 +1,68 @@
+#version 450
+// Canonical raw-source finish and fractional-footprint box guide. No display clamp.
+layout(local_size_x = 16, local_size_y = 16, local_size_x_id = 16, local_size_y_id = 17) in;
+#ifndef MODE
+#define MODE 0
+#endif
+layout(std140, binding = 0) uniform P { ivec4 src; ivec4 dst; } u;
+#if MODE == 2
+// Separate read/write aliases permit RGBA32F on GLES 3.1 as well as Vulkan.
+// Each invocation accesses only its own pixel before writing that pixel.
+layout(binding = 1) uniform sampler2D uImage;
+layout(binding = 2, rgba32f) uniform writeonly image2D uOutput;
+#else
+layout(binding = 1) uniform sampler2D uInput;
+#if MODE == 1
+layout(binding = 2, std430) writeonly buffer Samples { float value[]; } outputSamples;
+#else
+layout(binding = 2, rgba32f) uniform writeonly image2D uOutput;
+#endif
+#endif
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (p.x >= u.dst.x || p.y >= u.dst.y) return;
+#if MODE == 0
+  ivec2 q = p;
+  if (u.src.z == 3) q = u.src.xy - ivec2(1) - p;
+  else if (u.src.z == 6) q = ivec2(p.y, u.src.y - 1 - p.x);
+  else if (u.src.z == 5) q = ivec2(u.src.x - 1 - p.y, p.x);
+  imageStore(uOutput, p, texelFetch(uInput, q, 0));
+#elif MODE == 1
+  vec3 v = texelFetch(uInput, p * 4, 0).rgb;
+  precise float l = 0.2880 * v.r + 0.7119 * v.g + 0.0001 * v.b;
+  outputSamples.value[p.y * u.dst.x + p.x] = l;
+#elif MODE == 2
+  vec4 v = texelFetch(uImage, p, 0);
+  precise float l = 0.2880 * v.r + 0.7119 * v.g + 0.0001 * v.b;
+  if (l < 0.008) {
+    float t = max(l, 0.0) / 0.008;
+    float k = t * t * (3.0 - 2.0 * t);
+    v.rgb = vec3(l) + (v.rgb - vec3(l)) * k;
+  }
+  imageStore(uOutput, p, v);
+#elif MODE == 5
+  imageStore(uOutput, p, texelFetch(uInput, p + u.src.zw, 0));
+#else
+  // The same fractional box footprint as resize_rows.h, split across axes to
+  // avoid a large 2D serial loop per output pixel. FP32, never bilinear/Lanczos.
+#if MODE == 3
+  int outCoordinate = p.x, sourceSize = u.src.x, destSize = u.dst.x;
+#else
+  int outCoordinate = p.y, sourceSize = u.src.y, destSize = u.dst.y;
+#endif
+  float a = float(outCoordinate) * float(sourceSize) / float(destSize);
+  float b = float(outCoordinate + 1) * float(sourceSize) / float(destSize);
+  int first = int(floor(a)), last = min(sourceSize, int(ceil(b)));
+  precise vec3 sum = vec3(0.0); precise float weights = 0.0;
+  for (int i = first; i < last; ++i) {
+    float weight = min(float(i + 1), b) - max(float(i), a);
+#if MODE == 3
+    vec3 v = texelFetch(uInput, ivec2(i, p.y), 0).rgb;
+#else
+    vec3 v = texelFetch(uInput, ivec2(p.x, i), 0).rgb;
+#endif
+    sum += weight * v; weights += weight;
+  }
+  imageStore(uOutput, p, vec4(sum / weights, 1.0));
+#endif
+}

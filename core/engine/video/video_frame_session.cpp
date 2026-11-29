@@ -6,10 +6,10 @@
 #include <cstdlib>
 #include <cstring>
 
-#include "color.h"
+#include "src/color/color.h"
 #include "dapple/film_match.h"
 #include "engine/exec/source_store.h"
-#include "parallel.h"
+#include "src/support/parallel.h"
 
 namespace dapple::engine::video {
 

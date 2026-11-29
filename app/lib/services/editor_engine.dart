@@ -365,6 +365,13 @@ class EditorEngine extends ChangeNotifier {
     _gen++;
     _tileGen++;
     _detailGen++;
+    // Viewport pixels belong to one photo. Until its own report arrives, a new frame
+    // starts at fit rather than interpreting the previous landscape width as portrait zoom.
+    _view = const ui.Rect.fromLTWH(0, 0, 1, 1);
+    _zoom = 1;
+    _fullWidthPx = 0;
+    _viewMs = _clock.elapsedMilliseconds;
+    _viewVersion++;
     _detailTimer?.cancel();
     _primeTimer?.cancel();
     _originalTimer?.cancel();
@@ -490,7 +497,7 @@ class EditorEngine extends ChangeNotifier {
   }
 
   Future<void> _kick() async {
-    if (_busy) return;
+    if (_closed || _busy || !live) return;
     _busy = true;
     rendering = true;
     final myGen = _gen;
@@ -509,7 +516,11 @@ class EditorEngine extends ChangeNotifier {
       while (_dirty && myGen == _gen) {
         _dirty = false;
         final ph = photo!;
+        final openStartMs = _clock.elapsedMilliseconds;
+        PerfProbe.log('open_wait', {'photo': ph.id, 'gen': myGen});
         final s = await app.sessions.get(ph);
+        PerfProbe.log('open_session_ready', {'photo': ph.id, 'gen': myGen,
+          'ms': _clock.elapsedMilliseconds - openStartMs, 'ok': s != null, 'stale': myGen != _gen});
         if (s == null && myGen == _gen) openFailure = app.sessions.failureOf(ph.id) ?? SourceFailure.unreadable;
         if (s == null || myGen != _gen) break;
         openFailure = null;
@@ -567,10 +578,13 @@ class EditorEngine extends ChangeNotifier {
     } finally {
       _busy = false;
       rendering = false;
-      notifyListeners();
+      if (!_closed) notifyListeners();
     }
-    // edits that arrived while the last presentation finished
-    if (_dirty && myGen == _gen) {
+    if (_closed) return;
+    // A newer attach can queue work while the previous generation is awaiting open/render.
+    // The old worker must hand that work to the newest photo when it releases _busy.
+    if (_dirty) {
+      if (myGen != _gen) PerfProbe.log('render_resume', {'fromGen': myGen, 'gen': _gen, 'photo': photo?.id});
       unawaited(_kick());
       return;
     }
@@ -674,7 +688,16 @@ class EditorEngine extends ChangeNotifier {
   bool _gpuStarting = false, _gpuDisabled = false, _gpuLive = false, _closed = false;
   int _gpuSettledW = 0; // width of the newest settled (non-interactive) zero-copy frame
   int _gpuW = 0, _gpuH = 0, _gpuFails = 0, _gpuSubmitted = 0, _gpuDone = 0, _gpuSubmitMs = 0;
-  final Map<int, ({bool interactive, int editUs})> _gpuMeta = {};
+  final Map<int, ({int gen, bool interactive, int editUs})> _gpuMeta = {};
+
+  @visibleForTesting
+  void useGpuForTest(GpuViewBackend backend) {
+    _gpu = backend;
+    backend.onFrame = _onGpuFrame;
+  }
+
+  @visibleForTesting
+  void submitGpuForTest(DappleSession session) => _submitGpu(session, {}, false, quality.rung);
 
   /// Texture showing the current photo's frames, or null while the readback image is what is on screen.
   int? get gpuTextureId => _gpuLive ? _gpu?.textureId : null;
@@ -689,7 +712,7 @@ class EditorEngine extends ChangeNotifier {
   bool get _gpuInFlight => _gpuSubmitted > _gpuDone;
 
   /// A drag frame is in flight on the zero-copy path (a settled frame in flight does not hold the detail render back: both show the same edit).
-  bool get _gpuDragInFlight => _gpuInFlight && _gpuMeta.values.any((m) => m.interactive);
+  bool get _gpuDragInFlight => _gpuInFlight && _gpuMeta.entries.any((e) => e.key > _gpuDone && e.value.interactive);
 
   void _maybeStartGpu(ui.Image first) {
     if (_gpu != null || _gpuStarting || _gpuDisabled || !GpuViewBackend.supported) return;
@@ -716,7 +739,7 @@ class EditorEngine extends ChangeNotifier {
       _disableGpu('no frame for 3 s'); // the loop stalled: take the readback path again
       return;
     }
-    if (g.boundSession != s.address) g.bindSession(s.address);
+    if (!g.bindOwner(s)) return;
     final seq = g.submit(params,
         longEdge: interactive ? rung.longEdge : finalLongEdge,
         flags: (interactive ? dappleFrameInteractive : 0) | dappleFrameAnalysis,
@@ -728,14 +751,20 @@ class EditorEngine extends ChangeNotifier {
     }
     if (!_gpuInFlight) _gpuSubmitMs = _clock.elapsedMilliseconds;
     _gpuSubmitted = seq;
-    _gpuMeta[seq] = (interactive: interactive, editUs: _editUs);
+    _gpuMeta[seq] = (gen: _gen, interactive: interactive, editUs: _editUs);
   }
 
   void _onGpuFrame(GpuFrameEvent e) {
     final g = _gpu;
     if (g == null || _closed) return;
+    final meta = _gpuMeta[e.seq];
+    if (meta == null || meta.gen != _gen) {
+      PerfProbe.log('gpu_frame_ignored', {'seq': e.seq, 'gen': _gen, 'owned': meta != null});
+      return;
+    }
     if (e.seq > _gpuDone) _gpuDone = e.seq;
-    final meta = _gpuMeta.remove(e.seq);
+    // Keep the current submission's identity for native re-presents on resize/resume.
+    // attach/detach clears it; a newer shown sequence retires older identities.
     _gpuMeta.removeWhere((k, _) => k < e.seq);
     if (_gpuSubmitMs != 0 && _gpuInFlight) _gpuSubmitMs = _clock.elapsedMilliseconds;
     switch (e.status) {
@@ -745,7 +774,7 @@ class EditorEngine extends ChangeNotifier {
         _gpuLive = true;
         _gpuW = e.width;
         _gpuH = e.height;
-        final interactive = meta?.interactive ?? false;
+        final interactive = meta.interactive;
         if (!interactive) _gpuSettledW = e.width;
         final an = g.takeAnalysis();
         if (an != null) {
@@ -774,7 +803,7 @@ class EditorEngine extends ChangeNotifier {
           }
         }
         if (kPerfProbe) {
-          final editUs = meta?.editUs ?? -1;
+          final editUs = meta.editUs;
           PerfProbe.log('frame', {
             'k': interactive ? 'g' : 'gf', // zero-copy frame
             'e2p': editUs > 0 ? (_clock.elapsedMicroseconds - editUs) / 1000.0 : -1,
@@ -854,27 +883,27 @@ class EditorEngine extends ChangeNotifier {
   bool _prefetching = false;
 
   void _schedulePrefetch() {
-    if (!live) return;
+    if (_closed || !live) return;
     _prefetchTimer?.cancel();
     final g = _gen;
     _prefetchTimer = Timer(prefetchIdle, () async {
-      if (g != _gen || _prefetching) return;
+      if (_closed || g != _gen || _prefetching) return;
       if (_drag > 0 || _interactiveNow || _busy || _dirty) {
         _schedulePrefetch();
         return;
       }
       _prefetching = true;
       try {
-        // 1. the half-resolution zoom session of this photo, so the first pinch-zoom finds it open (it was decoded from the RAW at the first zoom: 2.0-2.4 s
-        //    of the base picture stretched over the screen on a 26-61 MP photo); only where memory allows and nothing is in the way: the decode cannot be
-        //    interrupted once started, so the gate is checked before it and a finger down afterwards just leaves it open for the zoom.
-        final ph = photo;
-        if (ph != null && detailPrefetchAllowed()) await app.sessions.prefetchDetail(ph, () => g == _gen && !_interactiveNow && !_dirty);
-        // 2. the neighbours
+        bool stillWanted() => !_closed && g == _gen && _drag == 0 && !_interactiveNow && !_busy && !_dirty && _detailZoom <= detailMinZoom;
+        // Navigation targets first, in next/previous order. Recheck between decodes so editing,
+        // navigation or an explicit zoom takes priority over further idle work.
         final want = _lowRam ? _neighbors.take(1).toList() : _neighbors;
-        if (g == _gen && want.isNotEmpty && !want.every((n) => app.sessions.has(n.id))) {
-          await app.sessions.prefetch(want, () => g == _gen && _drag == 0);
+        if (stillWanted() && want.isNotEmpty && !want.every((n) => app.sessions.has(n.id))) {
+          await app.sessions.prefetch(want, stillWanted);
         }
+        // Optional detail warm-up follows both neighbors; user-requested detail remains independent.
+        final ph = photo;
+        if (stillWanted() && ph != null && detailPrefetchAllowed()) await app.sessions.prefetchDetail(ph, stillWanted);
       } finally {
         _prefetching = false;
       }

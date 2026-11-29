@@ -54,7 +54,7 @@ Future<void> tapKey(WidgetTester t, String k) async {
   // a short side pane scrolls the shape card and the portrait chips rather than shrinking their 56 dp tiles (U7)
   if (k.startsWith('kind-') || k.startsWith('face-') || k.startsWith('chip-') || k.startsWith('local-') || k.startsWith('act-') || k == 'items-button' || k == 'header-back') await t.ensureVisible(key(k));
   await t.tap(key(k));
-  await settle(t, 4);
+  await settle(t, 6); // A structural retarget begins post-frame, then runs for 350 ms.
 }
 
 /// Opens the area with a new [kind] through the shape card.

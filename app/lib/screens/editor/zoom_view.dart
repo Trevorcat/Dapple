@@ -1,15 +1,16 @@
 // Zoomable photo stage of the editor: pure display + motion. It owns no gesture recognizers; the
 // editor's single gesture arbiter (lib/editor/gesture_arbiter.dart) drives it through the
 // [ZoomController]: pinch / pan with momentum and hard edge clamping, double-tap fit <-> 2x about the
-// tap, and the browse-mode page drag with spring settle. Zoom range 1x-8x.
+// tap, and continuous neighboring pages with the editor's replaceable settle token. Zoom range 1x-8x.
 import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
+import 'package:flutter/rendering.dart';
 
-import '../../editor/springs.dart';
+import '../../editor/editor_motion.dart';
 import '../../services/perf_probe.dart';
 
 const double kZoomMax = 8;
@@ -27,6 +28,7 @@ class ZoomController extends ChangeNotifier {
   /// Size of the frame at fit zoom and of the viewport (0 until laid out).
   Size get frame => _view?._frame ?? Size.zero;
   Size get viewport => _view?._vp ?? Size.zero;
+  Rect get visibleViewport => _view?._visibleRect(scale) ?? (Offset.zero & viewport);
 
   void _set(double s, Offset o) {
     if (s == scale && o == offset) return;
@@ -70,12 +72,26 @@ class ZoomView extends StatefulWidget {
     this.padding = const EdgeInsets.all(12),
     this.shiftY,
     this.onViewport,
+    this.frameOverride,
+    this.layoutMotion,
+    this.viewportKey,
+    this.verticalReveal,
+    this.previous,
+    this.next,
   });
 
   final ZoomController controller;
 
   /// Width / height of the picture frame.
   final double aspect;
+  /// Animated frame bounds supplied by the editor; content draws with contain during a photo change.
+  final Size? frameOverride;
+  /// Coalesce viewport/detail work until the shared editor layout has settled.
+  final Animation<double>? layoutMotion;
+  /// Source identity, independent of callback closures and unchanged viewport geometry.
+  final Object? viewportKey;
+  final EdgeInsets? verticalReveal;
+  final Widget? previous, next;
 
   /// Builds the picture at its fitted (unzoomed) frame size.
   final Widget Function(BuildContext context, Size frame) builder;
@@ -101,25 +117,37 @@ class _ZoomViewState extends State<ZoomView> with TickerProviderStateMixin {
   Size _frame = Size.zero;
   Offset get _vc => Offset(_vp.width / 2, _vp.height / 2);
 
-  late final AnimationController _anim = AnimationController(vsync: this, duration: const Duration(milliseconds: 240));
+  late final AnimationController _anim = AnimationController(vsync: this);
   late final AnimationController _fling = AnimationController.unbounded(vsync: this);
-  late final SpringValue _page = SpringValue(this);
+  late final AnimationController _page = AnimationController.unbounded(vsync: this);
+  bool _preservePage = false;
+  int _pageGeneration = 0;
+  final GlobalKey _currentHitKey = GlobalKey();
 
   double _s0 = 1;
   Offset _t0 = Offset.zero, _f0 = Offset.zero;
   Timer? _vpTimer;
+  (Rect, double, Size)? _lastReport;
 
   @override
   void initState() {
     super.initState();
     zc._view = this;
     zc.addListener(_changed);
-    _page.addListener(_repaint);
+    widget.layoutMotion?.addStatusListener(_layoutStatus);
   }
 
   @override
   void didUpdateWidget(ZoomView old) {
     super.didUpdateWidget(old);
+    if (old.viewportKey != widget.viewportKey) {
+      _lastReport = null;
+      WidgetsBinding.instance.addPostFrameCallback((_) { if (mounted) _report(); });
+    }
+    if (old.layoutMotion != widget.layoutMotion) {
+      old.layoutMotion?.removeStatusListener(_layoutStatus);
+      widget.layoutMotion?.addStatusListener(_layoutStatus);
+    }
     if (old.controller != widget.controller) {
       old.controller._view = null;
       old.controller.removeListener(_changed);
@@ -132,6 +160,7 @@ class _ZoomViewState extends State<ZoomView> with TickerProviderStateMixin {
   void dispose() {
     if (zc._view == this) zc._view = null;
     zc.removeListener(_changed);
+    widget.layoutMotion?.removeStatusListener(_layoutStatus);
     _page.dispose();
     _vpTimer?.cancel();
     _anim.dispose();
@@ -139,22 +168,35 @@ class _ZoomViewState extends State<ZoomView> with TickerProviderStateMixin {
     super.dispose();
   }
 
-  void _repaint() {
-    if (mounted) setState(() {});
+  void _layoutStatus(AnimationStatus status) {
+    if (status == AnimationStatus.completed) WidgetsBinding.instance.addPostFrameCallback((_) { if (mounted) _report(); });
   }
 
+  bool get _layoutMoving => widget.layoutMotion?.status == AnimationStatus.forward || widget.layoutMotion?.status == AnimationStatus.reverse;
+  Duration get _motionDuration => EditorMotion.duration(MediaQuery.disableAnimationsOf(context) || MediaQuery.accessibleNavigationOf(context));
+
   void _changed() {
-    if (mounted) setState(() {});
     _scheduleReport();
   }
 
   // ------------------------------------------------------------ geometry
 
-  Offset _clampOffset(Offset t, double s) {
-    final mx = math.max(0.0, (_frame.width * s - _vp.width) / 2);
-    final my = math.max(0.0, (_frame.height * s - _vp.height) / 2);
-    return Offset(t.dx.clamp(-mx, mx), t.dy.clamp(-my, my));
+  Offset _clampOffset(Offset t, double s, {bool pinching = false}) {
+    // During the pinch keep the original finger space. On release the existing settle moves
+    // to the revealed viewport's legal edges, rather than shifting the focal point mid-gesture.
+    final visible = pinching ? Offset.zero & _vp : _visibleRect(s);
+    final left = _vc.dx - _frame.width * s / 2, right = _vc.dx + _frame.width * s / 2;
+    final top = _vc.dy - _frame.height * s / 2, bottom = _vc.dy + _frame.height * s / 2;
+    // If revelation temporarily exposes more than the scaled picture, keep its base-viewport
+    // travel rather than snapping it to the expanded clip's centre under the fingers.
+    final yUnderfilled = bottom - top < visible.height;
+    final baseTravelY = math.max(0.0, (_frame.height * s - _vp.height) / 2);
+    return Offset(t.dx.clamp(math.min(0.0, visible.right - right), math.max(0.0, visible.left - left)),
+      t.dy.clamp(yUnderfilled ? -baseTravelY : math.min(0.0, visible.bottom - bottom),
+        yUnderfilled ? baseTravelY : math.max(0.0, visible.top - top)));
   }
+
+  Rect _visibleRect(double scale) => _revealBounds(_vp, widget.verticalReveal, scale);
 
   void _stopMotion() {
     _anim.stop();
@@ -163,7 +205,11 @@ class _ZoomViewState extends State<ZoomView> with TickerProviderStateMixin {
 
   void _resetTo(bool animate) {
     _stopMotion();
-    _page.jumpTo(0);
+    if (!_preservePage) {
+      _pageGeneration++;
+      _page.stop();
+      _page.value = 0;
+    }
     if (animate) {
       _animateTo(1, Offset.zero);
     } else {
@@ -182,7 +228,9 @@ class _ZoomViewState extends State<ZoomView> with TickerProviderStateMixin {
       return;
     }
     _anim.value = 0; // before listening: resetting a finished run reports `dismissed`
-    final curve = CurvedAnimation(parent: _anim, curve: Curves.easeOutCubic);
+    _anim.duration = _motionDuration;
+    EditorMotion.mark('zoom', 'start');
+    final curve = CurvedAnimation(parent: _anim, curve: EditorMotion.curve);
     void tick() {
       final k = curve.value;
       zc._set(s0 + (s - s0) * k, Offset.lerp(o0, target, k)!);
@@ -193,6 +241,7 @@ class _ZoomViewState extends State<ZoomView> with TickerProviderStateMixin {
         _anim.removeStatusListener(done);
         curve.removeListener(tick);
         curve.dispose();
+        EditorMotion.mark('zoom', 'end');
         if (st == AnimationStatus.completed) _report();
       }
     }
@@ -209,7 +258,7 @@ class _ZoomViewState extends State<ZoomView> with TickerProviderStateMixin {
     _s0 = zc.scale;
     _t0 = zc.offset;
     _f0 = focal;
-    if (_page.value != 0) _page.animateTo(0, spring: SpringTier.medium.displacement);
+    if (_page.value != 0) _pageSettle(0);
   }
 
   void _scaleUpdate(Offset focal, double scale) {
@@ -217,13 +266,18 @@ class _ZoomViewState extends State<ZoomView> with TickerProviderStateMixin {
     // Keep the content point that was under the start focal point under the current focal point.
     final q = _vc + (_f0 - _vc - _t0) / _s0;
     final t = focal - _vc - (q - _vc) * s;
-    zc._set(s, _clampOffset(t, s));
+    zc._set(s, _clampOffset(t, s, pinching: widget.verticalReveal != null));
   }
 
   void _scaleEnd(Offset v) {
     final s = zc.scale;
     if (s < 1 || s > kZoomMax) {
       _animateTo(s.clamp(1.0, kZoomMax), zc.offset);
+      return;
+    }
+    final clamped = _clampOffset(zc.offset, s);
+    if (clamped != zc.offset) {
+      _animateTo(s, clamped);
       return;
     }
     if (zc.zoomed && v.distance > 120) {
@@ -290,27 +344,34 @@ class _ZoomViewState extends State<ZoomView> with TickerProviderStateMixin {
   // ------------------------------------------------------------ page drag (browse mode, fit zoom)
 
   void _pageDrag(double dx) {
-    _page.jumpTo(_page.value + dx);
+    _pageGeneration++;
+    _page.stop();
+    _page.value += dx;
   }
 
-  void _pageSettle(double vx) => _page.animateTo(0, spring: SpringTier.large.displacement, velocity: vx);
+  void _pageSettle(double vx) {
+    EditorMotion.mark('page', 'start');
+    _page.animateTo(0, duration: _motionDuration, curve: EditorMotion.curve).whenCompleteOrCancel(() => EditorMotion.mark('page', 'end'));
+  }
 
   void _pageEnd(double total, double vx, ValueChanged<int> onSwipe) {
     final w = math.max(1.0, _vp.width);
-    final commit = total.abs() > w * 0.35 || (vx.abs() > 600 && total.abs() > 24);
+    final dir = total < 0 ? 1 : -1;
+    final neighbor = dir > 0 ? widget.next : widget.previous;
+    final commit = neighbor != null && (total.abs() > w * 0.35 || (vx.abs() > 600 && total.abs() > 24));
     if (!commit) {
       _pageSettle(vx);
       return;
     }
-    final dir = total < 0 ? 1 : -1; // swiped left -> next
-    // Slide out, switch the photo, then slide the new one in from the other side.
-    _page.animateTo(-dir * w * 0.6, spring: SpringTier.medium.displacement, velocity: vx);
-    Future<void>.delayed(const Duration(milliseconds: 90), () {
-      if (!mounted) return;
-      onSwipe(dir);
-      _page.jumpTo(dir * w * 0.3);
-      _page.animateTo(0, spring: SpringTier.large.displacement);
-    });
+    final gen = ++_pageGeneration;
+    EditorMotion.mark('page', 'start');
+    _page.animateTo(-dir * w, duration: _motionDuration, curve: EditorMotion.curve).orCancel.then((_) {
+      if (!mounted || gen != _pageGeneration) return;
+      // The neighbor is exactly centered before it becomes the editable current photo.
+      _preservePage = true;
+      try { onSwipe(dir); } finally { _preservePage = false; }
+      _page.value = 0;
+    }, onError: (_) {}).whenComplete(() => EditorMotion.mark('page', 'end'));
   }
 
   // ------------------------------------------------------------ viewport report
@@ -323,11 +384,12 @@ class _ZoomViewState extends State<ZoomView> with TickerProviderStateMixin {
 
   void _report() {
     _vpTimer?.cancel();
+    if (_layoutMoving) return;
     final cb = widget.onViewport;
     if (cb == null || _frame.isEmpty) return;
     final s = zc.scale, c = _vc + zc.offset;
     final fr = Rect.fromCenter(center: c, width: _frame.width * s, height: _frame.height * s);
-    final vis = fr.intersect(Offset.zero & _vp);
+    final vis = fr.intersect(_visibleRect(s));
     if (vis.isEmpty) return;
     final n = Rect.fromLTRB(
       ((vis.left - fr.left) / fr.width).clamp(0.0, 1.0),
@@ -335,7 +397,10 @@ class _ZoomViewState extends State<ZoomView> with TickerProviderStateMixin {
       ((vis.right - fr.left) / fr.width).clamp(0.0, 1.0),
       ((vis.bottom - fr.top) / fr.height).clamp(0.0, 1.0),
     );
-    cb(n, math.max(1.0, s), _frame);
+    final report = (n, math.max(1.0, s), _frame);
+    if (_lastReport == report) return;
+    _lastReport = report;
+    cb(report.$1, report.$2, report.$3);
   }
 
   Widget _timed(BuildContext context, Size frame) {
@@ -359,7 +424,7 @@ class _ZoomViewState extends State<ZoomView> with TickerProviderStateMixin {
         h = inner.height;
         w = h * widget.aspect;
       }
-      final frame = (w > 0 && h > 0) ? Size(w, h) : Size.zero;
+      final frame = widget.frameOverride ?? ((w > 0 && h > 0) ? Size(w, h) : Size.zero);
       if (frame != _frame || vp != _vp) {
         _frame = frame;
         _vp = vp;
@@ -373,23 +438,24 @@ class _ZoomViewState extends State<ZoomView> with TickerProviderStateMixin {
         });
       }
       if (frame.isEmpty) return const SizedBox.shrink();
-      return ClipRect(
+      return _RevealViewport(controller: zc, reveal: widget.verticalReveal, hitKey: _currentHitKey,
         child: SizedBox.expand(
           child: ListenableBuilder(
-            listenable: widget.shiftY ?? const _NoListenable(),
-            builder: (context, _) {
+            listenable: Listenable.merge([widget.shiftY ?? const _NoListenable(), _page, zc]),
+            child: Stack(clipBehavior: Clip.none, children: [
+              if (widget.previous != null) Positioned(left: -vp.width, top: 0, width: vp.width, height: vp.height, child: IgnorePointer(child: Center(child: SizedBox(width: frame.width, height: frame.height, child: RepaintBoundary(child: widget.previous))))),
+              if (widget.next != null) Positioned(left: vp.width, top: 0, width: vp.width, height: vp.height, child: IgnorePointer(child: Center(child: SizedBox(width: frame.width, height: frame.height, child: RepaintBoundary(child: widget.next))))),
+              Positioned.fill(child: ListenableBuilder(listenable: zc,
+                child: Center(child: SizedBox(width: frame.width, height: frame.height, child: RepaintBoundary(child: _timed(context, frame)))),
+                builder: (context, child) => Transform(key: _currentHitKey, alignment: Alignment.center,
+                  transform: Matrix4.translationValues(zc.offset.dx, zc.offset.dy, 0) * Matrix4.diagonal3Values(zc.scale, zc.scale, 1), child: child))),
+            ]),
+            builder: (context, child) {
               final sy = widget.shiftY?.value ?? 0;
               return Transform(
                 alignment: Alignment.center,
-                transform: Matrix4.translationValues(zc.offset.dx + _page.value, zc.offset.dy + (zc.zoomed ? 0 : sy), 0) *
-                    Matrix4.diagonal3Values(zc.scale, zc.scale, 1),
-                child: Center(
-                  child: SizedBox(
-                    width: frame.width,
-                    height: frame.height,
-                    child: RepaintBoundary(child: _timed(context, frame)),
-                  ),
-                ),
+                transform: Matrix4.translationValues(_page.value, zc.zoomed ? 0 : sy, 0),
+                child: child,
               );
             },
           ),
@@ -405,4 +471,53 @@ class _NoListenable implements Listenable {
   void addListener(VoidCallback listener) {}
   @override
   void removeListener(VoidCallback listener) {}
+}
+
+Rect _revealBounds(Size size, EdgeInsets? reveal, double scale) {
+  final t = EditorMotion.curve.transform(((scale - 1) / .2).clamp(0.0, 1.0));
+  return Rect.fromLTRB(0, -(reveal?.top ?? 0) * t, size.width, size.height + (reveal?.bottom ?? 0) * t);
+}
+
+class _RevealViewport extends SingleChildRenderObjectWidget {
+  const _RevealViewport({required this.controller, required this.reveal, required this.hitKey, required super.child});
+  final ZoomController controller;
+  final EdgeInsets? reveal;
+  final GlobalKey hitKey;
+  @override RenderObject createRenderObject(BuildContext context) => _RenderRevealViewport(controller, reveal, hitKey);
+  @override void updateRenderObject(BuildContext context, _RenderRevealViewport renderObject) {
+    renderObject..controller = controller..reveal = reveal..hitKey = hitKey;
+  }
+}
+
+class _RenderRevealViewport extends RenderProxyBox {
+  _RenderRevealViewport(this._controller, this._reveal, this.hitKey);
+  ZoomController _controller;
+  EdgeInsets? _reveal;
+  GlobalKey hitKey;
+  set controller(ZoomController value) {
+    if (value == _controller) return;
+    if (attached) _controller.removeListener(_changed);
+    _controller = value;
+    if (attached) _controller.addListener(_changed);
+    _changed();
+  }
+  set reveal(EdgeInsets? value) { if (value != _reveal) { _reveal = value; _changed(); } }
+  void _changed() { markNeedsPaint(); markNeedsSemanticsUpdate(); }
+  Rect get bounds => _revealBounds(size, _reveal, _controller.scale);
+  @override void attach(PipelineOwner owner) { super.attach(owner); _controller.addListener(_changed); }
+  @override void detach() { _controller.removeListener(_changed); super.detach(); }
+  @override Rect get paintBounds => hasSize ? bounds : Rect.zero;
+  @override Rect? describeApproximatePaintClip(RenderObject child) => bounds;
+  @override void paint(PaintingContext context, Offset offset) => context.pushClipRect(needsCompositing, offset, bounds, super.paint, clipBehavior: Clip.hardEdge);
+  @override bool hitTest(BoxHitTestResult result, {required Offset position}) {
+    if (!bounds.contains(position)) return false;
+    if (hitTestChildren(result, position: position)) { result.add(BoxHitTestEntry(this, position)); return true; }
+    // A transformed local handle outside the base viewport still belongs to the current photo.
+    final target = hitKey.currentContext?.findRenderObject();
+    if (target is RenderBox && !size.contains(position)) {
+      return result.addWithPaintTransform(transform: target.getTransformTo(this), position: position,
+        hitTest: (result, at) => target.hitTest(result, position: at));
+    }
+    return false;
+  }
 }

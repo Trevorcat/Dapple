@@ -108,7 +108,7 @@ std::shared_ptr<const BakedLut> EngineSession::runHostTables(FrameJob& job, cons
   // an interactive frame that has to bake the colour lattice bakes the smaller one (section 57); a cached lattice at least that fine (a settled 65, a
   // 57 of an earlier session) is still found and reused, and a non-interactive frame asks for what it asked for
   if (const int cap = interactiveLatticeN(); job.request.interactive && cap > 0 && nReq > cap) nReq = cap;
-  const TableEnv env{job.point, job.src};
+  const TableEnv env{job.point, job.tables()};
   const bool move = job.params.toneStrength > 0.f;
   using session::Clock;
   auto put = [&](CacheSlot slot, const Hash128& key, const Hash128& family, int order, std::shared_ptr<void> payload, std::size_t bytes, Clock::time_point t0,

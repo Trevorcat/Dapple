@@ -21,10 +21,10 @@
 #include <sstream>
 #include <thread>
 
-#include "edit_params_fields.h"
+#include "src/params/edit_params_fields.h"
 #include "engine/exec/engine_session.h"
 #include "engine/graph/graph.h"
-#include "parallel.h"
+#include "src/support/parallel.h"
 
 namespace {
 

@@ -400,7 +400,9 @@ class _PadFaceState extends State<PadFace> {
 /// The vertical strength strip: bottom 0 (the category has no effect), the middle line 100 %, the top heavier. Absolute: the
 /// thumb is under the finger.
 class StrengthStrip extends StatefulWidget {
-  const StrengthStrip({super.key, required this.ctl, required this.cat, this.width = 40, this.source, this.label});
+  const StrengthStrip({super.key, required this.ctl, required this.cat, this.width = 40, this.source, this.label, this.axis = Axis.vertical, this.followFoldLayout = false});
+  final bool followFoldLayout;
+  final Axis axis;
   final EditorController ctl;
   final PadCat cat;
   final double width;
@@ -420,7 +422,8 @@ double stripFromLocal(double h, double y) => ((1 - y / h - 0.1) / 0.8).clamp(0.0
 double stripToLocal(double h, double a) => h * (1 - (0.1 + a * 0.8));
 
 class _StrengthStripState extends State<StrengthStrip> {
-  double _h = 1;
+  Size _size = Size.zero;
+  double _horizontal = 0;
   bool _begun = false;
 
   EditorController get ctl => widget.ctl;
@@ -428,7 +431,17 @@ class _StrengthStripState extends State<StrengthStrip> {
   PadSource get _src => widget.source ?? (_own ??= CatPadSource(ctl, widget.cat));
   PadSource? _own;
 
-  void _set(Offset p) => _src.strip(stripFromLocal(_h, p.dy));
+  void _set(Offset p) {
+    final x = p.dx / math.max(1, _size.width);
+    final y = 1 - p.dy / math.max(1, _size.height);
+    _src.strip(((x * _horizontal + y * (1 - _horizontal) - .1) / .8).clamp(0.0, 1.0));
+  }
+
+  @override
+  void didUpdateWidget(StrengthStrip oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.cat != widget.cat || oldWidget.ctl != widget.ctl) _own = null;
+  }
 
   void _nudge(double d) {
     _src.begin();
@@ -440,21 +453,25 @@ class _StrengthStripState extends State<StrengthStrip> {
   Widget build(BuildContext context) {
     final c = context.c;
     final src = _src;
+    _horizontal = widget.followFoldLayout ? FoldPadLayout.of(context) : (widget.axis == Axis.horizontal ? 1 : 0);
     final a = src.view.a;
     return Semantics(
       key: ValueKey('strip-${widget.source == null ? widget.cat.name : 'local'}'),
       slider: true,
       label: widget.label ?? '${widget.cat.label}强度',
+      hint: _horizontal > .5 ? '向右增加，向左减少' : '向上增加，向下减少',
       // the same words as the header readout (audit U1)
       value: '${src.percent(a).round()}%',
       increasedValue: '${src.percent(a + 0.05).round()}%',
       decreasedValue: '${src.percent(a - 0.05).round()}%',
       onIncrease: () => _nudge(0.05),
       onDecrease: () => _nudge(-0.05),
+      customSemanticsActions: {const CustomSemanticsAction(label: '重置强度'): () => _nudge(.5 - _src.view.a)},
       child: SizedBox(
-        width: widget.width,
+        width: widget.axis == Axis.vertical ? widget.width : null,
+        height: widget.axis == Axis.horizontal ? 48 : null,
         child: LayoutBuilder(builder: (context, cons) {
-          _h = math.max(1.0, cons.maxHeight);
+          _size = cons.biggest;
           return ClaimSurface(
             onDown: (p) {
               if (!src.enabled) return;
@@ -476,7 +493,7 @@ class _StrengthStripState extends State<StrengthStrip> {
                 child: RepaintBoundary(
                   child: ListenableBuilder(
                     listenable: src.changes,
-                    builder: (context, _) => CustomPaint(painter: _StripPainter(src.view.a, c.accent, c.text2)),
+                    builder: (context, _) => CustomPaint(painter: _StripPainter(src.view.a, c.accent, c.text2, _horizontal)),
                   ),
                 ),
               ),
@@ -489,27 +506,58 @@ class _StrengthStripState extends State<StrengthStrip> {
 }
 
 class _StripPainter extends CustomPainter {
-  const _StripPainter(this.a, this.accent, this.mid);
+  const _StripPainter(this.a, this.accent, this.mid, this.horizontal);
+  final double horizontal;
   final double a;
   final Color accent, mid;
 
   @override
   void paint(Canvas canvas, Size size) {
     final y = stripToLocal(size.height, a);
+    final x = size.width - stripToLocal(size.width, a);
     // the fill from the bottom up to the thumb
-    final fill = RRect.fromLTRBR(5, y, size.width - 5, size.height - 5, const Radius.circular(14));
-    if (fill.height > 0) canvas.drawRRect(fill, Paint()..color = accent.withValues(alpha: 0.22));
+    final filled = Rect.lerp(Rect.fromLTRB(5, y, size.width - 5, size.height - 5), Rect.fromLTRB(5, 5, x, size.height - 5), horizontal)!;
+    if (!filled.isEmpty) canvas.drawRRect(RRect.fromRectAndRadius(filled, const Radius.circular(14)), Paint()..color = accent.withValues(alpha: 0.22));
     // the 100 % line
     final my = size.height * 0.5;
-    canvas.drawLine(Offset(10, my), Offset(size.width - 10, my), Paint()..color = mid.withValues(alpha: 0.5)..strokeWidth = 1);
-    final p = Offset(size.width / 2, y);
+    canvas.drawLine(Offset.lerp(Offset(10, my), Offset(size.width / 2, 10), horizontal)!, Offset.lerp(Offset(size.width - 10, my), Offset(size.width / 2, size.height - 10), horizontal)!, Paint()..color = mid.withValues(alpha: 0.5)..strokeWidth = 1);
+    final p = Offset.lerp(Offset(size.width / 2, y), Offset(x, size.height / 2), horizontal)!;
     canvas.drawCircle(p + const Offset(0, 2), 15, Paint()..color = const Color(0x33000000)..maskFilter = const MaskFilter.blur(BlurStyle.normal, 3));
     canvas.drawCircle(p, 15, Paint()..color = Colors.white);
     canvas.drawCircle(p, 15, Paint()..style = PaintingStyle.stroke..strokeWidth = 1..color = const Color(0x40000000));
   }
 
   @override
-  bool shouldRepaint(_StripPainter o) => o.a != a || o.accent != accent || o.mid != mid;
+  bool shouldRepaint(_StripPainter o) => o.a != a || o.accent != accent || o.mid != mid || o.horizontal != horizontal;
+}
+
+/// A stable subtree while the fold's vertical strip becomes a horizontal one.
+class FoldPadLayout extends InheritedWidget {
+  const FoldPadLayout({super.key, required this.horizontal, this.padRect, this.stripRect, required super.child});
+  final double horizontal;
+  final Rect? padRect, stripRect;
+  static double of(BuildContext context) => context.dependOnInheritedWidgetOfExactType<FoldPadLayout>()?.horizontal ?? 0;
+  @override bool updateShouldNotify(FoldPadLayout oldWidget) => horizontal != oldWidget.horizontal || padRect != oldWidget.padRect || stripRect != oldWidget.stripRect;
+}
+
+class AdaptivePadRow extends StatelessWidget {
+  const AdaptivePadRow({super.key, required this.strip, required this.pad});
+  final Widget strip, pad;
+  @override Widget build(BuildContext context) {
+    final t = FoldPadLayout.of(context);
+    final bounds = context.dependOnInheritedWidgetOfExactType<FoldPadLayout>();
+    return LayoutBuilder(builder: (context, cons) {
+      final w = cons.maxWidth, h = cons.maxHeight;
+      final verticalStrip = Rect.fromLTWH(0, 0, 40, h);
+      final verticalPad = Rect.fromLTWH(40 + Sp.m, 0, math.max(0, w - 40 - Sp.m), h);
+      final horizontalStrip = Rect.fromLTWH(0, 0, w, 48);
+      final horizontalPad = Rect.fromLTWH(0, 48 + Sp.m, w, math.max(0, math.min(w, h - 48 - Sp.m)));
+      return Stack(children: [
+        Positioned.fromRect(rect: bounds?.stripRect ?? Rect.lerp(verticalStrip, horizontalStrip, t)!, child: strip),
+        Positioned.fromRect(rect: bounds?.padRect ?? Rect.lerp(verticalPad, horizontalPad, t)!, child: pad),
+      ]);
+    });
+  }
 }
 
 /// A colour look on the pad: a small round thumbnail of the photo with that look on its current base (the engine's rendering), over

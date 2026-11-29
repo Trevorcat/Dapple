@@ -36,6 +36,12 @@ struct AutoResult {
   std::vector<std::string> notes;  // human readable reasons
 };
 
+constexpr int kAutoAnalysisEdge=512;
+// The two views must each be direct reductions of the same canonical source;
+// never derive the 256px proxy from the 512px analysis view.
+AutoResult computeAutoAdjustViews(const SourceImage& analysis,const SourceImage& proxy,
+                                 const CameraProfile&,const AutoOptions& options={});
+
 // Deterministic per-photo correction (no ML). Runs on a downscaled image.
 AutoResult computeAutoAdjust(const SourceImage& image, const CameraProfile& camera,
                              const AutoOptions& options = {});

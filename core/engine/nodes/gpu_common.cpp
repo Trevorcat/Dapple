@@ -1,7 +1,7 @@
 // Recorder helpers shared by the GPU node implementations: pipelines, working images, separable filters (box / weight
 // table / minimum, O(1) running-sum box), area downscale, radii of the spatial stages. Ported from phase-1 frame.cpp.
 #include "engine/nodes/gpu_common.h"
-#include "local_eval.h"
+#include "src/adjustments/local/local_eval.h"
 
 #include <algorithm>
 #include <cmath>
@@ -90,7 +90,7 @@ H GpuRecorder::tr(Format f, int w, int h) {
   return g.transient(f, std::uint32_t(w), std::uint32_t(h), aw, ah);
 }
 
-H GpuRecorder::sep(int kind, H in, int w, int h, int dir, int op, const std::array<int, 4>& rad, Format outFmt) {
+H GpuRecorder::sep(int kind, H in, int w, int h, int dir, int op, const std::array<int, 4>& rad, Format outFmt, int boundary, int luma) {
   int rmax = 0;
   for (int c = 0; c < 4; ++c) rmax = std::max(rmax, std::min(rad[c], 64));
 
@@ -99,7 +99,7 @@ H GpuRecorder::sep(int kind, H in, int w, int h, int dir, int op, const std::arr
   // 24 on discrete GPUs, where the direct sum is as fast up to about that radius (gpu_engine_tests bench-box, RTX 4060 Ti)
   const int envMin = scanMinRadius();
   const int scanMin = boxScanMin >= 0 ? boxScanMin : envMin >= 0 ? envMin : (dev.caps().unifiedMemory ? 12 : 24);
-  if (op == 0 && scanMin > 0 && (kind == 0 || kind == 3) && std::min(rad[0], 64) >= scanMin && !(kind == 0 && dir == 1) && outFmt == kR32) {
+  if (boundary == 0 && luma == 0 && op == 0 && scanMin > 0 && (kind == 0 || kind == 3) && std::min(rad[0], 64) >= scanMin && !(kind == 0 && dir == 1) && outFmt == kR32) {
     const bool vert = dir == 1;
     const char* name = kind == 0 ? "bx_d2y" : vert ? "bx_y_v" : "bx_y";
     const hal::PipelineH p = pl(name, {});
@@ -127,7 +127,7 @@ H GpuRecorder::sep(int kind, H in, int w, int h, int dir, int op, const std::arr
   const int lx = (small || bigV) ? 16 : std::min(64, this->rwg / 4), ly = (small || bigV) ? this->ly : 4;
   const int outsAlong = bigV ? 64 : lx;  // outputs along the axis per group
   const int perp = ly;                  // lines per group
-  const hal::PipelineH p = pl(names[variant][kind], {{0, dir}, {1, lx}, {2, ly}, {3, op}});
+  const hal::PipelineH p = pl(names[variant][kind], {{0, dir}, {1, lx}, {2, ly}, {3, op}, {4, boundary}, {5, luma}});
   if (!p) return -1;
   const H out = tr(outFmt, w, h);
   SepU u{};
@@ -173,7 +173,7 @@ H GpuRecorder::down(H D, int f, int mode, H dst, const WRect& win, int offX, int
 
 }  // namespace dapple::engine::gpu
 
-#include "warp_field.h"
+#include "src/adjustments/warp/warp_field.h"
 namespace dapple::engine::gpu {
 void warpUniform(const point::Warp& w, const SourceBind& s, WarpU& u) {
   const warp::Field& f = *w.field;

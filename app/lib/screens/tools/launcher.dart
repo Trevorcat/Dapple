@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
 import '../../services/live_bridge.dart';
+import '../../theme/tokens.dart';
+import '../../widgets/icons.dart';
 import '../../services/tool_models.dart';
 import '../../state/app_state.dart';
 import 'live_tool_page.dart';
@@ -36,5 +38,45 @@ void reopenToolForJob(AppState app, ToolJob job) {
     nav.push<void>(MaterialPageRoute(fullscreenDialog: true, builder: (_) => MergeToolPage(app: app, draft: job.draft!)));
   } else if (job.live != null) {
     nav.push<void>(MaterialPageRoute(fullscreenDialog: true, builder: (_) => LiveToolPage(app: app, video: job.live!.video)));
+  }
+}
+
+class ComposeSheet extends StatelessWidget {
+  const ComposeSheet({super.key, required this.count, required this.onPick});
+  final int count;
+  final ValueChanged<String> onPick;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.c;
+    final bottom = MediaQuery.paddingOf(context).bottom;
+    Widget row(String t, String sub, String id) => InkWell(
+          onTap: () => onPick(id),
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 56),
+            padding: const EdgeInsets.symmetric(horizontal: Sp.l, vertical: 8),
+            child: Row(children: [
+              Expanded(
+                child: Column(mainAxisSize: MainAxisSize.min, mainAxisAlignment: MainAxisAlignment.center, crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text(t, style: T.body17(c.text)),
+                  Text(sub, style: T.smallL(c.text2)),
+                ]),
+              ),
+              DIcon(DI.forward, size: 18, color: c.text2),
+            ]),
+          ),
+        );
+    return SingleChildScrollView(child: Padding(
+      padding: EdgeInsets.fromLTRB(0, 0, 0, bottom + Sp.s),
+      child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Padding(
+            padding: const EdgeInsets.symmetric(horizontal: Sp.l),
+            child: Text('合成 $count 张', style: T.body17(c.text, w: FontWeight.w500))),
+        const SizedBox(height: Sp.s),
+        row('HDR 合成', '包围曝光', 'hdr'),
+        row('全景拼接', '连续拍摄', 'pano'),
+        row('景深合成', '同一场景，不同对焦位置', 'focus'),
+      ]),
+    ));
   }
 }

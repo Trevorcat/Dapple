@@ -1,5 +1,5 @@
 // A slab phone held in landscape (a wide, low window, docs/design/foldables.md section 2): the column layout at the holding hand's short
-// edge, the photo whole on the other side, nothing over the photo but the corner buttons. Rule, geometry, then the real page at 805 x 351 and
+// edge, the photo whole on the other side, toolbar in a reserved band above the fit photo. Rule, geometry, then the real page at 805 x 351 and
 // 873 x 393 dp, both hands, light and dark, text scale 1.0 and 1.3, and the two screenshots.
 import 'dart:ui' as ui;
 
@@ -12,7 +12,7 @@ import 'package:dapple/theme/tokens.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-import 'editor_v2_test.dart' show dump, settle;
+import 'editor_v2_test.dart' show dump, settle, zoomOf;
 import 'local_ai_test.dart' show FakeLocalAi;
 import 'support/harness.dart';
 
@@ -109,7 +109,10 @@ void main() {
               final col = rectOf(t, 'fold-column');
               expect(hand == 2 ? col.center.dx > size.width / 2 : col.center.dx < size.width / 2, isTrue, reason: 'the column is at the holding hand\'s edge');
               final photo = rectOf(t, 'zoom-stage');
-              expect(photo.contains(rectOf(t, 'toolbar-back').center), isTrue);
+              final fit = Rect.fromCenter(center: photo.center, width: zoomOf(t).frame.width, height: zoomOf(t).frame.height);
+              final back = rectOf(t, 'toolbar-back');
+              expect(back.overlaps(fit), isFalse, reason: 'the actual fitted photo is unobstructed');
+              expect(back.bottom + 8, lessThanOrEqualTo(fit.top), reason: 'fit reserves the toolbar band');
               for (final g in ['light', 'color', 'style', 'effects', 'local']) {
                 await t.ensureVisible(k('fold-cat-$g'));
                 await t.tap(k('fold-cat-$g'));

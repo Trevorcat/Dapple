@@ -10,7 +10,8 @@ namespace {
 const char* const kAll[] = {"point",     "sep_d2y",  "sep_d2y_v", "sep_d2y_s", "sep_c2y", "sep_c2y_v", "sep_c2y_s", "sep_c",  "sep_c_s",
                             "sep_y",     "sep_y_v",  "sep_y_s",   "down",      "nr_luma", "nr_chroma", "dehaze_apply", "reduce", "gf_ab",
                             "detail",    "resize",   "convert",   "bx_d2y",    "bx_y",    "bx_y_v", "point_local", "local_detail", "local_film_in",
-                            "local_heal", "local_rt_down", "local_retouch"};
+                            "local_heal", "local_rt_down", "local_retouch", "source_orient", "source_luma", "source_floor", "source_box_h", "source_box_v",
+                            "convert_f32", "hdr_merge", "hdr_scalar", "pano_merge", "pano_scalar", "registration_ecc", "merge_color", "merge_scalar", "source_crop"};
 }  // namespace
 
 const GpuImpl* noGpu() { return nullptr; }

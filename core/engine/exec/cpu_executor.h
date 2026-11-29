@@ -18,8 +18,8 @@
 #include "engine/nodes/frame_blocks.h"
 #include "engine/nodes/point/cpu.h"
 #include "engine/plan/plan.h"
-#include "local_eval.h"
-#include "spatial.h"
+#include "src/adjustments/local/local_eval.h"
+#include "src/image/spatial.h"
 
 namespace dapple::engine {
 

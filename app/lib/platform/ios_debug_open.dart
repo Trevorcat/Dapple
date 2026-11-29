@@ -103,7 +103,7 @@ class IosDebugOpen {
             final docs = (await getApplicationDocumentsDirectory()).path;
             final sample = File('$docs/Photos/sample.jpg').existsSync() ? 'sample.jpg' : 'DAPPLE_sample_01.jpg';
             final ses = await DappleSession.open('$docs/Photos/$sample', longEdge: 2048);
-            b.bindSession(ses.address);
+            b.bindOwner(ses);
             for (var i = 0; i < 6; i++) {
               b.submit({'look': 'std', 'lookStrength': 100, 'toneStrength': 60, 'exposure': -30.0 + i * 12}, longEdge: 1080, flags: 0);
               await Future<void>.delayed(const Duration(milliseconds: 400));

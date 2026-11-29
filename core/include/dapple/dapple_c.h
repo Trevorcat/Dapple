@@ -132,7 +132,7 @@ DAPPLE_API char* dapple_film_swatch_bands_json(void);
  * actually changes the render for this photo and film (a slide's film_print +1 does not; film_wb +-1 does nothing when the scene light equals
  * the stock's reference light or the scene illuminant is unknown). {"ok":false} without an active film or with a legacy
  * DAPPLE_FILM_MATCH_* mode. To preview a pad position render the 256 px proxy with params_json carrying the offsets
- * (film_shoot, film_print, film_black, film_latitude in -1..1, film_wb in -1..1): dapple_session_render with out_long_edge 256 (the match is cached
+ * (film_shoot, film_print, film_black, film_latitude in -1..1, film_wb in -1..1): dapple_session_render_frame with request.long_edge 256 (the match is cached
  * per key, the print exposure of a moved film_print costs a few proxy renders). Free with dapple_free_string. */
 DAPPLE_API char* dapple_session_film_pad_json(DappleSession* session, const char* params_json);
 
@@ -272,12 +272,6 @@ DAPPLE_API char* dapple_session_analyze_json(DappleSession* session);
 
 /* Same, for the photo rendered with `params_json` (EditParams JSON; NULL/"" = untouched). */
 DAPPLE_API char* dapple_session_analyze_params_json(DappleSession* session, const char* params_json);
-
-/* Renders with params (JSON, may be NULL/"" for defaults) and an optional
- * .cube LUT path (NULL/"" for none). out_long_edge > 0 limits output size.
- * Fills *out; release with dapple_free_image. */
-DAPPLE_API int32_t dapple_session_render(DappleSession* session, const char* params_json, const char* lut_path,
-                                         int32_t out_long_edge, DappleImage* out);
 
 /* ---- Interactive frames (slider dragging, zoom) ----------------------------------------------
  * One call = one frame: the image and the tonal analysis of the same render. Point-wise stages run

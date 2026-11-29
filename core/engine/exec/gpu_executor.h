@@ -81,6 +81,7 @@ class Core {
   void submitted(hal::FenceH f);
   std::size_t collect(bool all = false);
   std::size_t retiredCount();
+  std::size_t retiredImageCountForTest(std::uint64_t imageId);
 
  private:
   Core() = default;

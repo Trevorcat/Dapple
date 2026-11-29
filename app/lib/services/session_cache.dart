@@ -8,6 +8,7 @@ import '../models.dart';
 import '../native/dapple_session.dart';
 import '../state/app_state.dart';
 import 'library_prune.dart';
+import 'perf_probe.dart';
 
 typedef _Src = ({String path, bool temp});
 
@@ -22,7 +23,9 @@ class SessionCache {
 
   final Map<String, Future<DappleSession?>> _open = {};
   final Map<String, Future<_Src?>> _src = {};
-  final Map<String, String> _temp = {};
+  String? _mergedId;
+  DappleSession? _mergedSession;
+  DappleSession? residentMerged(String id) => _mergedId == id ? _mergedSession : null;
   final List<String> _lru = [];
 
   // zoom detail: one higher resolution session, for the photo being edited only
@@ -62,12 +65,36 @@ class SessionCache {
     }
     _lru.remove(ph.id);
     _lru.add(ph.id);
-    final f = _open.putIfAbsent(ph.id, () => _openNew(ph, background));
+    final f = _open.putIfAbsent(ph.id, () {
+      late final Future<DappleSession?> opening;
+      opening = _openNew(ph, background).catchError((Object error) {
+        if (identical(_open[ph.id], opening)) {
+          _open.remove(ph.id);
+          _failed.putIfAbsent(ph.id, () => classifySourceError(error));
+        }
+        return null;
+      });
+      return opening;
+    });
     while (_lru.length > _max) {
       final old = _lru.removeAt(0);
       unawaited(_close(old));
     }
     return f;
+  }
+
+  /// A native-resolution merge takes the full-size slot; proxy LRU entries
+  /// remain subject to the existing four-entry and memory-pressure limits.
+  void adoptMerged(String id, DappleSession session) {
+    final previous = _mergedId;
+    if (previous != null && previous != id) unawaited(_close(previous));
+    if (_open.containsKey(id) || _src.containsKey(id)) unawaited(_close(id));
+    _mergedId = id;
+    _mergedSession = session;
+    _open[id] = Future.value(session);
+    _lru.remove(id);
+    _lru.add(id);
+    while (_lru.length > _max) { unawaited(_close(_lru.first)); }
   }
 
   // ---- speculative open on pointer-down ----
@@ -79,7 +106,9 @@ class SessionCache {
     if (!available || ph.demo != null || !ph.isRaw || _open.containsKey(ph.id)) return;
     _warm.add(ph.id);
     _openDone.remove(ph.id);
-    unawaited(get(ph, speculative: true).then((_) {
+    final opening = get(ph, speculative: true);
+    unawaited(opening.then((_) {
+      if (!identical(_open[ph.id], opening)) return;
       _openDone.add(ph.id);
       if (_warm.contains(ph.id) && _abandoned.remove(ph.id)) {
         _warm.remove(ph.id);
@@ -125,17 +154,17 @@ class SessionCache {
   final Set<String> _openDone = {};
 
   /// Local readable path of the photo's source (copied out of MediaStore at most once).
-  Future<_Src?> _resolve(Photo ph) => _src.putIfAbsent(ph.id, () async {
-        try {
-          final s = await _app.resolveSource(ph);
-          if (s.temp) _temp[ph.id] = s.path;
-          return s;
-        } catch (e) {
-          _src.remove(ph.id);
-          _failed[ph.id] = classifySourceError(e);
-          return null;
-        }
-      });
+  Future<_Src?> _resolve(Photo ph) => _src.putIfAbsent(ph.id, () {
+    late final Future<_Src?> opening;
+    opening = Future<_Src?>.sync(() => _app.resolveSource(ph)).catchError((Object error) {
+      if (identical(_src[ph.id], opening)) {
+        _src.remove(ph.id);
+        _failed[ph.id] = classifySourceError(error);
+      }
+      return null;
+    });
+    return opening;
+  });
 
   /// The camera's embedded JPEG of [ph] as an instant placeholder while the RAW decodes.
   Future<RenderedImage?> preview(Photo ph, {int longEdge = 1280}) async {
@@ -162,17 +191,25 @@ class SessionCache {
 
   Future<DappleSession?> _openNew(Photo ph, bool background) async {
     _failed.remove(ph.id);
+    final timing = kPerfProbe ? (Stopwatch()..start()) : null;
+    var phase = 'src_resolve';
     try {
       if (testOpener != null) return await testOpener!(ph);
       final src = await _resolve(ph);
+      PerfProbe.log(phase, {'photo': ph.id, 'background': background, 'ms': timing?.elapsedMilliseconds});
       if (src == null) throw '没有源文件';
+      phase = 'native_decode';
+      timing?.reset();
       final s = await DappleSession.open(src.path, full: false, longEdge: 2048, background: background);
+      PerfProbe.log(phase, {'photo': ph.id, 'background': background, 'ms': timing?.elapsedMilliseconds});
+      phase = 'refreshCorrection';
+      timing?.reset();
       await _app.refreshCorrection(ph, s); // a correction of an older algorithm is recomputed before the first render
+      PerfProbe.log(phase, {'photo': ph.id, 'background': background, 'ms': timing?.elapsedMilliseconds});
       return s;
     } catch (e) {
-      _open.remove(ph.id);
-      _failed.putIfAbsent(ph.id, () => classifySourceError(e)); // the source's own answer (set by _resolve) wins
-      return null;
+      PerfProbe.log('session_open_failed', {'photo': ph.id, 'background': background, 'phase': phase, 'ms': timing?.elapsedMilliseconds});
+      rethrow;
     }
   }
 
@@ -181,10 +218,20 @@ class SessionCache {
   /// photo closes the previous one. Null when unavailable.
   Future<DappleSession?> detail(Photo ph) {
     if (!available || ph.demo != null) return Future.value(null);
+    final merged = residentMerged(ph.id);
+    if (merged != null) return Future.value(merged);
     if (_detailId == ph.id && _detail != null) return _detail!;
     closeDetail();
     _detailId = ph.id;
-    return _detail = _openDetail(ph);
+    late final Future<DappleSession?> opening;
+    opening = _openDetail(ph).catchError((Object _) {
+      if (identical(_detail, opening)) {
+        _detail = null;
+        _detailId = null;
+      }
+      return null;
+    });
+    return _detail = opening;
   }
 
   /// Opens [ph]'s detail session ahead of the first zoom when the picture is too large for the 1:1 region path to serve a zoomed-in view
@@ -194,22 +241,21 @@ class SessionCache {
     if (!available || ph.demo != null || _detailId == ph.id) return;
     final fs = await fullSize(ph);
     if (fs == null || math.max(fs.w, fs.h) <= regionMaxPx || !stillWanted() || _detailId == ph.id) return;
-    await detail(ph);
+    final timing = kPerfProbe ? (Stopwatch()..start()) : null;
+    PerfProbe.log('prefetch_detail_start', {'photo': ph.id, 'background': true});
+    var ready = false;
+    try {
+      ready = await detail(ph) != null;
+    } finally {
+      PerfProbe.log('prefetch_detail_end', {'photo': ph.id, 'background': true, 'ms': timing?.elapsedMilliseconds, 'ok': ready});
+    }
   }
 
   Future<DappleSession?> _openDetail(Photo ph) async {
-    try {
-      if (testDetailOpener != null) return await testDetailOpener!(ph);
-      final src = await _resolve(ph);
-      if (src == null) throw '没有源文件';
-      return await DappleSession.open(src.path, full: false, longEdge: detailLongEdge, background: true);
-    } catch (_) {
-      if (_detailId == ph.id) {
-        _detail = null;
-        _detailId = null;
-      }
-      return null;
-    }
+    if (testDetailOpener != null) return testDetailOpener!(ph);
+    final src = await _resolve(ph);
+    if (src == null) throw '没有源文件';
+    return DappleSession.open(src.path, full: false, longEdge: detailLongEdge, background: true);
   }
 
   // ---- true-resolution region detail (RAW files with a mosaic path) ----
@@ -238,6 +284,7 @@ class SessionCache {
   /// A session whose source is [frac] (normalised rect of the picture) at 1:1, plus the normalised rect it really covers. Null when the region is larger
   /// than [regionMaxPx] (use [detail]), the file has no region path, or the open failed / was cancelled by a newer request.
   Future<({DappleSession session, ui.Rect rect})?> regionDetail(Photo ph, ui.Rect frac) async {
+    if (residentMerged(ph.id) != null) return null;
     if (!available || ph.demo != null || !DappleSession.hasRegions || _noRegion.contains(ph.id)) {
       debugPrint('dapple region: not offered (available $available, symbol ${DappleSession.hasRegions}, refused earlier ${_noRegion.contains(ph.id)})');
       return null;
@@ -269,7 +316,7 @@ class SessionCache {
   /// Background priority; skipped once a real region was asked for; the engine's tile loops wait while a finger is on a control (dapple_set_interaction).
   Future<void> primeRegion(Photo ph) async {
     if (!available || ph.demo != null || !ph.isRaw || !DappleSession.hasRegions || _noRegion.contains(ph.id) || _region != null) return;
-    if (_primedOnce) return;
+    if (_primedOnce || residentMerged(ph.id) != null) return;
     _primedOnce = true;
     final t = Stopwatch()..start();
     try {
@@ -318,18 +365,26 @@ class SessionCache {
 
   Future<void> _close(String id) async {
     if (id == _detailId || id == _regionId) closeDetail();
+    _lru.remove(id);
+    if (_mergedId == id) {
+      _mergedId = null;
+      _mergedSession = null;
+    }
     final f = _open.remove(id);
     _openDone.remove(id);
     _abandoned.remove(id);
     _warm.remove(id);
-    _src.remove(id);
-    final s = await f;
-    await s?.close();
-    final t = _temp.remove(id);
-    if (t != null) {
-      try {
-        await File(t).delete();
-      } catch (_) {}
+    final source = _src.remove(id);
+    try {
+      final s = await f;
+      await s?.close();
+    } finally {
+      final t = await source;
+      if (t != null && t.temp) {
+        try {
+          await File(t.path).delete();
+        } catch (_) {}
+      }
     }
   }
 
@@ -342,7 +397,7 @@ class SessionCache {
     _downTimer?.cancel();
     _downTimer = null;
     closeDetail();
-    final ids = _open.keys.where((id) => id != keep).toList();
+    final ids = {..._open.keys, ..._src.keys}.where((id) => id != keep).toList();
     _lru.removeWhere(ids.contains);
     await Future.wait(ids.map(_close));
   }
@@ -357,7 +412,7 @@ class SessionCache {
   void dispose() {
     _downTimer?.cancel();
     closeDetail();
-    for (final id in _open.keys.toList()) {
+    for (final id in {..._open.keys, ..._src.keys}) {
       unawaited(_close(id));
     }
   }

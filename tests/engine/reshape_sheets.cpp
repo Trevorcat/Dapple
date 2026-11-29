@@ -1,3 +1,4 @@
+#include "../capi_frame.h"
 // Evidence sheets of the portrait reshaping (docs/engine/pipeline-architecture.md section 45) through the C API. Not a regression test.
 //   dapple_reshape_sheets <outdir> [names...]        (run from the repository root)
 // Reads build/reshape/in/<name>/{photo.png, person.png, meta.json} (scripts/reshape/landmarks.py), writes into <outdir>:
@@ -25,8 +26,8 @@
 
 #include "dapple/dapple_c.h"
 #include "dapple/edit_params.h"
-#include "json_value.h"
-#include "warp_field.h"
+#include "src/support/json_value.h"
+#include "src/adjustments/warp/warp_field.h"
 
 namespace fs = std::filesystem;
 namespace {
@@ -39,7 +40,7 @@ struct Pic {
 Pic render(DappleSession* s, const std::string& params, int longEdge) {
   DappleImage im{};
   Pic p;
-  if (dapple_session_render(s, params.c_str(), "", longEdge, &im) != DAPPLE_OK) {
+  if (dappleTestFrame(s, params.c_str(), "", longEdge, &im) != DAPPLE_OK) {
     std::printf("  render failed: %s\n", dapple_last_error());
     return p;
   }

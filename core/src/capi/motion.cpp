@@ -1,7 +1,7 @@
 #include "session.h"
 #include "dapple/merge.h"
 #include "dapple/motion_photo.h"
-#include "../json_lite.h"
+#include "../support/json_lite.h"
 
 namespace {
 

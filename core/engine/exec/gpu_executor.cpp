@@ -14,6 +14,8 @@
 
 #include "engine/exec/big_core.h"
 #include "engine/exec/gpu_executor_internal.h"
+#include "engine/exec/device_source.h"
+#include "engine/nodes/merge/merge_gpu.h"
 
 namespace dapple::engine::gpu {
 
@@ -62,6 +64,7 @@ void Executor::release() {
 // Drops this executor's own device copies (the shared source goes when the last executor using it lets go); handed to the deferred destruction.
 void Executor::releaseLocked() {
   rs_.reset();
+  sourceLease_.reset();
   store_ = nullptr;
   film_.reset();
   if (epoch_ == ctx_->epoch()) {
@@ -106,6 +109,7 @@ void Executor::checkEpoch(const GpuRun& in) {
   in.cache.eraseIf([](const ResultCache::Entry& x) { return isDeviceSlot(x.slot); });
   film_.reset();
   rs_.reset();
+  sourceLease_.reset();
   store_ = nullptr;
   tileRb_[0] = tileRb_[1] = hal::BufferH{};  // the lost device's
   epoch_ = e;
@@ -130,7 +134,8 @@ bool Executor::failRecord(const GpuRecorder& rec, const std::string& err) {
 std::uint64_t Executor::residentLimit() { return std::min<std::uint64_t>(std::uint64_t(double(dev().caps().deviceLocalBytes) * 0.35), 1536ull << 20); }
 bool Executor::canResident(int w, int h) {
   const auto& c = dev().caps();
-  return w > 0 && h > 0 && std::uint32_t(w) <= c.maxImage2D && std::uint32_t(h) <= c.maxImage2D && std::uint64_t(w) * h * 8 <= residentLimit();
+  const std::uint64_t bytes = sourceLease_ && w == W_ && h == H_ ? sourceLease_->image.bytes : std::uint64_t(std::max(0, w)) * std::max(0, h) * 8;
+  return w > 0 && h > 0 && std::uint32_t(w) <= c.maxImage2D && std::uint32_t(h) <= c.maxImage2D && bytes <= residentLimit();
 }
 
 hal::Status Executor::submit(GpuGraph& g, hal::CommandList& cl, hal::FenceH* fence, std::string& err) {
@@ -191,6 +196,7 @@ Status Executor::run(const GpuRun& in, GpuOut& out) {
     s = Status::Cancelled;
   } else {
     bindSource(in.store);
+    if (ctx_->epoch() != epoch_) { checkEpoch(in); bindSource(in.store); }
     s = in.plan.mode == ExecMode::TiledExport ? runTiled(in, out) : runWhole(in, out);
     if (s != Status::Ok && s != Status::Cancelled && failure_ == GpuFailure::None) failure_ = GpuFailure::Transient, reason_ = GpuReason::DeviceError;
   }
@@ -410,6 +416,10 @@ Status Executor::runWhole(const GpuRun& in, GpuOut& out) {
     auto* px = static_cast<std::uint8_t*>(std::malloc(bytes));
     if (!px) return fail(GpuReason::OutOfMemory, "out of memory"), Status::OutOfMemory;
     std::memcpy(px, core().slot(slot).readback.mapped, bytes);
+    if (sourceLease_ && sourceLease_->transfers) {
+      ++sourceLease_->transfers->finalReadbacks;
+      sourceLease_->transfers->finalReadbackBytes += bytes;
+    }
     copyMs = msSince(t1);
     out.rgba = px;
   }
@@ -465,7 +475,6 @@ Status Executor::runTiled(const GpuRun& in, GpuOut& out) {
   const hal::DeviceCaps& caps = ctx_->caps();
   if (!in.target.sink) return fail(GpuReason::NoSink, "no tile sink"), Status::Unsupported;
   const int rw = P.geo.srcW, rh = P.geo.srcH;
-  const resize::Block rb = resize::resolve(W_, H_, rw, rh);
   const bool down = rw < W_ || rh < H_;
   const int halo = in.plan.maxHalo(), tile = in.plan.grid.tile;
   if (tile + 2 * halo > int(caps.maxImage2D)) return fail(GpuReason::FrameTooLarge, "device image limit too small for the plan's tiles"), Status::Unsupported;
@@ -496,7 +505,7 @@ Status Executor::runTiled(const GpuRun& in, GpuOut& out) {
     filmnode::planOf(fres);
   }
   // the source: resident (small enough) or streamed per tile; a streamed film export reads it in bands: the tiles' windows (the low planes come from the source's level-2 reduction, no rows are read for them)
-  const bool resident = !in.forceStream && canResident(W_, H_) && canResident(rw, rh) && (filmFrame || std::uint64_t(W_) * H_ <= 40000000ull);
+  const bool resident = !in.forceStream && (!store_->supportsDeviceWindows() || sourceLease_) && canResident(W_, H_) && canResident(rw, rh) && (filmFrame || std::uint64_t(W_) * H_ <= 40000000ull);
 
   Turn turn(*this, in);
   if (!turnOk()) return failed(Status::Internal);
@@ -628,18 +637,35 @@ Status Executor::runTiled(const GpuRun& in, GpuOut& out) {
     SrcWin win;  // what the store is asked for (the Lanczos support of fp when the source is resized)
     const float* base = nullptr;
     std::size_t pitch = 0;
+    std::shared_ptr<const DeviceImageLease> device;
   };
+  std::shared_ptr<const DeviceImageLease> windowTarget;
   // the source rect of a rect of the picture: through the geometry (the plan's sourceOf; the Resize node, when there is one, scales the grid before it)
   auto srcRectOfPicture = [&](int x0, int y0, int x1, int y1) { return wrect(point::sourceWindow(P, Rect{x0, y0, x1, y1})); };
   auto readRect = [&](SrcRead& sr) -> bool {
     const WRect fp = sr.fp;
     sr.win = SrcWin{fp.x0, fp.y0, fp.x1, fp.y1};
     if (resident) return true;
-    if (down) sr.win = lanczosWindow(rb, fp);
+    if (down) {
+      const double sx=double(W_)/rw,sy=double(H_)/rh;
+      sr.win=SrcWin{std::max(0,int(std::floor(fp.x0*sx))),std::max(0,int(std::floor(fp.y0*sy))),
+                     std::min(W_,int(std::ceil(fp.x1*sx))),std::min(H_,int(std::ceil(fp.y1*sy)))};
+    }
     const auto ts = Clock::now();
-    sr.base = store_->window(sr.win.x0, sr.win.y0, sr.win.w(), sr.win.h(), sr.pitch);
+    if (store_->supportsDeviceWindows()) {
+      if (!windowTarget || windowTarget->width!=sr.win.w() || windowTarget->height!=sr.win.h() ||
+          windowTarget->context!=ctx_ || windowTarget->epoch!=epoch_) {
+        windowTarget.reset();
+        auto allocated=allocateDeviceImage(ctx_,sr.win.w(),sr.win.h(),hal::Format::RGBA32F,store_->sceneReferred(),store_->transfers());
+        if (!allocated) return fail(GpuReason::DeviceError,allocated.error().message);
+        windowTarget=std::move(*allocated);
+      }
+      auto image=store_->deviceWindowInto(sr.win.x0,sr.win.y0,sr.win.w(),sr.win.h(),windowTarget);
+      if (!image) return fail(GpuReason::DeviceError,image.error().message);
+      sr.device=std::move(*image);
+    } else sr.base=store_->window(sr.win.x0,sr.win.y0,sr.win.w(),sr.win.h(),sr.pitch);
     tSrc += msSince(ts);
-    return sr.base || fail(GpuReason::DeviceError, "source store cannot be read");
+    return sr.device || sr.base || fail(GpuReason::DeviceError,"source store cannot be read");
   };
   auto readSource = [&](const TileWin& tw, SrcRead& sr) -> bool {
     if (filmFrame)  // a film tile reads its work window grown by the film window and the mixtures' reach
@@ -658,7 +684,8 @@ Status Executor::runTiled(const GpuRun& in, GpuOut& out) {
     bool haveAcq = false;
     const WRect fp = sr.fp;
     const SrcWin win = sr.win;
-    if (!resident) {
+    if (!resident && sr.device) acquired=sr.device->image;
+    else if (!resident) {
       const hal::Status as = pool.acquire(hal::Format::RGBA16F, std::uint32_t(win.w()), std::uint32_t(win.h()), &acquired);
       if (as != hal::Status::Ok) return failStatus(as, "");
       haveAcq = true;
@@ -721,7 +748,8 @@ Status Executor::runTiled(const GpuRun& in, GpuOut& out) {
     } else {
       const H a = g.external(acquired);
       if (down) {
-        const H s2 = recordResize(rec, a, win, rb, fp);
+        merge::View source{a,win.w(),win.h(),acquired.fmt,win.x0,win.y0,W_,H_};
+        const H s2=merge::recordBox(rec,source,{fp.x0,fp.y0,fp.w(),fp.h()},rw,rh).handle;
         if (s2 < 0) ok = false;
         w.job.src.img = s2;
         w.job.src.ox = fp.x0;
@@ -883,6 +911,9 @@ Status Executor::runTiled(const GpuRun& in, GpuOut& out) {
   out.w = P.geo.outW;
   out.h = P.geo.outH;
   out.stats.wallMs = msSince(t0);
+  if(auto transfers=store_->transfers()){
+    ++transfers->finalReadbacks;transfers->finalReadbackBytes+=std::uint64_t(P.geo.outW)*P.geo.outH*4;
+  }
   out.stats.gpuMs = d.gpuAccumMs() - gpu0;
   out.stats.passes = passes;
   out.stats.barriers = barriers;

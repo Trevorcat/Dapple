@@ -2,11 +2,14 @@
 // info half and the work half), the column beside a portrait photo, and the category grid. Everything inside is the phone panel's own
 // pieces: the header (title, readout, 复位, 分项), the body (strength strip and pad, the film map, 分项, the complex editors, 裁切's chips and
 // ruler, 局部's cards), the chips. Nothing is forked.
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 
 import '../../editor/fold_layout.dart';
+import '../../editor/editor_motion.dart';
 import '../../editor/window_manager.dart' show Hand;
 import '../../model/params.dart';
 import '../../theme/tokens.dart';
@@ -34,24 +37,108 @@ class HistogramCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.c;
-    return Semantics(
-      label: '直方图',
-      image: true,
-      child: ListenableBuilder(
+    return ListenableBuilder(
         listenable: Listenable.merge([ctl.app.editTick, ctl.engine]),
         builder: (context, _) {
-          final a = ctl.analysis();
+          // A pending native analysis is not a uniform distribution. Keep this distinction
+          // local to drawing; classification continues to use its existing analysis API.
+          final hist = ctl.engine.live ? ctl.engine.analysis?.hist : ctl.analysis().hist;
           return DecoratedBox(
             key: const ValueKey('histogram'),
             decoration: BoxDecoration(color: c.bg, borderRadius: BorderRadius.circular(Rd.block)),
             child: ClipRRect(
               borderRadius: BorderRadius.circular(Rd.block),
-              child: CustomPaint(painter: _HistPainter(a.hist, c.histFill, c.sep), child: const SizedBox.expand()),
+              child: _HistogramPlot(hist: hist),
             ),
           );
         },
-      ),
     );
+  }
+}
+
+class _HistogramPlot extends StatefulWidget {
+  const _HistogramPlot({required this.hist});
+  final List<double>? hist;
+  @override State<_HistogramPlot> createState() => _HistogramPlotState();
+}
+
+class _HistogramPlotState extends State<_HistogramPlot> with SingleTickerProviderStateMixin {
+  late final AnimationController motion;
+  List<double> from = [], to = [];
+  Timer? pendingLabel;
+  bool showPending = false;
+  bool get reduced => (MediaQuery.maybeDisableAnimationsOf(context) ?? false) || (MediaQuery.maybeOf(context)?.accessibleNavigation ?? false);
+
+  static List<double> heights(List<double> values) {
+    final ceiling = histogramCeiling(values);
+    return values.map((value) => ceiling > 0 ? (value / ceiling).clamp(0.0, 1.0) : 0.0).toList();
+  }
+
+  List<double> get visible {
+    if (motion.value == 1) return to;
+    final t = EditorMotion.curve.transform(motion.value);
+    return List.generate(to.length, (i) {
+      final start = i < from.length ? from[i] : 0.0;
+      return start + (to[i] - start) * t;
+    });
+  }
+
+  @override void initState() {
+    super.initState();
+    motion = AnimationController(vsync: this, duration: EditorMotion.small, value: 1);
+    from = to = widget.hist == null ? [] : heights(widget.hist!);
+    _delayPendingLabel();
+  }
+
+  void _delayPendingLabel() {
+    pendingLabel?.cancel();
+    showPending = false;
+    if (widget.hist == null) {
+      pendingLabel = Timer(const Duration(milliseconds: 400), () {
+        if (mounted && widget.hist == null) setState(() => showPending = true);
+      });
+    }
+  }
+
+  @override void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (reduced) { motion.stop(); motion.value = 1; }
+  }
+
+  @override void didUpdateWidget(_HistogramPlot oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final values = widget.hist;
+    if ((oldWidget.hist == null) != (values == null)) _delayPendingLabel();
+    if (values == null) {
+      if (oldWidget.hist != null) {
+        from = to = visible;
+        motion.stop(); motion.value = 1;
+      }
+      return;
+    }
+    final next = heights(values);
+    if (listEquals(next, to)) return;
+    from = visible;
+    to = next;
+    if (from.isEmpty || reduced) {
+      from = to;
+      motion.stop(); motion.value = 1;
+    } else {
+      motion.forward(from: 0);
+    }
+  }
+
+  @override void dispose() { pendingLabel?.cancel(); motion.dispose(); super.dispose(); }
+
+  @override Widget build(BuildContext context) {
+    final c = context.c;
+    return Semantics(label: widget.hist == null ? '直方图，更新中' : '直方图', image: true,
+      child: Stack(fit: StackFit.expand, children: [
+        AnimatedBuilder(animation: motion, builder: (context, _) => CustomPaint(
+          painter: _HistPainter(visible, c.histFill, c.sep), child: const SizedBox.expand())),
+        if (showPending) Positioned(top: 4, right: 6, child: ExcludeSemantics(
+          child: Text('更新中', style: TextStyle(fontSize: 12, color: c.text2)))),
+      ]));
   }
 }
 
@@ -75,11 +162,10 @@ class _HistPainter extends CustomPainter {
     for (var i = 1; i < 4; i++) {
       canvas.drawLine(Offset(size.width * i / 4, 0), Offset(size.width * i / 4, size.height), g);
     }
-    final mx = histogramCeiling(hist);
-    if (mx <= 0 || hist.length < 2) return;
+    if (hist.length < 2 || !hist.any((height) => height > 0)) return;
     final area = Path()..moveTo(0, size.height);
     for (var i = 0; i < hist.length; i++) {
-      area.lineTo(i / (hist.length - 1) * size.width, size.height - math.min(1.0, hist[i] / mx) * size.height * 0.92);
+      area.lineTo(i / (hist.length - 1) * size.width, size.height - hist[i] * size.height * 0.92);
     }
     area
       ..lineTo(size.width, size.height)

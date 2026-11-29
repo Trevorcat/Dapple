@@ -1,0 +1,183 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#include "border.glsl"
+#include "hdr_mapping.glsl"
+#include "float_math.glsl"
+#include "hdr_gamma.glsl"
+#ifndef OUT_FMT
+#define OUT_FMT rgba32f
+#endif
+layout(local_size_x=16,local_size_y=16,local_size_x_id=16,local_size_y_id=17) in;
+layout(constant_id=0) const int MODE=0;
+layout(std140,binding=0) uniform Params {
+    ivec4 box;        // logical output x,y,w,h
+    ivec4 a; ivec4 b; // source origin and logical extent
+    ivec4 full;       // canvas w,h,stride or analysis factor,variant
+    ivec4 dst;        // physical destination x,y and optional guide dimensions
+    ivec4 backing;   // packed sum origin xy, ghost tile origin zw
+    vec4 param; vec4 extra;
+    vec4 m0; vec4 m1; vec4 m2;vec4 l0;vec4 l1;vec4 l2;
+} u;
+layout(binding=1) uniform sampler2D A;
+layout(binding=2) uniform sampler2D B;
+layout(binding=3) uniform sampler2D C;
+layout(binding=4) uniform sampler2D D;
+layout(binding=5,OUT_FMT) uniform writeonly image2D O;
+vec4 pixA(ivec2 q){return texelFetch(A,clamp(q-u.a.xy,ivec2(0),u.a.zw-1),0);}
+vec4 pixB(ivec2 q){return texelFetch(B,clamp(q-u.b.xy,ivec2(0),u.b.zw-1),0);}
+float luma(vec3 c){
+    precise float g=c.g*.7118741;
+    if(u.extra.y!=0.)return fpMultiplyAdd(c.b,.0000857,fpMultiplyAdd(c.r,.2880402,g));
+    precise float r=c.r*.2880402;
+    precise float b=c.b*.0000857;
+    precise float rg=r+g;
+    precise float y=rg+b;
+    return y;
+}
+float peak(vec3 c){return max(c.r,max(c.g,c.b));}
+float ramp(float lo,float hi,float x){float t=clamp((x-lo)/(hi-lo),0.,1.);return t*t*(3.-2.*t);}
+ivec2 clampCanvas(ivec2 q){return clamp(q,ivec2(0),u.full.xy-1);}
+ivec2 reflected(ivec2 q){return ivec2(reflect101(q.x,u.full.x),reflect101(q.y,u.full.y));}
+float mertensGray(ivec2 q){
+    vec3 c=pixA(reflected(q)).rgb;
+    precise float red=c.r*.299;
+    if(u.extra.x!=0.)return fpMultiplyAdd(c.b,.114,fpMultiplyAdd(c.g,.587,red));
+    precise float green=c.g*.587;
+    precise float blue=c.b*.114;
+    precise float rg=red+green;
+    precise float gray=rg+blue;
+    return gray;
+}
+float coverage(ivec2 p){
+    vec2 t32=hdrProject64(p,u.m0,u.m1,u.m2,u.l0,u.l1,u.l2);ivec2 lo=ivec2(floor(t32));vec2 t=t32-vec2(lo);
+    if(all(greaterThanEqual(lo,ivec2(0)))&&all(lessThan(lo+1,u.full.xy)))return 255.;
+    float sum=0.;
+    for(int y=0;y<2;++y)for(int x=0;x<2;++x){ivec2 a=lo+ivec2(x,y);
+        if(all(equal(a,clampCanvas(a))))sum+=(x==0?1.-t.x:t.x)*(y==0?1.-t.y:t.y);}
+    // OpenCV's CV_8U remap converts the fixed-point sum with a rounding delta.
+    return floor(sum*255.+.5);
+}
+float interpolatedGhost(ivec2 q){
+    vec2 f=(vec2(q)+.5)/float(u.full.z)-.5;
+    ivec2 lo=clamp(ivec2(floor(f)),ivec2(0),u.dst.zw-1),hi=min(lo+1,u.dst.zw-1);
+    vec2 t=clamp(f-vec2(lo),vec2(0),vec2(1));
+    float a=texelFetch(C,lo-u.backing.zw,0).x*(1.-t.x)+texelFetch(C,ivec2(hi.x,lo.y)-u.backing.zw,0).x*t.x;
+    float b=texelFetch(C,ivec2(lo.x,hi.y)-u.backing.zw,0).x*(1.-t.x)+texelFetch(C,hi-u.backing.zw,0).x*t.x;
+    return a*(1.-t.y)+b*t.y;
+}
+vec3 upAt(ivec2 q){
+    const float k[5]=float[](1.,4.,6.,4.,1.);
+    vec3 sum=vec3(0);
+    for(int j=-2;j<=2;++j){
+        int y=reflect101(q.y+j,u.dst.w*2);if((y&1)!=0)continue;
+        precise vec3 row=vec3(0);
+        for(int i=-2;i<=2;++i){int x=reflect101(q.x+i,u.dst.z*2);if((x&1)==0)row+=pixB(ivec2(x/2,y/2)).rgb*k[i+2];}
+        sum+=(row*.125)*k[j+2];
+    }
+    return sum*.125;
+}
+// Rounded float is only an initial quotient estimate. Integer products select
+// precisely the CPU nearest-centre pixel even when dimensions exceed 4K.
+bool exceeds(uint q,uint den,uint hi,uint lo){
+    uint a,b;umulExtended(q,den,a,b);return a>hi||(a==hi&&b>lo);
+}
+int nearestCell(int x,int src,int dst){
+    uint hi,lo;umulExtended(2u*uint(x)+1u,uint(src),hi,lo);
+    uint den=2u*uint(dst),q=uint((float(x)+.5)*(float(src)/float(dst)));
+    while(exceeds(q,den,hi,lo))--q;
+    while(!exceeds(q+1u,den,hi,lo))++q;
+    return int(min(q,uint(src-1)));
+}
+void main(){
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);if(any(greaterThanEqual(p,u.box.zw)))return;
+    ivec2 q=p+u.box.xy;vec4 value=vec4(0);
+    if(MODE==0){ // nearest-center fit (CPU fitToBase fallback)
+        ivec2 cell=ivec2(nearestCell(q.x,u.dst.z,u.full.x),nearestCell(q.y,u.dst.w,u.full.y));value=pixA(cell);
+    }else if(MODE==1){ // nonnegative aligned RGB, eroded CV_8U coverage
+        float v=255.;
+        for(int y=-2;y<=2;++y)for(int x=-2;x<=2;++x){ivec2 n=q+ivec2(x,y);if(all(equal(n,clampCanvas(n))))v=min(v,pixB(n).x);}
+        value=vec4(max(vec3(0),pixA(q).rgb),float(v==255.));
+    }else if(MODE==2){ // registration: only scalar luma and mask ever cross the device
+        vec3 rgb=pixA(q).rgb;float y=luma(rgb);
+        // The sign encodes validity, including negative zero for clipped black.
+        // The host guide applies the same double exposure and std::pow as makeReg.
+        uint bits=floatBitsToUint(max(y,0.));
+        if(!(peak(rgb)<.9&&y>.003&&y<=u.param.x))bits|=0x80000000u;
+        value=vec4(uintBitsToFloat(bits));
+    }else if(MODE==3||MODE==4){
+        ivec2 sampleAt=q*u.full.z+u.full.z/2;vec4 f=pixA(sampleAt);float y=luma(f.rgb),v=0.;
+        if(MODE==3){value=vec4(peak(f.rgb)<.95?y:uintBitsToFloat(0x7fc00000u));}
+        else {vec3 b=pixB(sampleAt).rgb;float mb=peak(b),mf=peak(f.rgb),yb=luma(b);
+            bool valid=(u.full.w==0||f.a>0.)&&mb>=.02&&mb<=.85&&mf>=.02&&mf<=.85&&yb>=.004&&y>=.004;
+            value=vec4(valid?y/yb:uintBitsToFloat(0x7fc00000u));}
+    }else if(MODE==5){ // mean luma, max channel, AND of all validity samples
+        ivec2 start=q*u.full.z,end=min(start+u.full.z,u.full.xy);
+        float sum=0.,low=0.,mx=0.,valid=1.;
+        for(int y=start.y;y<end.y;++y)for(int x=start.x;x<end.x;++x){
+            vec4 c=pixA(ivec2(x,y));float l=luma(c.rgb);
+            precise float next=sum+l;low+=abs(sum)>=abs(l)?(sum-next)+l:(l-next)+sum;sum=next;
+            mx=max(mx,peak(c.rgb));if(u.full.w!=0)valid=min(valid,c.a);}
+        value=vec4(((sum+low)/float((end.x-start.x)*(end.y-start.y)))/u.param.x,mx,valid,0);
+    }else if(MODE==6){ // comparison on analysis grid
+        vec4 b=pixA(q),f=pixB(q);float k=u.param.x,iso=u.param.y;
+        if(f.z!=0.&&b.y<=.9&&f.y<=.9){
+            float gx=pixA(clampCanvas(q+ivec2(1,0))).r-pixA(clampCanvas(q-ivec2(1,0))).r;
+            float gy=pixA(clampCanvas(q+ivec2(0,1))).r-pixA(clampCanvas(q-ivec2(0,1))).r;
+            float scale=1./float(u.full.z*u.full.z);
+            float vb=.00002*iso*(.001+b.r)*scale,vf=.00002*iso*(.001+f.r*k)*scale/(k*k);
+            float tol=u.param.z*sqrt(vb+vf)+u.param.w*.5*(b.r+f.r)+u.extra.x*.5*sqrt(gx*gx+gy*gy)+.0001;
+            value=vec4(ramp(.9,1.4,abs(f.r-b.r)/tol));}
+    }else if(MODE==7||MODE==8||MODE==9||MODE==10){
+        bool horizontal=MODE==7||MODE==9;bool dilation=MODE==7||MODE==8;
+        int r=dilation?u.full.w:1;float v=0.;
+        for(int d=-r;d<=r;++d){float n=pixA(clampCanvas(q+(horizontal?ivec2(d,0):ivec2(0,d)))).r;v=dilation?max(v,n):v+n;}
+        value=vec4(dilation?v:v*(1./3.));
+    }else if(MODE==11){
+        vec4 f=pixA(q),sum=texelFetch(D,q-u.backing.xy,0);float k=u.param.x,inv=1./k;
+        if((u.full.w&1)==0||f.a>0.){
+            float vm=max(0.,(f.r+f.g+f.b)*(1./3.));
+            float w=ramp(.95,.78,peak(f.rgb))*(k*k)/(.001+vm);
+            if((u.full.w&2)!=0)w*=1.-clamp(interpolatedGhost(q),0.,1.);
+            if(w>0.)sum+=vec4((w*f.rgb)*inv,w);
+        }
+        if((u.full.w&4)!=0)sum+=vec4((1e-6*f.rgb)*inv,1e-6);
+        value=sum;
+    }else if(MODE==12){
+        vec4 sum=pixA(q);value=vec4(sum.rgb*(sum.a>0.?1./sum.a:0.),1.);
+    }else if(MODE==13){
+        vec4 f=pixA(q);vec3 rgb=(u.full.w!=0&&f.a==0.)?pixB(q).rgb:f.rgb;
+        precise vec3 cvInput=255.*vec3(mertensEncode(rgb.r),mertensEncode(rgb.g),mertensEncode(rgb.b));
+        precise vec3 normalized=cvInput*(1./255.);
+        value=vec4(normalized,1.);
+    }else if(MODE==14){
+        vec3 c=pixA(q).rgb;
+        precise float mean=((c.r+c.g)+c.b)*(1./3.);
+        precise vec3 d=c-mean;
+        precise vec3 squared=d*d;
+        precise float sumSquares=(squared.r+squared.g)+squared.b;
+        float sat=sqrt(sumSquares);
+        precise vec3 deviation=c-.5;
+        precise vec3 expo=-(deviation*deviation)*(1./.08);
+        vec3 e=exp(expo);
+        precise float contrast=abs(mertensGray(q+ivec2(0,-1))+mertensGray(q+ivec2(-1,0))-4.*mertensGray(q)+mertensGray(q+ivec2(1,0))+mertensGray(q+ivec2(0,1)));
+        precise float well=(e.r*e.g)*e.b;
+        precise float contrastSat=contrast*sat;
+        precise float product=contrastSat*well;
+        precise float w=product+1e-12;
+        value=u.full.w==0?vec4(0,0,0,texelFetch(D,q-u.backing.xy,0).a+w):vec4(c,w/texelFetch(D,q-u.backing.xy,0).a);
+    }else if(MODE==15){
+        vec4 src=pixA(q),sum=texelFetch(D,q-u.backing.xy,0);
+        vec3 lap=u.full.w!=0?src.rgb-pixB(q).rgb:src.rgb;
+        precise vec3 contribution=lap*src.a;value=vec4(sum.rgb+contribution,sum.a);
+    }else if(MODE==16){value=vec4(pixA(q).rgb+upAt(q),1.);
+    }else if(MODE==17){value=vec4(pow(max(vec3(0),pixA(q).rgb),vec3(2.2)),1.);
+    }else if(MODE==18){ // OpenCV INTER_AREA uses two linear taps when either axis expands
+        vec2 pos=vec2(q)*u.param.xy;ivec2 lo=ivec2(floor(pos));
+        vec2 t=vec2(q+1)-vec2(lo+1)/u.param.xy;t=max(t,vec2(0));t=fract(t);
+        ivec2 hi=min(lo+1,u.dst.zw-1);lo=min(lo,u.dst.zw-1);
+        value=mix(mix(pixA(lo),pixA(ivec2(hi.x,lo.y)),t.x),mix(pixA(ivec2(lo.x,hi.y)),pixA(hi),t.x),t.y);
+    }
+    if(MODE==19)value=vec4(coverage(q));
+    if(MODE==12||MODE==17)for(int c=0;c<3;++c)if(isnan(value[c])||isinf(value[c]))value[c]=0.;
+    imageStore(O,p+u.dst.xy,value);
+}

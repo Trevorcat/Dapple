@@ -155,7 +155,7 @@ void main() {
     await shot(tester, 'settings_phone');
     await tester.tap(find.byKey(const ValueKey('sw-auto')));
     await tester.pump(_t);
-    expect(app.settings.autoProcess, isFalse);
+    expect(app.settings.autoProcess, isTrue);
     await tester.tap(find.byKey(const ValueKey('sw-strip')));
     await tester.pump(_t);
     expect(app.settings.stripLocation, isFalse);

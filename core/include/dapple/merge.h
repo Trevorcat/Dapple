@@ -23,6 +23,7 @@
 #include "dapple/result.h"
 
 namespace dapple {
+namespace engine { class SourceStore; }
 
 // ---------------------------------------------------------------------------
 // Progress / cancellation
@@ -96,6 +97,33 @@ Result<HdrResult> mergeHdr(const std::vector<std::filesystem::path>& files, cons
 Result<HdrResult> mergeHdrImages(std::vector<SourceImage> frames, const HdrOptions& options = {},
                                  const MergeControl& control = {});
 
+// Extended depth of field. No exposure correction, geometry crop, or gamma-space RGB blending.
+struct FocusOptions {
+  int baseIndex = -1;  // -1 = middle input; its canvas and metadata are retained
+  bool align = true;
+  DecodeQuality quality = DecodeQuality::Full;
+  int longEdge = 0;
+};
+struct FocusFrameReport {
+  std::string path;
+  bool aligned = false;
+  double alignScore = 1, shiftPx = 0, validFraction = 1;
+};
+struct FocusReport {
+  int baseIndex = 0, framesUsed = 0, canvasWidth = 0, canvasHeight = 0;
+  double secLoad = 0, secAlign = 0, secMerge = 0, maxValue = 0;
+  std::vector<FocusFrameReport> frames;
+  std::vector<std::string> warnings;
+};
+struct FocusResult {
+  SourceImage image;
+  FocusReport report;
+};
+Result<FocusResult> mergeFocus(const std::vector<std::filesystem::path>& files, const FocusOptions& options = {},
+                              const MergeControl& control = {});
+Result<FocusResult> mergeFocusImages(std::vector<SourceImage> frames, const FocusOptions& options = {},
+                                    const MergeControl& control = {});
+
 // ---------------------------------------------------------------------------
 // Panorama
 // ---------------------------------------------------------------------------
@@ -117,7 +145,8 @@ struct PanoOptions {
 struct PanoFrameReport {
   std::string path;
   double focalPx = 0;          // estimated focal length in registration-scale pixels (same for all)
-  double yawDeg = 0, pitchDeg = 0, rollDeg = 0;  // rotation relative to frame 0 / base
+  // Rotation relative to the first retained input (usedIndices[0]), independent of projection base.
+  double yawDeg = 0, pitchDeg = 0, rollDeg = 0;
   int inliers = 0;             // inliers of the best match with another frame
 };
 
@@ -154,6 +183,9 @@ Result<void> writeLinearTiff16(const ImageF& image, const std::filesystem::path&
 // Linear DNG (LinearRaw, 16-bit, ProPhoto D50 as the "camera" space, BaselineExposure = log2(headroom)).
 // Opens in Lightroom/Camera Raw and in Dapple's own decoder.
 Result<void> writeLinearDng(const SourceImage& image, const std::filesystem::path& path, float headroom = 0.f);
+Result<void> writeLinearSource(engine::SourceStore&,const ShotMetadata&,const std::filesystem::path&,
+                               bool dng,float headroom=0,const MergeControl& control={},
+                               const std::function<Result<void>(int,const ImageF&)>& retainRows={});
 
 // ---------------------------------------------------------------------------
 // Sequence detection
@@ -175,7 +207,7 @@ struct FrameInfo {
 Result<FrameInfo> probeFrame(const std::filesystem::path& path);
 
 struct SequenceGroup {
-  enum class Kind { Bracket, Panorama } kind = Kind::Bracket;
+  enum class Kind { Bracket, Panorama, Burst } kind = Kind::Bracket;
   std::vector<int> indices;            // indices into the input list, capture order
   std::vector<std::string> paths;
   std::vector<double> evSteps;         // per frame, stops relative to the group's first frame

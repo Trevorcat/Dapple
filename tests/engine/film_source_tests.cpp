@@ -30,9 +30,9 @@
 #include "decoders/deband.h"
 #include "engine/nodes/film/film_nodes.h"
 #include "engine/nodes/point/point.h"
-#include "film_kernels.h"
-#include "film_skin.h"
-#include "local_eval.h"
+#include "src/film/film_kernels.h"
+#include "src/film/film_skin.h"
+#include "src/adjustments/local/local_eval.h"
 
 namespace fs = std::filesystem;
 using namespace dapple;

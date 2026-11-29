@@ -6,6 +6,34 @@ if(MSVC)
 else()
   target_compile_options(dapple_tests PRIVATE -Wall -Wextra -Wno-unused-parameter)
 endif()
+
+if(TARGET dapple_gpu)
+  if(TARGET dapple_opencv)
+    add_executable(dapple_focus_gpu_tests engine/gpu/focus_gpu_tests.cpp ${DAPPLE_CAPI_SOURCES} ${PROJECT_SOURCE_DIR}/core/src/film/film_swatch.cpp)
+    target_link_libraries(dapple_focus_gpu_tests PRIVATE dapple_gpu dapple_core dapple_opencv dapple_stb)
+    target_include_directories(dapple_focus_gpu_tests PRIVATE ${PROJECT_SOURCE_DIR}/core ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_SOURCE_DIR}/core/gpu/src ${PROJECT_SOURCE_DIR}/cli)
+    add_test(NAME focus.gpu_pipeline COMMAND dapple_focus_gpu_tests ${CMAKE_CURRENT_BINARY_DIR}/focus_gpu_artifacts)
+    set_tests_properties(focus.gpu_pipeline PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+    add_executable(dapple_merge_consumer_tests engine/gpu/merge_consumer_tests.cpp ${DAPPLE_CAPI_SOURCES} ${PROJECT_SOURCE_DIR}/core/src/film/film_swatch.cpp)
+    target_link_libraries(dapple_merge_consumer_tests PRIVATE dapple_gpu dapple_core dapple_opencv dapple_stb)
+    target_include_directories(dapple_merge_consumer_tests PRIVATE ${PROJECT_SOURCE_DIR}/core ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_SOURCE_DIR}/core/gpu/src ${PROJECT_SOURCE_DIR}/cli)
+    add_test(NAME merge.gpu_consumers COMMAND dapple_merge_consumer_tests ${CMAKE_CURRENT_BINARY_DIR}/merge_gpu_artifacts)
+    set_tests_properties(merge.gpu_consumers PROPERTIES TIMEOUT 1200 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+    add_executable(dapple_merge_ops_tests engine/gpu/merge_ops_tests.cpp)
+    target_link_libraries(dapple_merge_ops_tests PRIVATE dapple_gpu dapple_core dapple_opencv)
+    target_include_directories(dapple_merge_ops_tests PRIVATE ${PROJECT_SOURCE_DIR}/core ${PROJECT_SOURCE_DIR}/core/src)
+    add_test(NAME merge.gpu_operators COMMAND dapple_merge_ops_tests)
+    set_tests_properties(merge.gpu_operators PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+  endif()
+  add_executable(dapple_device_source_tests engine/gpu/device_source_tests.cpp ${DAPPLE_CAPI_SOURCES}
+                 ${PROJECT_SOURCE_DIR}/core/src/film/film_swatch.cpp)
+  target_link_libraries(dapple_device_source_tests PRIVATE dapple_gpu dapple_core dapple_stb)
+  target_include_directories(dapple_device_source_tests PRIVATE ${PROJECT_SOURCE_DIR}/core/include
+                             ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_SOURCE_DIR}/core ${PROJECT_SOURCE_DIR}/core/gpu/src ${PROJECT_SOURCE_DIR}/cli)
+  target_compile_definitions(dapple_device_source_tests PRIVATE DAPPLE_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+  add_test(NAME source.device_lease COMMAND dapple_device_source_tests)
+  set_tests_properties(source.device_lease PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+endif()
 add_test(NAME core_tests COMMAND dapple_tests)
 set_tests_properties(core_tests PROPERTIES TIMEOUT 300)
 
@@ -24,6 +52,18 @@ endif()
 add_test(NAME merge_tests COMMAND dapple_merge_tests WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 set_tests_properties(merge_tests PROPERTIES TIMEOUT 900)
 
+# Public C ABI only: the same synthetic focus checker also runs against Android's shared library.
+add_executable(dapple_focus_tests focus_capi_tests.cpp)
+target_link_libraries(dapple_focus_tests PRIVATE dapple dapple_stb)
+target_include_directories(dapple_focus_tests PRIVATE ${PROJECT_SOURCE_DIR}/core/include)
+add_test(NAME focus_capi COMMAND dapple_focus_tests "${CMAKE_CURRENT_BINARY_DIR}/focus_capi")
+set_tests_properties(focus_capi PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+
+add_executable(dapple_sony_ycc_tests sony_ycc_tests.cpp)
+target_link_libraries(dapple_sony_ycc_tests PRIVATE dapple_libraw)
+add_test(NAME sony_ycc COMMAND dapple_sony_ycc_tests)
+set_tests_properties(sony_ycc PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+
 # DNG opcode lists (GainMap / FixVignetteRadial / WarpRectilinear), default crop and orientation, on synthetic DNG fixtures.
 add_executable(dapple_dng_tests dng_opcode_tests.cpp)
 target_link_libraries(dapple_dng_tests PRIVATE dapple_core)
@@ -41,7 +81,7 @@ endforeach()
 # Spectral film engine tests (profiles, film pack, grey neutrality, baked-vs-direct dE2000, hooks).
 # The C API under test is compiled into the executable (not the dapple DLL): the registry and the thread pool are
 # process singletons, so linking both libdapple_core.a and the DLL would test two separate copies.
-add_executable(dapple_film_tests film_tests.cpp ${DAPPLE_CAPI_SOURCES} ${PROJECT_SOURCE_DIR}/core/src/film_swatch.cpp)
+add_executable(dapple_film_tests film_tests.cpp ${DAPPLE_CAPI_SOURCES} ${PROJECT_SOURCE_DIR}/core/src/film/film_swatch.cpp)
 target_link_libraries(dapple_film_tests PRIVATE dapple_core)
 target_include_directories(dapple_film_tests PRIVATE ${PROJECT_SOURCE_DIR}/core/include)
 target_include_directories(dapple_film_tests PRIVATE ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_SOURCE_DIR}/cli)
@@ -96,9 +136,10 @@ if(TARGET dapple_gpu)
   endif()
 
   # GPU engine tests (core/engine/hal, exec/gpu_*, nodes/*/gpu.cpp): HAL, scheduler, O(1) box, splitting, selection.
-  add_executable(dapple_gpu_engine_tests ${PROJECT_SOURCE_DIR}/tests/engine/gpu/gpu_engine_tests.cpp)
-  target_link_libraries(dapple_gpu_engine_tests PRIVATE dapple_gpu dapple_core dapple)
-  target_include_directories(dapple_gpu_engine_tests PRIVATE ${PROJECT_SOURCE_DIR}/core ${PROJECT_SOURCE_DIR}/core/gpu/src ${PROJECT_SOURCE_DIR}/cli)
+  add_executable(dapple_gpu_engine_tests ${PROJECT_SOURCE_DIR}/tests/engine/gpu/gpu_engine_tests.cpp ${DAPPLE_CAPI_SOURCES}
+                 ${PROJECT_SOURCE_DIR}/core/src/film/film_swatch.cpp)
+  target_link_libraries(dapple_gpu_engine_tests PRIVATE dapple_gpu dapple_core)
+  target_include_directories(dapple_gpu_engine_tests PRIVATE ${PROJECT_SOURCE_DIR}/core ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_SOURCE_DIR}/core/gpu/src ${PROJECT_SOURCE_DIR}/cli)
   if(NOT MSVC)
     target_compile_options(dapple_gpu_engine_tests PRIVATE -Wall -Wextra -Wno-unused-parameter)
   endif()
@@ -220,7 +261,7 @@ if(MSVC)
 else()
   target_compile_options(dapple_exec_tests PRIVATE -Wall -Wextra -Wno-unused-parameter)
 endif()
-foreach(id whole tiles tiles_small plan cancel analysis)
+foreach(id whole tiles tiles_small plan cancel analysis resolved)
   add_test(NAME engine.exec_${id} COMMAND dapple_exec_tests ${id} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   set_tests_properties(engine.exec_${id} PROPERTIES TIMEOUT 900)
 endforeach()
@@ -305,7 +346,7 @@ foreach(id ${_reshape_ids})
 endforeach()
 
 # Local adjustments through the C API (render / export / UI helpers / video cover path) and the evidence sheets. Compile the C API in, like uhdr_tests.
-set(_local_capi_srcs ${DAPPLE_CAPI_SOURCES} ${PROJECT_SOURCE_DIR}/core/src/film_swatch.cpp ${PROJECT_SOURCE_DIR}/core/engine/video/video_c_api.cpp)
+set(_local_capi_srcs ${DAPPLE_CAPI_SOURCES} ${PROJECT_SOURCE_DIR}/core/src/film/film_swatch.cpp ${PROJECT_SOURCE_DIR}/core/engine/video/video_c_api.cpp)
 foreach(_t dapple_local_capi_tests dapple_local_sheets)
   if(_t STREQUAL "dapple_local_capi_tests")
     add_executable(${_t} engine/local_capi_tests.cpp ${_local_capi_srcs})
@@ -485,7 +526,7 @@ include(${PROJECT_SOURCE_DIR}/tests/engine/demosaic/demosaic.cmake)
 
 # Ultra HDR (gain-map JPEG) export: container, gain-map maths, session export (docs/engine/pipeline-architecture.md section 34). Compiles the C API in,
 # like the film tests; the session test skips (exit 77) without build/rawsamples.
-add_executable(dapple_uhdr_tests uhdr_tests.cpp ${DAPPLE_CAPI_SOURCES} ${PROJECT_SOURCE_DIR}/core/src/film_swatch.cpp)
+add_executable(dapple_uhdr_tests uhdr_tests.cpp ${DAPPLE_CAPI_SOURCES} ${PROJECT_SOURCE_DIR}/core/src/film/film_swatch.cpp)
 target_link_libraries(dapple_uhdr_tests PRIVATE dapple_core dapple_stb)
 target_include_directories(dapple_uhdr_tests PRIVATE ${PROJECT_SOURCE_DIR}/core/include ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_SOURCE_DIR}/cli)
 target_compile_definitions(dapple_uhdr_tests PRIVATE DAPPLE_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
@@ -501,7 +542,7 @@ foreach(id container reconstruct rule jpeg_source session)
 endforeach()
 
 # Ultra HDR cover of an HDR Motion Photo (section 30.14): cover_uhdr C API, container, both readers' rules, validate_json. Compiles the C API in.
-add_executable(dapple_motion_cover_uhdr_tests video/motion_cover_uhdr_tests.cpp ${DAPPLE_CAPI_SOURCES} ${PROJECT_SOURCE_DIR}/core/src/film_swatch.cpp
+add_executable(dapple_motion_cover_uhdr_tests video/motion_cover_uhdr_tests.cpp ${DAPPLE_CAPI_SOURCES} ${PROJECT_SOURCE_DIR}/core/src/film/film_swatch.cpp
                ${PROJECT_SOURCE_DIR}/core/engine/video/video_c_api.cpp)
 target_link_libraries(dapple_motion_cover_uhdr_tests PRIVATE dapple_core dapple_stb)
 target_include_directories(dapple_motion_cover_uhdr_tests PRIVATE ${PROJECT_SOURCE_DIR}/core/include ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_SOURCE_DIR}/core ${PROJECT_SOURCE_DIR}/cli)
@@ -516,7 +557,7 @@ add_test(NAME motion.cover_uhdr COMMAND dapple_motion_cover_uhdr_tests WORKING_D
 set_tests_properties(motion.cover_uhdr PROPERTIES TIMEOUT 300)
 
 # Export metadata: Exif / ICC segments, location stripping (JPEG, Ultra HDR, Motion Photo), strip encoder, source reader, C API export.
-add_executable(dapple_export_meta_tests export_meta_tests.cpp ${DAPPLE_CAPI_SOURCES} ${PROJECT_SOURCE_DIR}/core/src/film_swatch.cpp)
+add_executable(dapple_export_meta_tests export_meta_tests.cpp ${DAPPLE_CAPI_SOURCES} ${PROJECT_SOURCE_DIR}/core/src/film/film_swatch.cpp)
 target_link_libraries(dapple_export_meta_tests PRIVATE dapple_core dapple_stb)
 target_include_directories(dapple_export_meta_tests PRIVATE ${PROJECT_SOURCE_DIR}/core/include ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_SOURCE_DIR}/cli)
 target_compile_definitions(dapple_export_meta_tests PRIVATE DAPPLE_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
@@ -532,7 +573,7 @@ foreach(id icc exif jpeg strip uhdr motion reader session)
 endforeach()
 
 # Display P3 export (colorSpace "p3"): identity of the sRGB default, tags, chroma kept, equality inside sRGB, hue, CPU / GPU parity, Ultra HDR, evidence.
-add_executable(dapple_p3_tests p3_export_tests.cpp ${DAPPLE_CAPI_SOURCES} ${PROJECT_SOURCE_DIR}/core/src/film_swatch.cpp)
+add_executable(dapple_p3_tests p3_export_tests.cpp ${DAPPLE_CAPI_SOURCES} ${PROJECT_SOURCE_DIR}/core/src/film/film_swatch.cpp)
 target_link_libraries(dapple_p3_tests PRIVATE dapple_core dapple_stb)
 target_include_directories(dapple_p3_tests PRIVATE ${PROJECT_SOURCE_DIR}/core/include ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_SOURCE_DIR}/cli)
 target_compile_definitions(dapple_p3_tests PRIVATE DAPPLE_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
@@ -552,7 +593,7 @@ foreach(id identity tags chroma direct direct_small inside inside_small hue pari
 endforeach()
 
 # Batch base swatches (dapple_session_base_previews): per-base frame equality, final-render tolerance, modern / unknown ids, cancellation, interaction yield.
-add_executable(dapple_base_previews_tests base_previews_tests.cpp ${DAPPLE_CAPI_SOURCES} ${PROJECT_SOURCE_DIR}/core/src/film_swatch.cpp)
+add_executable(dapple_base_previews_tests base_previews_tests.cpp ${DAPPLE_CAPI_SOURCES} ${PROJECT_SOURCE_DIR}/core/src/film/film_swatch.cpp)
 target_link_libraries(dapple_base_previews_tests PRIVATE dapple_core dapple_stb)
 target_include_directories(dapple_base_previews_tests PRIVATE ${PROJECT_SOURCE_DIR}/core/include ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_SOURCE_DIR}/cli)
 target_compile_definitions(dapple_base_previews_tests PRIVATE DAPPLE_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
@@ -586,7 +627,7 @@ target_include_directories(dapple_stock_switch_bench PRIVATE ${PROJECT_SOURCE_DI
 
 # Streaming (band) export: band-vs-whole equality over the edit matrix (CPU, GPU executor), the bounded peak on a synthetic 60 MP mosaic, the
 # per-stage memory probe (`mem` subcommand). Compiles the C API in. docs/engine/pipeline-architecture.md section 42.
-add_executable(dapple_export_stream_tests export_stream_tests.cpp ${DAPPLE_CAPI_SOURCES} ${PROJECT_SOURCE_DIR}/core/src/film_swatch.cpp)
+add_executable(dapple_export_stream_tests export_stream_tests.cpp ${DAPPLE_CAPI_SOURCES} ${PROJECT_SOURCE_DIR}/core/src/film/film_swatch.cpp)
 target_link_libraries(dapple_export_stream_tests PRIVATE dapple_core dapple_stb)
 target_include_directories(dapple_export_stream_tests PRIVATE ${PROJECT_SOURCE_DIR}/core/include ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_SOURCE_DIR}/core ${PROJECT_SOURCE_DIR}/cli)
 target_compile_definitions(dapple_export_stream_tests PRIVATE DAPPLE_SOURCE_DIR="${PROJECT_SOURCE_DIR}" $<$<BOOL:${DAPPLE_FILM_AVX2}>:DAPPLE_FILM_HAVE_AVX2=1>)
@@ -698,3 +739,96 @@ foreach(_t present.loop_view film.c_api demosaic.wire_cancel engine.gpu_concurre
     set_tests_properties(${_t} PROPERTIES RUN_SERIAL TRUE)
   endif()
 endforeach()
+
+# CAPI merge registration shares the same singleton core/backend, without the shared library.
+# Runtime is explicitly off in this test; no GPU hardware or driver is required.
+if(TARGET dapple_gpu)
+  add_executable(dapple_merge_gpu_init_tests merge_gpu_init_tests.cpp ${DAPPLE_CAPI_SOURCES}
+                 ${PROJECT_SOURCE_DIR}/core/src/film/film_swatch.cpp)
+  target_link_libraries(dapple_merge_gpu_init_tests PRIVATE dapple_gpu dapple_core)
+  target_include_directories(dapple_merge_gpu_init_tests PRIVATE ${PROJECT_SOURCE_DIR}/core/include
+                             ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_SOURCE_DIR}/core ${PROJECT_SOURCE_DIR}/cli)
+  target_compile_definitions(dapple_merge_gpu_init_tests PRIVATE DAPPLE_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
+                             $<$<BOOL:${DAPPLE_FILM_AVX2}>:DAPPLE_FILM_HAVE_AVX2=1>)
+  if(MSVC)
+    target_compile_options(dapple_merge_gpu_init_tests PRIVATE /W4 /utf-8)
+  else()
+    target_compile_options(dapple_merge_gpu_init_tests PRIVATE -Wall -Wextra -Wno-unused-parameter)
+  endif()
+  add_test(NAME merge.gpu_init COMMAND dapple_merge_gpu_init_tests WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  set_tests_properties(merge.gpu_init PROPERTIES TIMEOUT 60)
+endif()
+
+# Focus pyramid regression uses one static core; no CAPI/shared-library duplicate.
+if(TARGET dapple_opencv)
+  add_executable(dapple_focus_pyramid_tests focus_pyramid_tests.cpp)
+  target_link_libraries(dapple_focus_pyramid_tests PRIVATE dapple_core dapple_opencv)
+  target_include_directories(dapple_focus_pyramid_tests PRIVATE ${PROJECT_SOURCE_DIR}/core/include)
+  if(MSVC)
+    target_compile_options(dapple_focus_pyramid_tests PRIVATE /W4 /utf-8)
+  else()
+    target_compile_options(dapple_focus_pyramid_tests PRIVATE -Wall -Wextra -Wno-unused-parameter)
+  endif()
+  add_test(NAME focus.base_copy COMMAND dapple_focus_pyramid_tests allocation)
+  add_test(NAME focus.pyramid_reference COMMAND dapple_focus_pyramid_tests self)
+  set_tests_properties(focus.base_copy focus.pyramid_reference PROPERTIES TIMEOUT 120)
+endif()
+
+
+# Decoder metadata-policy regression; one static core, synthetic source fixtures.
+add_executable(dapple_decode_analysis_tests decode_analysis_tests.cpp)
+target_link_libraries(dapple_decode_analysis_tests PRIVATE dapple_core dapple_stb)
+target_include_directories(dapple_decode_analysis_tests PRIVATE ${PROJECT_SOURCE_DIR}/core/include ${PROJECT_SOURCE_DIR}/core/src)
+add_test(NAME decode.analysis COMMAND dapple_decode_analysis_tests ${CMAKE_CURRENT_BINARY_DIR}/decode_analysis)
+set_tests_properties(decode.analysis PROPERTIES TIMEOUT 300)
+
+# Shared one-frame handoff policy / lifetime tests, no GPU hardware or shared CAPI linkage.
+add_executable(dapple_frame_prefetch_tests frame_prefetch_tests.cpp)
+target_link_libraries(dapple_frame_prefetch_tests PRIVATE dapple_core)
+target_include_directories(dapple_frame_prefetch_tests PRIVATE ${PROJECT_SOURCE_DIR}/core/include ${PROJECT_SOURCE_DIR}/core/src)
+add_test(NAME frame.prefetch COMMAND dapple_frame_prefetch_tests)
+set_tests_properties(frame.prefetch PROPERTIES TIMEOUT 60)
+
+if(TARGET dapple_opencv)
+  add_executable(dapple_focus_prefetch_tests focus_prefetch_tests.cpp)
+  target_link_libraries(dapple_focus_prefetch_tests PRIVATE dapple_core)
+  target_include_directories(dapple_focus_prefetch_tests PRIVATE ${PROJECT_SOURCE_DIR}/core/include ${PROJECT_SOURCE_DIR}/core/src)
+  add_test(NAME focus.prefetch COMMAND dapple_focus_prefetch_tests ${CMAKE_CURRENT_BINARY_DIR}/focus_prefetch)
+  set_tests_properties(focus.prefetch PROPERTIES TIMEOUT 120)
+endif()
+
+if(TARGET dapple_opencv)
+  add_executable(dapple_pano_cache_tests pano_cache_tests.cpp)
+  target_link_libraries(dapple_pano_cache_tests PRIVATE dapple_core dapple_opencv dapple_stb)
+  target_include_directories(dapple_pano_cache_tests PRIVATE ${PROJECT_SOURCE_DIR}/core/include ${PROJECT_SOURCE_DIR}/core/src)
+  if(MSVC)
+    target_compile_options(dapple_pano_cache_tests PRIVATE /Gy)
+    target_link_options(dapple_pano_cache_tests PRIVATE /OPT:REF)
+  elseif(APPLE)
+    target_link_options(dapple_pano_cache_tests PRIVATE -Wl,-dead_strip)
+  else()
+    target_compile_options(dapple_pano_cache_tests PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(dapple_pano_cache_tests PRIVATE -Wl,--gc-sections)
+  endif()
+  add_test(NAME pano.cache COMMAND dapple_pano_cache_tests ${CMAKE_CURRENT_BINARY_DIR}/pano_cache self ${CMAKE_CURRENT_BINARY_DIR}/pano_cache/reference.bin)
+  add_test(NAME pano.cache_edges COMMAND dapple_pano_cache_tests ${CMAKE_CURRENT_BINARY_DIR}/pano_edge_artifacts edge-self -)
+  set_tests_properties(pano.cache pano.cache_edges PROPERTIES TIMEOUT 300)
+endif()
+
+
+
+# One static backend/core instance: actual reconstruction versus runtime render device identity.
+if(TARGET dapple_gpu)
+  add_executable(dapple_demosaic_shared_context_tests engine/gpu/demosaic_shared_context_tests.cpp)
+  target_link_libraries(dapple_demosaic_shared_context_tests PRIVATE dapple_gpu dapple_core)
+  target_include_directories(dapple_demosaic_shared_context_tests PRIVATE ${PROJECT_SOURCE_DIR}/core ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_SOURCE_DIR}/core/include)
+  if(MSVC)
+    target_compile_options(dapple_demosaic_shared_context_tests PRIVATE /W4 /utf-8)
+  else()
+    target_compile_options(dapple_demosaic_shared_context_tests PRIVATE -Wall -Wextra -Wno-unused-parameter)
+  endif()
+  add_test(NAME demosaic.shared_context COMMAND dapple_demosaic_shared_context_tests)
+  add_test(NAME demosaic.shared_lifecycle COMMAND dapple_demosaic_shared_context_tests --lifecycle)
+  set_tests_properties(demosaic.shared_context PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+  set_tests_properties(demosaic.shared_lifecycle PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+endif()

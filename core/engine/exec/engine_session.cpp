@@ -22,11 +22,12 @@
 
 #include "engine/exec/cpu_executor.h"
 #include "engine/exec/engine_session_internal.h"
-#include "local_eval.h"
+#include "src/adjustments/local/local_eval.h"
 #include "engine/nodes/film/frame_trace.h"
 #include "engine/exec/sched_diag.h"
-#include "parallel.h"
-#include "warp_field.h"
+#include "src/support/parallel.h"
+#include "src/adjustments/warp/warp_field.h"
+#include "src/image/resize_rows.h"
 
 namespace dapple::engine::filmnode {
 void filmAsyncTableStats(unsigned long long*, unsigned long long*, unsigned long long*);
@@ -339,198 +340,116 @@ std::string executorStatsJson() {
 
 EngineSession::EngineSession() : id_(g_nextId.fetch_add(1)) {}
 
-// The frame's blocks before the bake, at the size of the executor tried first: the GPU renders the store resized to the size of `src` (or
-// srcLongEdge) with the export's output sharpening after a downscale; the CPU renders `src`. HDR is not bound yet (it needs the tone table).
-EngineSession::FrameDraft EngineSession::draftFrame(const FrameJob& job, bool gpu) const {
-  FrameDraft d;
-  d.gpu = gpu;
-  int rw = job.src.linear.width, rh = job.src.linear.height;
-  if (gpu && job.srcLongEdge > 0) {
-    const int W = job.store->width(), H = job.store->height(), longEdge = std::max(W, H);
-    if (longEdge > job.srcLongEdge) {
-      const double scale = double(job.srcLongEdge) / longEdge;  // image.cpp resizeToLongEdge
-      rw = std::max(1, int(std::lround(W * scale)));
-      rh = std::max(1, int(std::lround(H * scale)));
-    } else {
-      rw = W;
-      rh = H;
-    }
-  }
-  d.point = engine::point::resolveFrame(job.point, rw, rh, job.src.sceneReferred, job.fastOptions, &job.src);
-  d.local = localadj::bind(job.point.p, job.src, job.fastOptions.spatial == SpatialQuality::Interactive);
-  if (gpu && job.resizeSharpen > 0.f && (rw < job.store->width() || rh < job.store->height())) d.point.resizeSharpen = job.resizeSharpen;  // adds the Detail node
-  d.blocks = resolveFrameBlocks(job.point.p, point::facts(d.point, job.fastOptions, job.src.sceneReferred), {d.local.get(), d.point.warp.field.get()});
+std::pair<int,int> FrameJob::workingExtent() const {
+  if (workingWidth > 0 && workingHeight > 0) return {workingWidth,workingHeight};
+  if (hostWorking) return {hostWorking->linear.width,hostWorking->linear.height};
+  return store ? std::pair{store->width(),store->height()} : std::pair{0,0};
+}
+
+// Both executors bind the same working specification. HDR is bound after the tone table is available.
+EngineSession::FrameDraft EngineSession::draftFrame(const FrameJob& job,bool gpu) const {
+  FrameDraft d;d.gpu=gpu;
+  const auto [rw,rh]=job.workingExtent();
+  d.point = engine::point::resolveFrame(job.point, rw, rh, job.sceneReferred(), job.fastOptions, job.hostWorking,job.request.exact);
+  if (job.hostWorking) d.local = localadj::bind(job.point.p, *job.hostWorking, job.fastOptions.spatial == SpatialQuality::Interactive);
+  if (job.resizeSharpen > 0.f && job.store && (rw < job.store->width() || rh < job.store->height())) d.point.resizeSharpen = job.resizeSharpen;  // adds the Detail node
+  d.blocks = resolveFrameBlocks(job.point.p, point::facts(d.point, job.fastOptions, job.sceneReferred()), {d.local.get(), d.point.warp.field.get()});
   return d;
 }
 
-int EngineSession::renderFull(FrameJob& job, const ParamSet& ps, const BakedLut& bake, const FrameDraft& draft, FrameResult& out) {
-  if (draft.gpu) {  // Vulkan -> GLES 3.1 -> CPU (5.9)
-    const int g = renderGpu(job, ps, bake, draft, out);
-    if (g != 1) return g;
-  } else {
-    GpuProvider* pv = gpuProvider();
-    frameWhy_ = !pv ? "no GPU provider (build without the GPU executor)" : !pv->enabled() ? pv->inactiveReason() : "no source store (host frame)";
-  }
-  point::CpuFrame fk(job.point, job.src, &bake, job.fastOptions);
-  if (!fk.valid()) {
-    frameWhy_ += std::string(frameWhy_.empty() ? "" : "; ") + "empty source";
-    return 1;
-  }
-  const auto t0 = Clock::now();
-  const FrameBlocks fb = fk.frameBlocks();
-  const FrameView view{&fk.blocks(), &fb};
-  if (draft.gpu) {  // the graph was wired for the GPU's blocks: the CPU's may wire differently (rare: then its own graph)
-    Graph cg = GraphBuilder::build(ps, view);
-    if (cg.structureHash() != graph_.structureHash()) {
-      session::keyGraph(cg, ps, job.holdSolves);
-      graph_ = std::move(cg);
+int EngineSession::renderFull(FrameJob& job,const ParamSet& ps,const BakedLut& bake,const FrameDraft& draft,FrameResult& out){
+  if(draft.gpu){const int result=renderGpu(job,ps,bake,draft,out);if(result!=1)return result;}
+  const auto ticket=latest_.load(std::memory_order_relaxed);
+  // A backend binding consumes this same immutable source and specification.
+  // It never reopens a file, re-enters CAPI, or rebuilds parameters/logic graph.
+  std::shared_ptr<SourceImage> owned;
+  const auto [workingWidth,workingHeight]=job.workingExtent();
+  const SourceImage* source=job.hostWorking;
+  if(source&&(source->linear.width!=workingWidth||source->linear.height!=workingHeight))source=nullptr;
+  std::unique_ptr<MemorySourceStore> hostStore;
+  SourceStore* bindingStore=job.store;
+  if(!bindingStore&&job.hostWorking){hostStore=std::make_unique<MemorySourceStore>(*job.hostWorking);bindingStore=hostStore.get();}
+  if(!source){
+    if(!bindingStore){out.error="CPU binding has no canonical source";return -1;}
+    auto geometry=::dapple::resize::geom(bindingStore->width(),bindingStore->height(),std::max(workingWidth,workingHeight));
+    if(geometry.dw!=workingWidth||geometry.dh!=workingHeight){out.error="CPU binding source specification mismatch";return -1;}
+    owned=std::make_shared<SourceImage>();owned->meta=job.tables().meta;owned->sceneReferred=bindingStore->sceneReferred();
+    owned->linear=ImageF(workingWidth,workingHeight);
+    ImageF rowBand;int bandFirst=0,bandLast=0;
+    for(int y=0;y<workingHeight;++y){
+      if(latest_.load(std::memory_order_relaxed)!=ticket){out.error="cancelled";return -1;}
+      int first,last;::dapple::resize::rowSpan(geometry,y,first,last);
+      if(first<bandFirst||last>bandLast){
+        bandFirst=first;bandLast=std::min(bindingStore->height(),std::max(last,first+64));
+        auto rows=bindingStore->readRows(bandFirst,bandLast-bandFirst);
+        if(!rows){out.error=rows.error().message;return -1;}
+        rowBand=std::move(*rows);
+      }
+      if(geometry.copy)std::copy_n(rowBand.row(y-bandFirst),std::size_t(workingWidth)*3,owned->linear.row(y));
+      else ::dapple::resize::row(geometry,y,[&](int row){return rowBand.row(row-bandFirst);},owned->linear.row(y));
     }
+    source=owned.get();
   }
-  const Plan plan = Planner::plan(graph_, session::request(fk.width(), fk.height(), ExecMode::Whole, 0, 0, view), &cache_);
-  session::notePlanned(stats_, msSince(t0));
-  if (plan.unsupported) {
-    frameWhy_ += std::string(frameWhy_.empty() ? "" : "; ") + "cpu plan unsupported: " + std::string(plan.why ? plan.why : "?");
-    return 1;
+  // The CPU binding consumes the draft the frame already resolved, and the local adjustments bound to that same source.
+  // If the host working image had to be replaced by a store-backed one (specification mismatch), resolve the blocks and
+  // local binding against the CPU source instead, but keep the frame specification the graph was built from (resizeSharpen).
+  const bool reuseDraft = !job.hostWorking || source == job.hostWorking;
+  point::Blocks rebased;
+  std::shared_ptr<const local::Frame> rebasedLocal;
+  if (!reuseDraft) {
+    rebased = point::resolveFrame(job.point, source->linear.width, source->linear.height, source->sceneReferred,
+                                  job.fastOptions, source, job.request.exact);
+    rebased.resizeSharpen = draft.point.resizeSharpen;
+    rebasedLocal = localadj::bind(job.point.p, *source, job.fastOptions.spatial == SpatialQuality::Interactive);
   }
-  const int w = fk.width(), h = fk.height();
-  auto* rgba = job.outFloat ? nullptr : static_cast<std::uint8_t*>(std::malloc(std::size_t(w) * h * 4));
-  if (!rgba && !job.outFloat) {
-    out.error = "out of memory";
-    return -1;
+  const point::Blocks& frameBlocks = reuseDraft ? draft.point : rebased;
+  const std::shared_ptr<const local::Frame>& frameLocal = reuseDraft ? draft.local : rebasedLocal;
+  const point::CpuFrame::Resolved resolved{frameBlocks, frameLocal};
+  point::CpuFrame frame(job.point,*source,job.request.exact?nullptr:&bake,job.fastOptions,resolved);
+  if(!frame.valid()){out.error="CPU source binding is invalid";return -1;}
+  const FrameBlocks blocks=frame.frameBlocks();const FrameView view{&frame.blocks(),&blocks};
+  const bool sink=bool(job.outputTarget.sink);
+  ResultCache& cache=job.executorCache?*job.executorCache:cache_;
+  auto request=session::request(frame.width(),frame.height(),sink?ExecMode::TiledExport:job.mode,
+                                job.tile>0?job.tile:sink?512:0,job.memoryBudget,view);
+  request.filmTiles=bool(job.sourceWindow)||(std::getenv("DAPPLE_FILM_TILES")&&std::getenv("DAPPLE_FILM_TILES")[0]=='1');
+  const auto planStart=Clock::now();
+  Plan plan=Planner::plan(graph_,request,&cache);
+  if(job.sourceWindow&&job.tile>0&&!std::getenv("DAPPLE_EXPORT_STREAM_TILE")){
+    const int want=std::min(1024,(2*plan.maxHalo()+63)/64*64);
+    if(want>job.tile&&plan.grid.nx*plan.grid.ny>1){request.tile=want;plan=Planner::plan(graph_,request,&cache);}
   }
-  ExecEnv env{fk, graph_, cache_, CancelToken{&latest_, latest_.load(std::memory_order_relaxed)}, rgba, job.outFloat ? 3 : 4, job.outFloat};
-  ExecStats es;
-  const auto t1 = Clock::now();
-  const Status s = CpuExecutor::run(plan, env, &es);
-  {
-    const double ms = msSince(t1);
-    stats_.execMs += ms;
-    totals().execUs.fetch_add(std::uint64_t(ms * 1000.0), std::memory_order_relaxed);
+  session::notePlanned(stats_,msSince(planStart));
+  if(plan.unsupported){out.error="same frame graph is unsupported by the CPU backend";return -1;}
+  const int width=frame.width(),height=frame.height();
+  std::vector<std::uint8_t> band;
+  auto* rgba=(!sink&&!job.outFloat)?static_cast<std::uint8_t*>(std::malloc(std::size_t(width)*height*4)):nullptr;
+  if(!sink&&!job.outFloat&&!rgba){out.error="out of memory";return -1;}
+  ExecEnv env{frame,graph_,cache,CancelToken{&latest_,ticket},rgba,4,job.outFloat};
+  if(sink){
+    const int rows=plan.grid.nx*plan.grid.ny==1?height:std::min(height,plan.grid.tile);
+    band.resize(std::size_t(width)*rows*4);env.out=band.data();
+    env.bandDone=[&](int first,int last){return job.outputTarget.sink(0,first,width,last-first,band.data(),std::size_t(width)*4);};
   }
-  session::addStats(stats_, es);
-  totals().sweeps.fetch_add(std::uint64_t(es.sweeps), std::memory_order_relaxed);
-  totals().tiles.fetch_add(std::uint64_t(es.tiles), std::memory_order_relaxed);
-  totals().solveHits.fetch_add(std::uint64_t(es.solveHits), std::memory_order_relaxed);
-  if (s == Status::Ok) {
-    out.rgba = rgba;
-    out.w = w;
-    out.h = h;
-    out.floatOut = job.outFloat != nullptr;
-    out.executor = "cpu";
-    return 0;
-  }
-  std::free(rgba);
-  if (s == Status::Cancelled) {
-    ++stats_.cancelled;
-    totals().cancelled.fetch_add(1, std::memory_order_relaxed);
-    out.error = "cancelled";
-    return -1;
-  }
-  ++stats_.fallbacks;
-  totals().fallbacks.fetch_add(1, std::memory_order_relaxed);
-  if (s == Status::OutOfMemory) {
-    out.error = "out of memory";
-    return -1;
-  }
-  return 1;  // Unsupported (film stage failed ...): the caller reports an explicit error, there is no second point
-}
-
-bool EngineSession::renderExact(const EditParams& params, const engine::point::Params& point, const SourceImage& src,
-                                const ExactOptions& opt, Image8& out, std::string* err, ExecStats* statsOut) {
-  const bool streaming = bool(opt.sourceWindow) && bool(opt.rows);  // section 42
-  if (!opt.outFloat && opt.spatial && !opt.sessionCache && !streaming) {  // export / reference frames: the GPU executor first (exact variant on the dense lattice)
-    const int gr = renderExactGpu(params, point, src, opt, out, err);
-    if (gr == 0) return true;
-    if (gr < 0) return false;
-  }
-  FastOptions fo;
-  fo.spatial = opt.spatial ? SpatialQuality::Full : SpatialQuality::Off;
-  point::CpuFrame fk(point, src, nullptr, fo);
-  if (!fk.valid()) {
-    if (err) *err = "empty source";
-    return false;
-  }
-  ParamInputs in;
-  in.edit = params;
-  in.frame.exact = true;
-  in.ctx.sourceId = id_;
-  in.ctx.sceneReferred = src.sceneReferred;
-  in.ctx.hasProxy = opt.hasProxy;
-  const std::shared_ptr<const film::FilmLibrary> lib = film::defaultLibrary();
-  in.ctx.filmLib = lib.get();
-  in.ctx.srcW = src.linear.width;
-  in.ctx.srcH = src.linear.height;
-  const ParamSet ps = ParamSet::make(std::move(in));
-  const point::Blocks& fp = fk.blocks();
-  const FrameBlocks fb = fk.frameBlocks();
-  Graph g = GraphBuilder::build(ps, FrameView{&fp, &fb});
-  const ValidationResult v = g.validate();
-  if (!v.ok) {
-    if (err) *err = "engine graph: " + v.error;
-    return false;
-  }
-  g.computeKeys(ps);
-  const auto t0 = Clock::now();
-  ResultCache local;
-  ResultCache& cache = opt.sessionCache ? cache_ : local;
-  PlanRequest prq = session::request(fk.width(), fk.height(), opt.mode, opt.tile, opt.memBudget, FrameView{&fp, &fb});
-  // a streamed film frame keeps its tiles: the film plane arrives in bands (section 42.6); env DAPPLE_FILM_TILES=1: the whole-frame film export in
-  // tiles too (comparisons at the same tile size)
-  prq.filmTiles = streaming || (std::getenv("DAPPLE_FILM_TILES") && std::getenv("DAPPLE_FILM_TILES")[0] == '1');
-  Plan plan = Planner::plan(g, prq, &cache);
-  if (streaming && opt.tile > 0 && !std::getenv("DAPPLE_EXPORT_STREAM_TILE")) {  // a wide halo (local clarity / dehaze: ~400 px at 60 MP) costs (T + 2h)^2 / T^2 per tile: wider tiles then
-    const int h = plan.maxHalo();
-    const int want = std::min(1024, (2 * h + 63) / 64 * 64);
-    if (want > opt.tile && plan.grid.nx * plan.grid.ny > 1) {
-      prq.tile = want;
-      plan = Planner::plan(g, prq, &cache);
-    }
-  }
-  if (std::getenv("DAPPLE_PLAN_LOG")) {  // diagnostics: the stages of an exact render
-    std::string l = "plan " + std::to_string(plan.grid.tile) + " tile, " + std::to_string(plan.grid.nx) + "x" + std::to_string(plan.grid.ny) + ":";
-    for (const Stage& st : plan.stages) {
-      l += st.kind == StageKind::TileSweep ? " [sweep" : st.kind == StageKind::GlobalSolve ? " [solve" : st.kind == StageKind::FilmFrame ? " [film" : " [tables";
-      for (const Group& gr : st.groups)
-        for (NodeId id : gr.nodes) l += std::string(" ") + NodeRegistry::name(g.nodes()[id].type);
-      l += "]";
-    }
-    std::fprintf(stderr, "%s\n", l.c_str());
-  }
-  stats_.planMs += msSince(t0);
-  ++stats_.planned;
-  ExecEnv env{fk, g, cache, CancelToken{&latest_, latest_.load(std::memory_order_relaxed)}, nullptr, 3};
-  std::vector<std::uint8_t> band;  // streaming export: the band in flight
-  int winX0 = 0, winY0 = 0, winX1 = 0, winY1 = 0;  // source rect of the window the point::CpuFrame holds
-  bool haveWin = false;
-  std::string filmWhy;  // streaming export: why the film could not run in bands
-  if (streaming) {
-    if (opt.outFloat || plan.unsupported) {
-      if (err) *err = "engine: streaming export needs an 8-bit tiled plan";
-      return false;
-    }
-    const int W = fk.width(), H = fk.height();
-    const int bandRows = plan.grid.nx * plan.grid.ny == 1 ? H : std::min(H, plan.grid.tile);
-    band.assign(std::size_t(bandRows) * std::size_t(W) * 3, 0);
-    out.width = W;
-    out.height = H;
-    out.data.clear();
-    env.out = band.data();
-    // the source window of a source rect (kept while the next rects fall inside it)
+  int winX0=0,winY0=0,winX1=0,winY1=0;bool haveWin=false;
+  std::string filmWhy;
+  if(job.sourceWindow){
+    const int W=width;
     auto useWindow = [&](int sx0, int sy0, int sx1, int sy1) {
       if (haveWin && sx0 >= winX0 && sy0 >= winY0 && sx1 <= winX1 && sy1 <= winY1) return true;
-      fk.setSourceWindow(nullptr, 0, 0);
+      frame.setSourceWindow(nullptr, 0, 0);
       haveWin = false;
-      const ImageF* w = opt.sourceWindow(sx0, sy0, sx1, sy1);
+      const ImageF* w = job.sourceWindow(sx0, sy0, sx1, sy1);
       if (!w || w->width != sx1 - sx0 || w->height != sy1 - sy0) return false;
-      fk.setSourceWindow(w, sx0, sy0);
+      frame.setSourceWindow(w, sx0, sy0);
       winX0 = sx0, winY0 = sy0, winX1 = sx1, winY1 = sy1;
       haveWin = true;
       return true;
     };
-    fk.setSourceProvider(useWindow);
-    env.filmBegin = [&] { return fk.filmStreamBegin(&filmWhy); };
-    env.filmRows = [&](int y0, int y1, ImageF& o) { return fk.filmStreamRows(y0, y1, o); };
-    env.filmAux = [&](int x0, int y0, int x1, int y1, const local::AuxTarget& a) { return fk.filmStreamAux(x0, y0, x1, y1, a); };
+    frame.setSourceProvider(useWindow);
+    env.filmBegin = [&] { return frame.filmStreamBegin(&filmWhy); };
+    env.filmRows = [&](int y0, int y1, ImageF& o) { return frame.filmStreamRows(y0, y1, o); };
+    env.filmAux = [&](int x0, int y0, int x1, int y1, const local::AuxTarget& a) { return frame.filmStreamAux(x0, y0, x1, y1, a); };
     env.prepare = [&, W](const TileWin& tw) {  // W is a block local: capture it by value, the executor runs after the block
       // the plan's source window of the tile (the same the GPU executor streams)
       int sx0 = tw.source.x0, sy0 = tw.source.y0, sx1 = tw.source.x1, sy1 = tw.source.y1;
@@ -538,54 +457,75 @@ bool EngineSession::renderExact(const EditParams& params, const engine::point::P
       // the source of the whole band row when that is not much more than the band (no or quarter-turn geometry), else of this tile alone
       const int y0 = tw.work.y0, y1 = tw.work.y1;
       int bx0, by0, bx1, by1;
-      fk.sourceRect(0, y0, W, y1, bx0, by0, bx1, by1);
+      frame.sourceRect(0, y0, W, y1, bx0, by0, bx1, by1);
       if (double(bx1 - bx0) * double(by1 - by0) <= 2.5 * double(W) * double(y1 - y0)) sx0 = bx0, sy0 = by0, sx1 = bx1, sy1 = by1;
-      fk.setSourceWindow(nullptr, 0, 0);
+      frame.setSourceWindow(nullptr, 0, 0);
       haveWin = false;
-      const ImageF* w = opt.sourceWindow(sx0, sy0, sx1, sy1);
+      const ImageF* w = job.sourceWindow(sx0, sy0, sx1, sy1);
       if (!w || w->width != sx1 - sx0 || w->height != sy1 - sy0) return false;
-      fk.setSourceWindow(w, sx0, sy0);
+      frame.setSourceWindow(w, sx0, sy0);
       winX0 = sx0, winY0 = sy0, winX1 = sx1, winY1 = sy1;
       haveWin = true;
       return true;
     };
-    env.bandDone = [&](int y0, int y1) { return opt.rows(y0, y1 - y0, band.data()); };
-  } else if (opt.outFloat) {
-    env.outF = opt.outFloat;
-  } else {
-    out.width = fk.width();
-    out.height = fk.height();
-    out.data.resize(std::size_t(out.width) * out.height * 3);
-    env.out = out.data.data();
   }
-  ExecStats es;
-  if (opt.beforeExec) opt.beforeExec();
-  Status s = plan.unsupported ? Status::Unsupported : CpuExecutor::run(plan, env, &es);
-  if (streaming) {
-    fk.setSourceWindow(nullptr, 0, 0);
-    fk.setSourceProvider(nullptr);
+  if(job.beforeExec)job.beforeExec();
+  ExecStats stats;const auto result=CpuExecutor::run(plan,env,&stats);session::addStats(stats_,stats);
+  if(job.executionStats)*job.executionStats=stats;
+  if(job.sourceWindow){frame.setSourceWindow(nullptr,0,0);frame.setSourceProvider(nullptr);}
+  if(result!=Status::Ok){if(result==Status::Cancelled){++stats_.cancelled;totals().cancelled.fetch_add(1,std::memory_order_relaxed);}std::free(rgba);out.error=result==Status::Cancelled?"cancelled":result==Status::OutOfMemory?"out of memory":"CPU backend could not execute the frame graph";return -1;}
+  out.rgba=rgba;out.w=width;out.h=height;out.executor="cpu";out.floatOut=job.outFloat!=nullptr;out.sinkOutput=sink;
+  return 0;
+}
+
+bool EngineSession::renderExact(const EditParams& params,const engine::point::Params& resolved,const SourceImage& src,
+                                const ExactOptions& opt,Image8& out,std::string* err,ExecStats* statsOut) {
+  if(!resolved.camera){if(err)*err="frame camera is missing";return false;}
+  auto point=resolved;
+  MemorySourceStore source(src);
+  ResultCache privateCache;
+  FrameJob job{params,point,src,opt.hasProxy?point.toneProxy:nullptr,*point.camera,point.lut};
+  job.store=opt.sessionCache?nullptr:&source;
+  job.request.exact=true;
+  job.request.noise=true;
+  job.request.bakeSize=65;
+  job.fastOptions.spatial=opt.spatial?SpatialQuality::Full:SpatialQuality::Off;
+  job.mode=opt.mode;job.tile=opt.tile;job.memoryBudget=opt.memBudget;
+  job.cpuOnly=opt.sessionCache||!opt.spatial||bool(opt.sourceWindow)||bool(opt.beforeExec);
+  job.executorCache=opt.sessionCache?nullptr:&privateCache;
+  job.executionStats=statsOut;job.beforeExec=opt.beforeExec;
+  job.outFloat=opt.outFloat;job.sourceWindow=opt.sourceWindow;
+  std::vector<std::uint8_t> rgb;
+  if(opt.rows){
+    job.outputTarget.sink=[&](int x,int y,int w,int h,const std::uint8_t* rgba,std::size_t stride){
+      if(x!=0||w!=out.width)return false;
+      rgb.resize(std::size_t(w)*h*3);
+      for(int row=0;row<h;++row)for(int col=0;col<w;++col)
+        std::copy_n(rgba+std::size_t(row)*stride+col*4,3,rgb.data()+(std::size_t(row)*w+col)*3);
+      return opt.rows(y,h,rgb.data());
+    };
+    job.onOutputSize=[&](int w,int h){out.width=w;out.height=h;out.data.clear();};
   }
-  session::addStats(stats_, es);
-  if (statsOut) *statsOut = es;
-  if (s == Status::Unsupported) {
-    ++stats_.fallbacks;
-    // No second point behind the engine: a film whose stock / paper is not in the library or whose table bake failed is an explicit error
-    // like any other unsupported plan.
-    if (err)
-      *err = "engine: plan not supported by the CPU executor" + (std::string(plan.why ? plan.why : "").empty() ? std::string() : " (" + std::string(plan.why) + ")") +
-             (engine::point::filmActive(point.p) ? (filmWhy.empty() ? " [film: unknown stock / paper or failed table bake]" : " [" + filmWhy + "]") : "");
-    return false;
+  FrameResult result;
+  if(!renderFrame(job,result)){if(err)*err=result.error;return false;}
+  if(!opt.outFloat&&!opt.rows){
+    out.width=result.w;out.height=result.h;out.data.resize(std::size_t(result.w)*result.h*3);
+    for(std::size_t i=0;i<std::size_t(result.w)*result.h;++i)std::copy_n(result.rgba+i*4,3,out.data.data()+i*3);
   }
-  if (s != Status::Ok) {
-    if (err) *err = s == Status::Cancelled ? "cancelled" : "out of memory";
-    if (s == Status::Cancelled) ++stats_.cancelled;
-    return false;
-  }
+  std::free(result.rgba);
   return true;
 }
 
 bool EngineSession::renderFrame(FrameJob& job, FrameResult& out) {
   const auto t0 = Clock::now();
+  if (!job.tableGuide && !job.hostWorking) {
+    out.error="frame requires an explicit table input";
+    return false;
+  }
+  if (!job.hostWorking && (job.params.hdr!=0 || !job.params.local.empty() || job.params.reshape.active())) {
+    out.error="frame effect requires the complete working source";
+    return false;
+  }
   // the table stage is a few short pool jobs between serial pieces (lattice, the proxy's tonal analysis, overflow): wake the workers now and
   // keep them spinning until the tables are done, so no job waits for a worker to come out of an idle core
   std::optional<ThreadPool::WarmScope> warm;
@@ -594,30 +534,36 @@ bool EngineSession::renderFrame(FrameJob& job, FrameResult& out) {
   ParamInputs in;
   in.edit = job.params;
   in.frame = job.request;
-  const bool gpuFrame = gpuUsable(job);
-  if (gpuFrame) in.frame.wantOverflow = true;  // the device needs the overflow lattice next to the lattice (HostTable payload)
+  const bool gpuFrame=gpuUsable(job)&&!job.cpuOnly&&!job.sourceWindow;
+  if(gpuFrame)in.frame.wantOverflow = true;  // the device needs the overflow lattice next to the lattice (HostTable payload)
   if (job.fastOptions.region.active()) {  // the region is part of what a frame (and its cached solves) depends on
     const RenderRegion& R = job.fastOptions.region;
     in.frame.region[0] = R.x0, in.frame.region[1] = R.y0, in.frame.region[2] = R.x1, in.frame.region[3] = R.y1;
     in.frame.regionLongEdge = R.outLongEdge;
   }
-  in.ctx.sourceId = id_;
-  in.ctx.sceneReferred = job.src.sceneReferred;
+  in.ctx.sourceId = job.store?job.store->identity():id_;
+  in.ctx.sceneReferred = job.sceneReferred();
+  const auto& tableSource = job.tables();
+  in.ctx.tableW = tableSource.linear.width; in.ctx.tableH = tableSource.linear.height;
+  in.ctx.proxyW = job.proxy ? job.proxy->linear.width : 0;
+  in.ctx.proxyH = job.proxy ? job.proxy->linear.height : 0;
   in.ctx.hasProxy = job.proxy != nullptr;
+  in.ctx.toneReach=job.point.toneReach;
   in.ctx.cameraId = job.camera.id;
   in.ctx.lutIdentity = job.lut ? std::uintptr_t(job.lut->contentId()) : 0;  // content hash, not the pointer
   const std::shared_ptr<const film::FilmLibrary> lib = film::defaultLibrary();
   in.ctx.filmLib = lib.get();
-  in.ctx.srcW = job.src.linear.width;
-  in.ctx.srcH = job.src.linear.height;
+  const auto [workingW,workingH]=job.workingExtent();
+  in.ctx.srcW = workingW;
+  in.ctx.srcH = workingH;
   in.ctx.fullLongEdge = job.fastOptions.fullLongEdge;  // scale-aware film grain (14 Q8)
   in.ctx.frameIndex = job.fastOptions.frameIndex;
-  const GainCtx gainCtx{&job.camera, job.src.sceneReferred};
+  const GainCtx gainCtx{&job.camera, job.sceneReferred()};
   in.ctx.gainFn = &gainOf;
   in.ctx.gainUser = &gainCtx;
   const ParamSet ps = ParamSet::make(std::move(in));
   // the one graph of the frame: its table nodes are evaluated first, then it is planned against the bound blocks of the executor
-  const FrameDraft draft = draftFrame(job, gpuFrame);
+  const FrameDraft draft = draftFrame(job,gpuFrame);
   graph_ = GraphBuilder::build(ps, draft.view());
   const ValidationResult v = graph_.validate();
   if (!v.ok) {
@@ -630,7 +576,9 @@ bool EngineSession::renderFrame(FrameJob& job, FrameResult& out) {
   const int n = job.request.bakeSize;
   const auto tTables = Clock::now();
   out.cpu.graphMs = msSince(t0);
-  const std::shared_ptr<const BakedLut> bake = runHostTables(job, ps, n, out);
+  const std::shared_ptr<const BakedLut> bake = job.request.exact
+      ? (gpuFrame?engine::point::bake(job.point,job.tables(),65,nullptr,false):std::make_shared<BakedLut>())
+      : runHostTables(job,ps,n,out);
   warm.reset();
   out.cpu.tablesMs = msSince(tTables);
   if (!bake) {
@@ -640,6 +588,7 @@ bool EngineSession::renderFrame(FrameJob& job, FrameResult& out) {
 
   // ---- the frame: GPU executor where it supports the plan, else the CpuExecutor on the same graph ---------------------------------
   const auto tExec = Clock::now();
+  if(job.onOutputSize)job.onOutputSize(draft.point.geo.outW,draft.point.geo.outH);
   const int r = renderFull(job, ps, *bake, draft, out);
   out.cpu.execMs = msSince(tExec);
   out.cpu.matchMs = job.matchMs;
@@ -649,15 +598,15 @@ bool EngineSession::renderFrame(FrameJob& job, FrameResult& out) {
   if (r != 0) {
     // neither executor took the plan. There is no second point behind it: that is an explicit error (also for a film whose stock / paper is not
     // in the library or whose table bake failed; highlight boost and the enlarger diffusion filter are film nodes).
-    out.error = "engine: plan not supported by any executor" + (frameWhy_.empty() ? std::string() : " (" + frameWhy_ + ")") +
+    out.error = "engine: plan not supported by either frame backend" + (frameWhy_.empty() ? std::string() : " (" + frameWhy_ + ")") +
                 (engine::point::filmActive(job.point.p) ? " [film: unknown stock / paper or failed table bake]" : "");
     return false;
   }
-  if (!out.rgba && !out.external && !out.floatOut) {
+  if (!out.rgba && !out.external && !out.floatOut && !out.sinkOutput) {
     out.error = "out of memory";
     return false;
   }
-  if (out.executor.empty()) out.executor = "cpu";
+  if (out.executor.empty()) {out.error="frame executor did not identify its result";return false;}
   out.why = frameWhy_;
   noteFrame(job, out);
 

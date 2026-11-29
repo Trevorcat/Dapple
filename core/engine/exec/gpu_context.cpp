@@ -24,6 +24,10 @@
 #include "engine/exec/big_core.h"
 #include "engine/exec/engine_session.h"
 #include "engine/exec/gpu_executor.h"
+#include "engine/nodes/merge/focus_gpu.h"
+#include "engine/nodes/merge/hdr_gpu.h"
+#include "engine/nodes/merge/pano_gpu.h"
+#include "engine/nodes/merge/source_gpu.h"
 #include "engine/exec/sched_diag.h"
 #include "engine/nodes/film/film_gpu.h"
 #include "engine/nodes/film/film_async.h"
@@ -860,6 +864,10 @@ class ProviderImpl final : public GpuProvider {
          ",\"executors\":" + executorStatsJson() + ",\"keepWarm\":" + keepWarmJson();
     return j + "}";
   }
+  std::uint64_t ownedBytes() const override {
+    const auto bytes=hal::g_liveMemBytes.load(std::memory_order_relaxed);
+    return bytes>0 ? std::uint64_t(bytes) : 0;
+  }
   std::size_t pooledBytes() override {
     std::shared_ptr<Context> c = context(nullptr);
     return c ? c->pooledBytes() : 0;
@@ -1102,7 +1110,7 @@ void configure(const std::string& cacheDir, const std::string& appVersion, const
   config().fingerprint = fingerprint;
   if (!cacheDir.empty()) engine::filmnode::setFilmTableDisk((std::filesystem::path(cacheDir) / "film_tables").string(), appVersion + "|" + fingerprint);
 }
-void installProvider() { installGpuProvider(&provider()); }
+void installProvider() { installGpuProvider(&provider());merge::installSourceBackend();merge::installFocusBackend();merge::installHdrBackend();merge::installPanoBackend(); }
 void startWarmup() {
   installProvider();
   provider().startWarmup();

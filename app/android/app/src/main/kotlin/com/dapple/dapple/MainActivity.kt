@@ -33,6 +33,7 @@ class MainActivity : FlutterActivity() {
     private var capturePlugin: CapturePlugin? = null
     private var pickPlugin: PhotoPickPlugin? = null
     private var videoPick: VideoPickPlugin? = null
+    private var mediaDelete: MediaDeletePlugin? = null
     private var usbPlugin: UsbCameraPlugin? = null
     private var memoryPlugin: MemoryPlugin? = null
 
@@ -46,11 +47,13 @@ class MainActivity : FlutterActivity() {
         if (capturePlugin?.onActivityResult(requestCode, resultCode, data) == true) return
         if (pickPlugin?.onActivityResult(requestCode, resultCode, data) == true) return
         if (videoPick?.onActivityResult(requestCode, resultCode, data) == true) return
+        if (mediaDelete?.onActivityResult(requestCode, resultCode, data) == true) return
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
     }
 
     override fun onDestroy() {
+        mediaDelete?.dispose()
         usbPlugin?.dispose()
         memoryPlugin?.dispose()
         super.onDestroy()
@@ -73,6 +76,8 @@ class MainActivity : FlutterActivity() {
         pickPlugin = PhotoPickPlugin(this, messenger)
         // a video file from the document picker, second source of the Motion Photo tool (VideoPickPlugin.kt, call dapple/live pickVideoFile)
         videoPick = VideoPickPlugin(this)
+        mediaDelete?.dispose()
+        mediaDelete = MediaDeletePlugin(this, messenger)
 
         // Camera on the USB-C cable: android.mtp.MtpDevice (UsbCameraPlugin.kt), channels dapple/usbcam + dapple/usbcam_events
         usbPlugin = UsbCameraPlugin(this, messenger)

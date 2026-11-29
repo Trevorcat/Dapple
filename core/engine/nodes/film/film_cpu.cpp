@@ -14,7 +14,7 @@
 
 #include "engine/graph/param_groups.h"
 #include "engine/nodes/film/film_node_internal.h"
-#include "parallel.h"
+#include "src/support/parallel.h"
 
 namespace dapple::engine::filmnode {
 

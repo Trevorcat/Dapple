@@ -10,6 +10,7 @@ import 'package:flutter/widgets.dart';
 
 import '../model/wire_json.dart';
 import '../native/dapple_bindings.dart';
+import '../native/dapple_session.dart';
 
 /// Switch for the zero-copy display (kill switch for diagnostics: `--dart-define=DAPPLE_GPU_VIEW=0`).
 const bool kGpuView = bool.fromEnvironment('DAPPLE_GPU_VIEW', defaultValue: true);
@@ -57,6 +58,27 @@ class GpuViewBackend with WidgetsBindingObserver {
   int? _textureId;
   int texW = 0, texH = 0;
   int _boundSession = 0;
+  DappleSession? _owner;
+  void Function()? _releaseOwner;
+
+  bool bindOwner(DappleSession session) {
+    if (_disposed || _view == ffi.nullptr) return false;
+    if (identical(_owner, session)) return true;
+    void drain() {
+      if (identical(_owner, session)) bindSession(0);
+    }
+    if (!session.attachView(drain)) return false;
+    try {
+      bindSession(session.address);
+    } catch (_) {
+      session.detachView(drain);
+      rethrow;
+    }
+    _owner = session;
+    _releaseOwner = () => session.detachView(drain);
+    return true;
+  }
+
   bool _disposed = false;
   bool _resizing = false;
 
@@ -126,8 +148,11 @@ class GpuViewBackend with WidgetsBindingObserver {
   /// Renders from this session (DappleSession.address). Blocks for at most one frame in flight; call with 0 before closing a session.
   void bindSession(int address) {
     if (_disposed || _view == ffi.nullptr) return;
-    _boundSession = address;
     _bind(_view, ffi.Pointer<ffi.Void>.fromAddress(address));
+    _releaseOwner?.call();
+    _releaseOwner = null;
+    _owner = null;
+    _boundSession = address;
   }
 
   /// Latest wins. Returns the sequence number.
@@ -216,13 +241,13 @@ class GpuViewBackend with WidgetsBindingObserver {
 
   void dispose() {
     if (_disposed) return;
+    bindSession(0);
     _disposed = true;
     WidgetsBinding.instance.removeObserver(this);
     final id = _textureId;
     _textureId = null;
     if (_view != ffi.nullptr) {
       _setCb(_view, ffi.nullptr.cast<ffi.NativeFunction<_FrameFnC>>(), ffi.nullptr);
-      _bind(_view, ffi.nullptr);
     }
     _callable?.close();
     _callable = null;

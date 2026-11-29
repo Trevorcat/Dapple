@@ -2,10 +2,10 @@
 // Shader: point.comp. Mirrors the CPU point head (point::CpuFrame::headGainTone + LutSampler).
 #include <cstring>
 
-#include "color.h"
+#include "src/color/color.h"
 #include "engine/nodes/gpu_common.h"
-#include "film_skin.h"
-#include "hdr_field.h"
+#include "src/film/film_skin.h"
+#include "src/adjustments/tone/hdr_field.h"
 
 namespace dapple::engine::gpu {
 

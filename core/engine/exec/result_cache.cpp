@@ -2,7 +2,7 @@
 
 #include <algorithm>
 
-#include "mem_probe.h"
+#include "src/support/mem_probe.h"
 
 namespace dapple::engine {
 

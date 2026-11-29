@@ -17,12 +17,12 @@
 #include <string>
 #include <vector>
 
-#include "colour_space.h"
+#include "src/color/colour_space.h"
 #include "dapple/dapple_c.h"
 #include "dapple/encode.h"
 #include "dapple/motion_photo.h"
 #include "dapple/ultrahdr.h"
-#include "exif_writer.h"
+#include "src/io/exif_writer.h"
 
 namespace fs = std::filesystem;
 using namespace dapple;

@@ -4,18 +4,19 @@ import '../models.dart';
 import 'live_bridge.dart';
 import 'merge_engine.dart';
 
-enum ToolKind { hdr, pano, live }
+enum ToolKind { hdr, pano, live, focus }
 
 extension ToolKindText on ToolKind {
   /// Result name used in toasts and badges.
-  String get resultName => switch (this) { ToolKind.hdr => 'HDR', ToolKind.pano => '全景', ToolKind.live => '动态照片' };
+  String get resultName => switch (this) { ToolKind.hdr => 'HDR', ToolKind.pano => '全景', ToolKind.live => '动态照片', ToolKind.focus => '景深' };
   String get runningTitle => switch (this) {
         ToolKind.hdr => '正在合成 HDR',
         ToolKind.pano => '正在拼接全景',
         ToolKind.live => '正在生成动态照片',
+        ToolKind.focus => '正在合成景深',
       };
-  String get engineKind => this == ToolKind.pano ? 'pano' : 'hdr';
-  PhotoKind get photoKind => switch (this) { ToolKind.hdr => PhotoKind.hdr, ToolKind.pano => PhotoKind.pano, ToolKind.live => PhotoKind.live };
+  String get engineKind => this == ToolKind.focus ? 'focus' : (this == ToolKind.pano ? 'pano' : 'hdr');
+  PhotoKind get photoKind => switch (this) { ToolKind.hdr => PhotoKind.hdr, ToolKind.pano => PhotoKind.pano, ToolKind.live => PhotoKind.live, ToolKind.focus => PhotoKind.focus };
 }
 
 /// One candidate in the source strip. Unchecked candidates stay in the strip and can be checked again.
@@ -80,6 +81,7 @@ class MergeDraft {
 
   /// The engine options (dapple_c.h).
   Map<String, dynamic> options({String quality = 'full', int longEdge = 0}) {
+    if (kind == ToolKind.focus) return {'base': baseIndex, 'align': align, 'quality': quality, 'longEdge': longEdge};
     if (kind == ToolKind.hdr) {
       return {'base': baseIndex, 'deghost': deghost, 'align': align, 'quality': quality, 'longEdge': longEdge};
     }

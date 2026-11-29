@@ -7,8 +7,8 @@
 #include "engine/graph/node.h"
 #include "engine/nodes/point/kernels.h"
 #include "engine/nodes/vignette/vignette_kernel.h"
-#include "parallel.h"
-#include "tone_hist.h"
+#include "src/support/parallel.h"
+#include "src/adjustments/tone/tone_hist.h"
 
 namespace dapple {
 

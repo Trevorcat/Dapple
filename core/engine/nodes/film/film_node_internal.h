@@ -5,9 +5,9 @@
 #include <vector>
 
 #include "engine/nodes/film/film_nodes.h"
-#include "film_internal.h"
-#include "film_kernels.h"
-#include "film_spatial.h"
+#include "src/film/film_internal.h"
+#include "src/film/film_kernels.h"
+#include "src/film/film_spatial.h"
 
 namespace dapple::engine::filmnode {
 

@@ -14,6 +14,7 @@ import 'conn_card.dart';
 import 'import_flow.dart';
 import '../tools/launcher.dart';
 import 'photo_tile.dart';
+import 'capture_collection_page.dart';
 
 /// 照片 tab: top bar, connection card, day groups, "新到 N 张" pill, empty state.
 class HomePage extends StatefulWidget {
@@ -84,6 +85,19 @@ class _HomePageState extends State<HomePage> {
 
   Widget _body(BuildContext context) {
     final groups = app.groups;
+    final byMember = <String, DetectedGroup>{};
+    final coverIds = <String>{};
+    if (!app.selectMode) {
+      final visible = {for (final g in groups) for (final ph in g.photos) ph.id};
+      for (final collection in app.captureCollections) {
+        // A filtered view exposes originals rather than hiding partial groups.
+        if (!collection.photoIds.every(visible.contains)) continue;
+        final cover = app.photos.firstWhere((ph) => collection.photoIds.contains(ph.id)).id;
+        coverIds.add(cover);
+        for (final id in collection.photoIds) { byMember[id] = collection; }
+      }
+    }
+    final rows = {for (final g in groups) g: g.photos.where((ph) => !byMember.containsKey(ph.id) || coverIds.contains(ph.id)).toList()};
     // the floating capsule (tabs, or the selection actions) covers the bottom edge: the last row ends above it
     final bottomPad = widget.wide && !app.selectMode ? 24.0 : floatBarClearance(context);
     return CustomScrollView(
@@ -99,15 +113,18 @@ class _HomePageState extends State<HomePage> {
         if (app.isEmpty)
           SliverFillRemaining(hasScrollBody: false, child: _Empty(app: app))
         else
-          for (final g in groups) ...[
+          for (final g in groups.where((g) => rows[g]!.isNotEmpty)) ...[
             SliverToBoxAdapter(child: _GroupHeader(app: app, group: g)),
             // wide windows: the grid keeps the page margins (the title, the cards and the group headers sit on them), both sides
             SliverPadding(
               padding: EdgeInsets.symmetric(horizontal: widget.wide ? Sp.l : 0),
               sliver: SliverGrid(
                 delegate: SliverChildBuilderDelegate(
-                  (context, i) => PhotoTile(app: app, photo: g.photos[i]),
-                  childCount: g.photos.length,
+                  (context, i) {
+                    final photo = rows[g]![i], collection = byMember[rows[g]![i].id];
+                    return collection == null ? PhotoTile(app: app, photo: photo) : CollectionCover(app: app, group: collection);
+                  },
+                  childCount: rows[g]!.length,
                 ),
                 gridDelegate: widget.wide
                     ? const SliverGridDelegateWithMaxCrossAxisExtent(

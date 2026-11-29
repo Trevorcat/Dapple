@@ -27,7 +27,7 @@
 #include "engine/nodes/detail/detail.h"
 #include "engine/nodes/grain/grain.h"
 #include "engine/nodes/nr/nr.h"
-#include "spatial.h"
+#include "src/image/spatial.h"
 
 namespace fs = std::filesystem;
 using namespace dapple;
@@ -242,9 +242,10 @@ int editBench(const std::vector<std::string>& args) {
     const std::string pj = toJson(sc.params);
     std::vector<Row> e2e;
     if (!quick) {
-    e2e.push_back({"exact: dapple_session_render(1600)", timeMs(repeat, [&] {
+    e2e.push_back({"frame: dapple_session_render_frame(1600)", timeMs(repeat, [&] {
                      DappleImage im{};
-                     dapple_session_render(sess, pj.c_str(), nullptr, 1600, &im);
+                     DappleFrameRequest request{};request.size=sizeof request;request.long_edge=1600;
+                     dapple_session_render_frame(sess, pj.c_str(), nullptr, &request, &im, nullptr);
                      dapple_free_image(&im);
                    })});
     e2e.push_back({"exact: dapple_session_analyze_params_json", timeMs(repeat, [&] {

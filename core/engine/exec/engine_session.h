@@ -3,7 +3,7 @@
 //
 // renderFrame() builds the frame's one graph (GraphBuilder, from the frame's draft blocks), computes the node keys, evaluates its table
 // nodes through the ResultCache (host_tables.cpp; the assembled bake in kBakeSlot), then plans the same graph and runs it on the GPU executor
-// where it supports the plan (gpu_dispatch.cpp), else on the CpuExecutor. The C layer keeps everything in front of it (parsing, LUT, scaled
+// where it supports the plan (gpu_dispatch.cpp), otherwise the CPU executor on that same graph. The C layer keeps everything in front of it (parsing, LUT, scaled
 // source, proxy). The session's ResultCache also holds the GPU executor's device copies (device slots) under one budget.
 #include <atomic>
 #include <cstdint>
@@ -57,23 +57,43 @@ TableKeys effectiveTableKeys(const Graph& g, const ParamSet& ps, int nLattice);
 struct FrameJob {
   const EditParams& params;
   engine::point::Params& point;
-  const SourceImage& src;
+  // A real complete working image, or null until an explicit host consumer.
+  // A bounded table guide must never masquerade as this source.
+  const SourceImage* hostWorking = nullptr;
+  const SourceImage* tableGuide = nullptr;
   const SourceImage* proxy = nullptr;
   const CameraProfile& camera;
   const Lut3D* lut = nullptr;
+  FrameJob(const EditParams& p,engine::point::Params& resolved,const SourceImage& host,const SourceImage* tone,
+           const CameraProfile& profile,const Lut3D* table,FrameRequest rq={},FastOptions fast={},SourceStore* pixels=nullptr)
+      :params(p),point(resolved),hostWorking(&host),tableGuide(&host),proxy(tone),camera(profile),lut(table),
+       request(std::move(rq)),fastOptions(std::move(fast)),store(pixels){}
+  FrameJob(const EditParams& p,engine::point::Params& resolved,const CameraProfile& profile,const Lut3D* table=nullptr)
+      :params(p),point(resolved),camera(profile),lut(table){}
   FrameRequest request;       // bakeSize = n as the C layer resolved it
   FastOptions fastOptions;
-  // The full-resolution source for the GPU executor (the CPU executors read `src`, which may be a scaled copy of it: the GPU
-  // resizes the store to src's size itself). Null = this frame is CPU only.
+  // Canonical immutable pixels shared by executor bindings. The working extent
+  // is explicit; a missing host binding is prepared from this store by the engine.
   SourceStore* store = nullptr;
   float resizeSharpen = 0.f;  // extra output sharpening when the GPU downscales (export), 0 for frames
-  // GPU only: render from the store resized to this long edge, whatever `src` is (tests / bench that bake from the full image).
-  // 0 = the size of `src` (the C layer passes its CPU-scaled copy).
-  int srcLongEdge = 0;
   // GPU only, zero readback (docs/engine/present.md): the final 8-bit picture is copied into this image, which belongs to the
   // presenter (hal::ExternalImage: VkImage + layouts + semaphores). On success FrameResult::rgba stays null and `external` is
   // set; when the GPU cannot take the frame the CPU result is returned in rgba as usual (the presenter uploads it).
   const hal::ExternalImage* gpuTarget = nullptr;
+  GpuTarget outputTarget{};
+  std::function<void(int,int)> onOutputSize;
+  // Physical execution choices; all entry adapters share the frame's ParamSet/Graph.
+  ExecMode mode = ExecMode::Whole;
+  int tile = 0;
+  std::size_t memoryBudget = 0;
+  bool cpuOnly = false;
+  bool forceStream = false;
+  ResultCache* executorCache = nullptr;
+  ExecStats* executionStats = nullptr;
+  std::function<void()> beforeExec;
+  std::function<const ImageF*(int,int,int,int)> sourceWindow;
+
+
   // CPU time the C layer spent before the engine call (film exposure match, point::resolve): reported in FrameResult::cpu
   double matchMs = 0, rendererMs = 0;
   // Video frames (docs/engine/pipeline-architecture.md section 30): non-null = the clamped, display-encoded float frame goes here instead of the
@@ -81,9 +101,17 @@ struct FrameJob {
   ImageF* outFloat = nullptr;
   // Video clips: the frame-global solves (dehaze, detail base) are found under the keys of frame index 0, i.e. they are held from the reference frame.
   bool holdSolves = false;
+  // Explicit specification extent, independent of table-guide dimensions.
+  // Host-only jobs default to their real working image dimensions. Callers
+  // requesting another source specification provide it once, before dispatch.
+  int workingWidth = 0,workingHeight = 0;
+  std::pair<int,int> workingExtent() const;
+  bool sceneReferred() const { return store ? store->sceneReferred() : hostWorking ? hostWorking->sceneReferred : tableGuide ? tableGuide->sceneReferred : true; }
+  const SourceImage& tables() const { return *(tableGuide ? tableGuide : hostWorking); }
 };
 
 struct FrameResult {
+  bool sinkOutput = false;
   std::uint8_t* rgba = nullptr;  // malloc()ed, the caller free()s
   int w = 0, h = 0;
   bool hasAnalysis = false;
@@ -176,45 +204,21 @@ class EngineSession {
   void useGpuExecutor(IGpuExecutor* x, bool force);
   // Test seam: the next `count` GPU runs of this session fail with this classification before touching the device.
   void injectGpuFailure(GpuFailure f, int count);
-  // Full-picture export of the baked pipeline on the GPU (tiles of `tile` px, frame-global solves from a sweep over all tiles).
-  // Same pixels the app exports on the GPU path: lattice 65, Lanczos downscale to outLongEdge with a little output sharpening.
-  struct GpuExport {
-    const EditParams& params;
-    engine::point::Params& point;
-    const SourceImage& image;   // full resolution (the tables are baked from it)
-    SourceStore& store;         // the same pixels, for the executor
-    const CameraProfile& camera;
-    const Lut3D* lut = nullptr;
-    int outLongEdge = 0;        // 0 = natural size
-    int tile = 0;               // 0 = 2048 (1024 on unified memory)
-    float resizeSharpen = 0.2f;
-    int latticeN = 65;          // lattice size of the bake
-    bool forceStream = false;   // tests: never keep the source resident
-    GpuTarget target{};         // target.sink receives the tiles
-    std::function<void(int w, int h)> onSize{};  // the output size, called before the first tile (allocate the destination here)
-  };
-  // 0 = done, 1 = the GPU cannot / did not do it (nothing written to the sink beyond what an aborted run left; the caller renders on the CPU),
-  // -1 = cancelled / failed hard (err).
-  int exportGpu(GpuExport& job, GpuStats* stats, std::string* err);
 
  private:
   // The frame's blocks before the bake (the builder's wiring), at the size of the executor tried first.
   struct FrameDraft {
+    bool gpu=false;
     point::Blocks point;
     std::shared_ptr<const local::Frame> local;
     FrameBlocks blocks;
-    bool gpu = false;
     FrameView view() const { return FrameView{&point, &blocks}; }
   };
-  FrameDraft draftFrame(const FrameJob& job, bool gpu) const;
+  FrameDraft draftFrame(const FrameJob& job,bool gpu) const;
   bool gpuUsable(const FrameJob& job) const;
   // One plan on the GPU with the selection of 5.9. 0 = out filled, 1 = CPU takes the frame, -1 = failed (forced), -2 = cancelled.
   int runOnGpu(const GpuRun& run, GpuOut& out);
   int renderGpu(FrameJob& job, const ParamSet& ps, const BakedLut& bake, const FrameDraft& draft, FrameResult& out);
-  // renderExact on the GPU executor (the exact variant: ToneColourExact through a dense lattice bake): 0 = `out` holds the frame, 1 = the CPU takes it,
-  // -1 = failed / cancelled (err)
-  int renderExactGpu(const EditParams& params, const engine::point::Params& point, const SourceImage& src, const ExactOptions& opt, Image8& out,
-                     std::string* err);
   std::shared_ptr<const std::vector<float>> overflowFor(const ParamSet& ps, int n);
   hal::Api gpuLastApi_ = hal::Api::Null;
   IGpuExecutor* gpuExecutor();

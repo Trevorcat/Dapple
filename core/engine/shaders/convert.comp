@@ -8,11 +8,18 @@ layout(std140, binding = 0) uniform P {
   ivec4 s;  // w, h (of the chunk), destination x, y of the chunk
 } u;
 layout(binding = 1, std430) readonly buffer In { float v[]; };
-layout(binding = 2, rgba16f) uniform writeonly image2D uOut;
+#ifndef OUT_FMT
+#define OUT_FMT rgba16f
+#endif
+layout(binding = 2, OUT_FMT) uniform writeonly image2D uOut;
 
 void main() {
   const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
   if (p.x >= u.s.x || p.y >= u.s.y) return;
   const int i = 3 * (p.y * u.s.x + p.x);
+#ifdef FULL_FLOAT
+  imageStore(uOut, p + u.s.zw, vec4(v[i], v[i + 1], v[i + 2], 1.0));
+#else
   imageStore(uOut, p + u.s.zw, vec4(h16(v[i]), h16(v[i + 1]), h16(v[i + 2]), 1.0));
+#endif
 }

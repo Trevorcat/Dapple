@@ -2,14 +2,34 @@
 
 namespace {
 
+// Build before acquiring match/worker locks. A match worker never takes the
+// source/device gate while the frame waits for its match lock.
+void ensureFilmProxy(DappleSession* session){
+  {std::lock_guard lock(session->matchMtx);if(session->keyProxy)return;}
+  auto proxy=capi::sourceGuide(session,256);
+  if(!proxy)throw std::runtime_error(proxy.error().message);
+  std::lock_guard lock(session->matchMtx);if(!session->keyProxy)session->keyProxy=std::move(*proxy);
+}
+void ensurePhotoId(DappleSession* session){
+  std::call_once(session->photoIdOnce,[&]{
+    std::lock_guard<std::recursive_mutex> sourceLock(session->lazyMtx);
+    if(!session->source.linear.empty()){
+      session->photoId=aimask::photoIdOf(session->source.linear.data.data(),session->source.linear.width,session->source.linear.height);return;
+    }
+    std::shared_ptr<engine::SourceStore> source;
+    {std::lock_guard lock(session->storeMtx);source=session->store;}
+    if(!source)throw std::runtime_error("photo identity needs a canonical source");
+    const int w=source->width(),h=source->height();std::vector<float> samples(256*256*3);
+    for(int j=0;j<256;++j){const int y=std::min(h-1,(2*j+1)*h/512);std::size_t pitch=0;
+      const auto* row=source->window(0,y,w,1,pitch);if(!row)throw std::runtime_error("photo identity sample is unavailable");
+      for(int i=0;i<256;++i){const int x=std::min(w-1,(2*i+1)*w/512);std::copy_n(row+x*3,3,samples.data()+(j*256+i)*3);}}
+    session->photoId=aimask::photoIdFromSamples(samples.data(),w,h);
+  });
+}
+
 // Computes (and stores in the session's key list) the film match of `params`. The caller holds s->matchMtx (filmCache and the proxy belong to it).
 FilmExposure computeFilmMatch(DappleSession* s, const EditParams& params, const std::string& lutFile, const std::string& key, bool interactive, bool uncached, float warmPrintEv = std::nanf("")) {
-  if (!s->keyProxy) {
-    auto kp = std::make_shared<SourceImage>();
-    kp->sceneReferred = s->source.sceneReferred;
-    kp->linear = resizeToLongEdge(s->source.linear, 256);
-    s->keyProxy = std::move(kp);
-  }
+  if(!s->keyProxy)throw std::runtime_error("film proxy was not prepared before matching");
   std::shared_ptr<const Lut3D> lut;
   if (!lutFile.empty()) lut = loadLut(lutFile);
   s->filmCache.proxyOwner = s->keyProxy;
@@ -129,10 +149,11 @@ EditParams withFilmKey(DappleSession* s, EditParams params, const char* lutPath,
   // skin protection: the id prefix of this photo's AI planes (faceskin / bodyskin); the engine looks them up in the raster store and does nothing when they are not there
   params.filmSkinPhoto.clear();
   if (params.filmSkin > 0.f && !params.filmStock.empty() && !isModernId(params.filmStock)) {
-    std::call_once(s->photoIdOnce, [s] { s->photoId = aimask::photoIdOf(s->source.linear.data.data(), s->source.linear.width, s->source.linear.height); });
+    ensurePhotoId(s);
     params.filmSkinPhoto = "ai:" + s->photoId;
   }
   if (params.filmStock.empty() || isModernId(params.filmStock) || std::getenv("DAPPLE_FILM_MATCH_OFF")) return params;
+  ensureFilmProxy(s);
   const std::string lutFile = lutPath && lutPath[0] ? lutPath : params.lutPath;
   // DAPPLE_FILM_MATCH_UNCACHED=1: the match as before section 26 (full key, every solve from scratch, no calibration warm-up): the A/B switch of the drag bench
   const char* ue = std::getenv("DAPPLE_FILM_MATCH_UNCACHED");
@@ -354,18 +375,13 @@ char* dapple_session_film_pad_json(DappleSession* session, const char* params_js
           setError("null session");
           return nullptr;
         }
-        if (!ensureSource(session)) return nullptr;
+        ensureFilmProxy(session);
         EditParams params;
         if (!parseParams(params_json, params)) return nullptr;
         const std::string lutFile = params.lutPath;
         FilmPadInfo pad;
         {
           std::lock_guard<std::mutex> lock(session->keyMtx);
-          if (!session->keyProxy) {
-            session->keyProxy = std::make_shared<SourceImage>();
-            session->keyProxy->sceneReferred = session->source.sceneReferred;
-            session->keyProxy->linear = resizeToLongEdge(session->source.linear, 256);
-          }
           std::shared_ptr<const Lut3D> lut;
           if (!lutFile.empty()) lut = loadLut(lutFile);
           pad = filmPadFor(params, *session->camera, lut.get(), *session->keyProxy);

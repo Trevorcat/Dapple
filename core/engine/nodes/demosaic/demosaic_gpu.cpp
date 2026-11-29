@@ -13,6 +13,8 @@
 #include <mutex>
 
 #include "engine/exec/gpu_runtime.h"
+#include "engine/exec/gpu_executor.h"
+#include "engine/exec/device_source.h"
 #include "engine/exec/sched_diag.h"
 #include <cstdio>
 #include <filesystem>
@@ -32,6 +34,10 @@ namespace {
 using Clock = std::chrono::steady_clock;
 double msSince(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 constexpr std::uint64_t kWaitNs = 30ull * 1000 * 1000 * 1000;
+std::atomic<void (*)()>& tileBoundaryHook() {
+  static std::atomic<void (*)()> hook{nullptr};
+  return hook;
+}
 
 struct U {
   std::int32_t dims[4], org[4], io[4];
@@ -71,6 +77,14 @@ constexpr int kTabFloats = kTapOff + 49;
 
 struct GpuDemosaic::Impl {
   hal::Device* dev = nullptr;
+  std::shared_ptr<Access> access;
+  struct Scope {
+    std::unique_ptr<Access::Turn> turn;
+    bool ok;
+    Scope(Impl& owner, bool cleanup, std::string& error)
+        : turn(owner.access ? owner.access->acquire(cleanup, error) : nullptr), ok(!owner.access || bool(turn)) {}
+    explicit operator bool() const { return ok; }
+  };
   bool half = false;
   int lx = 16, ly = 16, rwg = 256;
   int tile = 0, period = 0;
@@ -80,6 +94,7 @@ struct GpuDemosaic::Impl {
   Cfa cfa = Cfa::Bayer;
   int xt = 1, extra = 0;
   bool hf = false;  // half-resolution path (Desc::half): window = 2 x tile + 6, two passes (scale, reconstruction)
+  bool deviceOutput = false;
   void release() {
     for (hal::BufferH* b : {&staging, &mosaic, &tab, &tabDev, &S, &G, &D, &Hh, &readback, &readback2})
       if (*b) dev->destroy(*b);
@@ -88,11 +103,15 @@ struct GpuDemosaic::Impl {
   }
 };
 
-std::unique_ptr<GpuDemosaic> GpuDemosaic::create(hal::Device& dev, bool half, std::string& err) {
+std::unique_ptr<GpuDemosaic> GpuDemosaic::create(hal::Device& dev, bool half, std::string& err,
+                                             std::shared_ptr<Access> access) {
   std::unique_ptr<GpuDemosaic> g(new GpuDemosaic);
   g->p_ = std::make_unique<Impl>();
   g->p_->dev = &dev;
+  g->p_->access = std::move(access);
   g->p_->half = half;
+  Impl::Scope scope(*g->p_, false, err);
+  if (!scope) return nullptr;
   engine::gpu::workgroupShape(dev.caps(), g->p_->lx, g->p_->ly, g->p_->rwg);
   (void)err;
   return g;
@@ -100,12 +119,15 @@ std::unique_ptr<GpuDemosaic> GpuDemosaic::create(hal::Device& dev, bool half, st
 
 GpuDemosaic::~GpuDemosaic() {
   if (p_) {
+    Impl::Scope scope(*p_, true, err_);
+    if (!scope) return;
     p_->dev->waitIdle();
     p_->release();
   }
 }
 
-hal::Status GpuDemosaic::run(const Desc& d, Rect roi, float* out, std::size_t strideFloats, int tile, GpuStats* st) {
+hal::Status GpuDemosaic::run(const Desc& d, Rect roi, float* out, std::size_t strideFloats, int tile, GpuStats* st,
+                            const DeviceOutput* deviceOutput) {
   using hal::Status;
   Impl& P = *p_;
   hal::Device& dev = *P.dev;
@@ -113,7 +135,19 @@ hal::Status GpuDemosaic::run(const Desc& d, Rect roi, float* out, std::size_t st
   GpuStats local;
   GpuStats& S_ = st ? *st : local;
   S_ = GpuStats{};
+  struct WaitTimer {
+    Impl& owner; GpuStats& stats; double before;
+    ~WaitTimer() { if (owner.access) stats.turnWaitMs = owner.access->waitedMs() - before; }
+  } waitTimer{P, S_, P.access ? P.access->waitedMs() : 0};
   if (roi.empty()) return Status::Ok;
+  if (deviceOutput && (out || !deviceOutput->image || deviceOutput->owner != &dev ||
+      deviceOutput->image.fmt != (P.half ? hal::Format::RGBA16F : hal::Format::RGBA32F) ||
+      deviceOutput->image.d != 1 || deviceOutput->x < 0 || deviceOutput->y < 0 ||
+      std::int64_t(deviceOutput->x) + roi.w() > deviceOutput->image.w ||
+      std::int64_t(deviceOutput->y) + roi.h() > deviceOutput->image.h)) {
+    err_ = "invalid demosaic device target owner, extent, offset or format";
+    return Status::InvalidArgument;
+  }
   const bool hf = d.half && d.cfa == Cfa::XTrans;  // half-resolution: roi and output in half-resolution pixels, window of 2 x tile + 6 samples
   const int H = hf ? 3 : haloOf(d), per = d.period;
   tile = std::max(16, tile);
@@ -127,7 +161,9 @@ hal::Status GpuDemosaic::run(const Desc& d, Rect roi, float* out, std::size_t st
     Clock::time_point t;
     ~SetupTimer() { s.setupMs = std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
   };
-  if (P.tile != tile || P.cfa != d.cfa || P.period != per || P.xt != (cand ? 1 : 0) || P.extra != E || P.hf != hf) {
+  if (P.tile != tile || P.cfa != d.cfa || P.period != per || P.xt != (cand ? 1 : 0) || P.extra != E || P.hf != hf || P.deviceOutput != bool(deviceOutput)) {
+    Impl::Scope scope(P, false, err_);
+    if (!scope) return Status::DeviceLost;
     SetupTimer setupTimer{S_, tSetup};
     dev.waitIdle();
     P.release();
@@ -146,9 +182,11 @@ hal::Status GpuDemosaic::run(const Desc& d, Rect roi, float* out, std::size_t st
     if (s == Status::Ok && d.cfa == Cfa::XTrans && !hf) s = mk(dBytes, hal::MemKind::DeviceLocal, true, &P.D);  // candidates: red / blue differences x 4 directions
     if (s == Status::Ok && cand) s = mk(planeBytes * 4, hal::MemKind::DeviceLocal, true, &P.Hh);       // candidates: 4 derivatives
     const hal::Format of = P.half ? hal::Format::RGBA16F : hal::Format::RGBA32F;
-    if (s == Status::Ok) s = dev.createImage({of, std::uint32_t(tile), std::uint32_t(tile), 1}, &P.out);
-    if (s == Status::Ok) s = mk(std::uint64_t(tile) * tile * hal::bytesPerTexel(of), hal::MemKind::Readback, false, &P.readback);
-    if (s == Status::Ok) s = mk(std::uint64_t(tile) * tile * hal::bytesPerTexel(of), hal::MemKind::Readback, false, &P.readback2);
+    if (!deviceOutput) {
+      if (s == Status::Ok) s = dev.createImage({of, std::uint32_t(tile), std::uint32_t(tile), 1}, &P.out);
+      if (s == Status::Ok) s = mk(std::uint64_t(tile) * tile * hal::bytesPerTexel(of), hal::MemKind::Readback, false, &P.readback);
+      if (s == Status::Ok) s = mk(std::uint64_t(tile) * tile * hal::bytesPerTexel(of), hal::MemKind::Readback, false, &P.readback2);
+    }
     if (s != Status::Ok) {
       err_ = dev.lastError();
       P.release();
@@ -184,12 +222,14 @@ hal::Status GpuDemosaic::run(const Desc& d, Rect roi, float* out, std::size_t st
     }
     P.tile = tile, P.cfa = d.cfa, P.period = per, P.xt = cand ? 1 : 0, P.extra = E, P.hf = false;
     }
+    P.deviceOutput = bool(deviceOutput);
   } else {
     S_.deviceBytes = 0;
   }
   // tables: colour index per cell, period, black table
+  std::vector<float> hostTable(kTabFloats);
   {
-    float* t = static_cast<float*>(P.tab.mapped);
+    float* t = hostTable.data();
     std::memset(t, 0, 40 * 4);
     for (int i = 0; i < per * per; ++i) t[i] = float(d.cfa4[i]);
     t[36] = float(per), t[37] = float(d.blackRows), t[38] = float(d.blackCols);
@@ -251,11 +291,17 @@ hal::Status GpuDemosaic::run(const Desc& d, Rect roi, float* out, std::size_t st
       std::memcpy(h + 1728, T.g, sizeof T.g);
       std::memcpy(h + 3456, T.sup, sizeof T.sup);
     }
+  }
+  {
+    Impl::Scope scope(P, false, err_);
+    if (!scope) return Status::DeviceLost;
+    std::memcpy(P.tab.mapped, hostTable.data(), std::uint64_t(kTabFloats) * 4);
     dev.flush(P.tab, 0, std::uint64_t(kTabFloats) * 4);
   }
   std::uint32_t cfaBits[4] = {0, 0, 0, 0};
   for (int i = 0; i < per * per; ++i) cfaBits[i >> 4] |= std::uint32_t(d.cfa3[i] & 3) << ((i & 15) * 2);
   std::vector<int> xs(std::size_t(tile) + 2 * H);
+  std::vector<std::uint16_t> hostWindow((std::uint64_t(wwE) * whE + 1) / 2 * 2);
   struct Joiner {
     std::thread* t;
     ~Joiner() {
@@ -274,7 +320,7 @@ hal::Status GpuDemosaic::run(const Desc& d, Rect roi, float* out, std::size_t st
       const int rw = t.w(), rh = t.h(), cw = hf ? 2 * rw + 6 : rw + 2 * H, ch = hf ? 2 * rh + 6 : rh + 2 * H;
       auto t0 = Clock::now();
       // window of the mosaic, coordinate mapped
-      std::uint16_t* win = static_cast<std::uint16_t*>(P.staging.mapped);
+      std::uint16_t* win = hostWindow.data();
       const int wx0 = hf ? 2 * t.x0 - 3 : t.x0 - H, wy0 = hf ? 2 * t.y0 - 3 : t.y0 - H, cwE = cw + 2 * E, chE = ch + 2 * E;
       const bool xin = wx0 - E >= 0 && wx0 - E + cwE <= d.width;
       xs.resize(std::size_t(cwE));
@@ -287,22 +333,35 @@ hal::Status GpuDemosaic::run(const Desc& d, Rect roi, float* out, std::size_t st
           for (int i = 0; i < cwE; ++i) drow[i] = srow[xs[std::size_t(i)]];
       }
       const std::uint64_t winBytes = (std::uint64_t(cwE) * chE + 1) / 2 * 4;
-      dev.flush(P.staging, 0, winBytes);
       U u{};
       u.dims[0] = cw, u.dims[1] = ch, u.dims[2] = rw, u.dims[3] = rh;
       u.org[0] = pmod(wx0, per), u.org[1] = pmod(wy0, per), u.org[2] = pmod(wx0, d.blackCols), u.org[3] = pmod(wy0, d.blackRows);
       u.io[0] = cwE, u.io[1] = 0, u.io[2] = 0, u.io[3] = E;
+      if (deviceOutput) {
+        u.io[1] = deviceOutput->x + tx - roi.x0;
+        u.io[2] = deviceOutput->y + ty - roi.y0;
+      }
       std::memcpy(u.cfa, cfaBits, 16);
       for (int c = 0; c < 4; ++c) u.wb[c] = d.wb[c];
       u.sc[0] = d.invSpan, u.sc[1] = d.clampOut ? 1.f : 0.f, u.sc[2] = d.hot && !hf ? 1.f : 0.f;
       for (int c = 0; c < 3; ++c) u.m0[c] = d.m[c], u.m1[c] = d.m[3 + c], u.m2[c] = d.m[6 + c];
       S_.prepMs += msSince(t0);
+      const int rbi = int(S_.tiles & 1);
+      hal::BufferH& rbuf = rbi ? P.readback2 : P.readback;
+      // A host reader must finish before this buffer is written again; never join while holding the device turn.
+      if (out && pend[rbi].joinable()) pend[rbi].join();
       t0 = Clock::now();
+      {
+      Impl::Scope scope(P, false, err_);
+      if (!scope) return Status::DeviceLost;
+      std::memcpy(P.staging.mapped, hostWindow.data(), winBytes);
+      dev.flush(P.staging, 0, winBytes);
       auto cl = dev.begin();
       if (!cl) {
         err_ = dev.lastError();
         return Status::DeviceLost;
       }
+      hal::ImageH tileOutput = deviceOutput ? deviceOutput->image : P.out;
       static const int skipMask = std::getenv("DEMO_SKIP") ? std::atoi(std::getenv("DEMO_SKIP")) : 0;  // diagnostics: skip dispatch n
       int passNo = 0;
       auto disp = [&](const char* nm, hal::PipelineH ph, std::initializer_list<hal::BufferH> bufs, hal::ImageH* img, int gw, int gh, bool lds = false) {
@@ -323,33 +382,33 @@ hal::Status GpuDemosaic::run(const Desc& d, Rect roi, float* out, std::size_t st
       cl->barrier(hal::kAll);
       disp("scale", P.pScale, {P.mosaic, P.tabDev, P.S}, nullptr, cw, ch);
       if (hf) {
-        disp("half", P.pO, {P.S, P.tabDev}, &P.out, rw, rh);
+        disp("half", P.pO, {P.S, P.tabDev}, &tileOutput, rw, rh);
       } else if (cand) disp("green", P.pG, {P.S, P.G, P.tabDev}, nullptr, cw, ch, true);
       else disp("green", P.pG, {P.S, P.G}, nullptr, cw, ch);
       if (hf) {
       } else if (bay) {
-        disp("out", P.pO, {P.S, P.G}, &P.out, rw, rh);
+        disp("out", P.pO, {P.S, P.G}, &tileOutput, rw, rh);
       } else if (cand) {
         disp("chroma", P.pC, {P.S, P.G, P.D, P.tabDev}, nullptr, cw, ch, true);
         disp("deriv", P.pH, {P.S, P.G, P.D, P.Hh, P.tabDev}, nullptr, cw, ch, true);
-        disp("select+out", P.pO, {P.S, P.G, P.D, P.Hh}, &P.out, rw, rh, true);
+        disp("select+out", P.pO, {P.S, P.G, P.D, P.Hh}, &tileOutput, rw, rh, true);
       } else {
         disp("chroma", P.pC, {P.S, P.G, P.D}, nullptr, rw + 2, rh + 2);
-        disp("out", P.pO, {P.G, P.D}, &P.out, rw, rh);
+        disp("out", P.pO, {P.G, P.D}, &tileOutput, rw, rh);
       }
-      const int rbi = int(S_.tiles & 1);
-      hal::BufferH& rbuf = rbi ? P.readback2 : P.readback;
       if (out) {
-        if (pend[rbi].joinable()) pend[rbi].join();  // the conversion of the tile two before must have finished reading this buffer
         cl->copyImageToBuffer(P.out, rbuf, hal::Rect2{0, 0, std::uint32_t(rw), std::uint32_t(rh)}, 0);
       }
       hal::FenceH f;
-      Status s = dev.submit(*cl, &f);
-      if (s == Status::Ok) s = dev.wait(f, kWaitNs);
+      const auto queueStart=Clock::now();
+      Status s = dev.submit(*cl, &f);S_.queueMs+=msSince(queueStart);
+      if (s == Status::Ok) {const auto waitStart=Clock::now();s = dev.wait(f, kWaitNs);S_.waitMs+=msSince(waitStart);}
       if (s != Status::Ok) {
         err_ = dev.lastError();
         return s;
       }
+      ++S_.uploadCalls; S_.uploadBytes += winBytes;
+      if (out) { ++S_.readbackCalls; S_.readbackBytes += std::uint64_t(rw) * rh * hal::bytesPerTexel(P.half ? hal::Format::RGBA16F : hal::Format::RGBA32F); }
       S_.submit = dev.stats(f);
       for (const hal::PassTime& pt : dev.passTimes(f)) {
         auto it = std::find_if(S_.passTimes.begin(), S_.passTimes.end(), [&](const hal::PassTime& q) { return q.name == pt.name; });
@@ -357,10 +416,10 @@ hal::Status GpuDemosaic::run(const Desc& d, Rect roi, float* out, std::size_t st
         else it->ms += pt.ms;
       }
       S_.gpuMs += msSince(t0);
+      if (out) dev.invalidate(rbuf, 0, std::uint64_t(rw) * rh * hal::bytesPerTexel(P.half ? hal::Format::RGBA16F : hal::Format::RGBA32F));
+      }
       if (out) {
         t0 = Clock::now();
-        const std::uint64_t texel = hal::bytesPerTexel(P.half ? hal::Format::RGBA16F : hal::Format::RGBA32F);
-        dev.invalidate(rbuf, 0, std::uint64_t(rw) * rh * texel);
         const unsigned char* src = static_cast<const unsigned char*>(rbuf.mapped);
         // the read-back memory is slow to read from one core (a phone measured 0.5 - 7 s for 40 MP on one thread): rows are split over a few threads
         const bool halfOut = P.half;
@@ -396,6 +455,7 @@ hal::Status GpuDemosaic::run(const Desc& d, Rect roi, float* out, std::size_t st
         S_.readbackMs += msSince(t0);
       }
       ++S_.tiles;
+      if (auto hook = tileBoundaryHook().load(std::memory_order_acquire)) hook();
     }
   for (std::thread& th : pend)
     if (th.joinable()) th.join();
@@ -404,20 +464,74 @@ hal::Status GpuDemosaic::run(const Desc& d, Rect roi, float* out, std::size_t st
 }
 
 // ---- the backend the decoder uses (demosaic_backend.h) -----------------------------------------------------------------------------------------
-// Its own device, created on the first use through the same selection as the executor (Vulkan -> GLES 3.1, DAPPLE_GPU_API forces one). The provider of
-// the executor (gpu_iface.h) hands out executors and Vulkan handles but no hal::Device; a second device in the process is cheap (the node needs 30 - 80 MB
-// of buffers) and keeps this file out of the executor's files. The runtime switch (dapple_gpu_set_enabled / DAPPLE_GPU / debug.dapple.gpu) is honoured.
+// Runtime reconstruction shares the renderer's Context, generation and device gate.
+// Explicit low-level HAL tests remain independent of the runtime provider.
 namespace {
 std::atomic<void (*)()>& probeStartHook() {
   static std::atomic<void (*)()> h{nullptr};
   return h;
 }
+class SharedAccess final : public GpuDemosaic::Access {
+ public:
+  explicit SharedAccess(std::shared_ptr<engine::gpu::Context> owner) : owner_(std::move(owner)) {
+    engine::gpu::DeviceTurn turn(owner_->gate(), engine::gpu::DeviceGate::Prio::Background, "demosaic owner");
+    epoch_ = owner_->epoch();
+    device_ = &owner_->core().dev();
+    api_ = hal::apiName(device_->caps().api);
+    key_ = device_->caps().key();
+  }
+  struct Held final : Turn {
+    engine::gpu::DeviceTurn turn;
+    explicit Held(engine::gpu::Context& owner)
+        : turn(owner.gate(), engine::gpu::DeviceGate::Prio::Background, "demosaic") {}
+  };
+  std::unique_ptr<Turn> acquire(bool cleanup, std::string& error) override {
+    auto held = std::make_unique<Held>(*owner_);
+    waited_ += held->turn.waitedMs();
+    if (!cleanup) {
+      if (!engine::gpu::runtimeEnabled()) return error = "GPU runtime switch off", nullptr;
+      if (!current()) return error = "demosaic device generation changed", nullptr;
+      if (device_->state() == hal::DeviceState::Lost) {
+        lost_ = true;
+        return error = "demosaic device lost", nullptr;
+      }
+    }
+    return held;
+  }
+  double waitedMs() const override { return waited_; }
+  bool current() const { return owner_->epoch() == epoch_; }
+  bool matches(const std::shared_ptr<engine::gpu::Context>& owner) const { return owner.get() == owner_.get() && current(); }
+  bool lost() const { return lost_; }
+  hal::Device& device() const { return *device_; }
+  const std::string& api() const { return api_; }
+  const std::string& key() const { return key_; }
+  const std::shared_ptr<engine::gpu::Context>& context() const { return owner_; }
+
+ private:
+  // Context retains lost Core generations; the node always destroys handles on
+  // this original device, never on whichever Core happens to be current later.
+  std::shared_ptr<engine::gpu::Context> owner_;
+  hal::Device* device_ = nullptr;
+  std::uint64_t epoch_ = 0;
+  std::string api_, key_;
+  double waited_ = 0;
+  bool lost_ = false;
+};
 class DeviceBackend final : public GpuBackend {
  public:
+  ~DeviceBackend() override { trim(); }
+  const void* deviceIdentityForTest() override {
+    std::lock_guard<std::mutex> lk(mu_);
+    return gpu_ && access_ ? &access_->device() : nullptr;
+  }
   bool available(std::string& why) override {
     if (!engine::gpu::runtimeEnabled()) return why = "GPU runtime switch off", false;
-    std::lock_guard<std::mutex> lk(mu_);
-    return ensure(why);
+    std::unique_lock<std::mutex> lk(mu_);
+    const bool ready = ensure(why);
+    const bool recover = !ready && access_ && access_->lost() && access_->current();
+    lk.unlock();
+    if (recover) if (auto* provider = engine::gpuProvider()) provider->recover(why);
+    return ready;
   }
   // The verdict (docs/engine/pipeline-architecture.md 32.11): GPU node or CPU node, for a whole frame and for a region, by measurement on this device. Probes of
   // 2048 x 1536 (frame) and 1024 x 576 (region) synthetic samples with the file's pattern / matrices, GPU with the read-back the decoder does, CPU on every
@@ -450,14 +564,14 @@ class DeviceBackend final : public GpuBackend {
   }
   bool trim() override {
     std::lock_guard<std::mutex> lk(mu_);
-    if (!gpu_ && !dev_) return false;
-    if (dev_) dev_->waitIdle();
-    gpu_.reset();  // its buffers first (they live on dev_)
-    dev_.reset();  // the second device of the process (the executor has its own): driver memory, pipelines, descriptor pools
+    if (!gpu_ && !deviceGpu_ && !access_) return false;
+    gpu_.reset();  // destructor acquires the original owner's gate, even after an epoch change
+    deviceGpu_.reset();
+    access_.reset();  // release only our owner reference, never the shared render device
     return true;
   }
   bool run(const Desc& d, Rect roi, float* out, std::size_t stride, std::string& why) override {
-    std::lock_guard<std::mutex> lk(mu_);
+    std::unique_lock<std::mutex> lk(mu_);
     if (!ensure(why)) return false;
     GpuStats st;
     const hal::Status s = gpu_->run(d, roi, out, stride, tile_, &st);
@@ -469,13 +583,71 @@ class DeviceBackend final : public GpuBackend {
     }
     if (s != hal::Status::Ok) {
       why = gpu_->error();
-      if (s == hal::Status::DeviceLost) failed_ = "device lost";  // no retry in this process: the CPU node takes over
+      const bool recover = s == hal::Status::DeviceLost && access_->current() && engine::gpu::runtimeEnabled();
+      gpu_.reset();
+      deviceGpu_.reset();
+      access_.reset();
+      verdicts_.clear();
+      lk.unlock();
+      // Recovery/self-tests take their own turns. Never call them under this
+      // backend mutex or a device turn; the current caller falls back to CPU.
+      if (recover) if (auto* provider = engine::gpuProvider()) provider->recover(why);
       return false;
     }
     return true;
   }
+  std::unique_ptr<engine::SourceStore> deviceSource(const Desc& d, Rect roi, const ShotMetadata& metadata,
+                                                   bool halfStorage, std::string& why) override {
+    if (const char* forced = std::getenv("DAPPLE_DEMOSAIC_NODE"); forced && std::strcmp(forced, "cpu") == 0) {
+      why = "DAPPLE_DEMOSAIC_NODE=cpu"; return {};
+    }
+    std::unique_lock<std::mutex> lock(mu_);
+    if (!ensure(why)) return {};
+    // Shared device output is eligible independently of the legacy readback verdict.
+    // Allocation checks actual format/extent support. No speed claim is implied.
+    auto lease = engine::gpu::allocateDeviceImage(access_->context(), roi.w(), roi.h(),
+        halfStorage ? hal::Format::RGBA16F : hal::Format::RGBA32F, true);
+    if (!lease) { why = lease.error().message; return {}; }
+    if (!deviceIntoLocked(d, roi, **lease, why)) return {};
+    return std::make_unique<engine::gpu::DeviceSourceStore>(*lease, metadata);
+  }
+  bool deviceInto(const Desc& d, Rect roi, const engine::DeviceImageLease& lease, std::string& why) override {
+    if (const char* forced = std::getenv("DAPPLE_DEMOSAIC_NODE"); forced && std::strcmp(forced, "cpu") == 0) {
+      why = "DAPPLE_DEMOSAIC_NODE=cpu"; return false;
+    }
+    std::unique_lock<std::mutex> lock(mu_);
+    if (!ensure(why)) return false;
+    return deviceIntoLocked(d, roi, lease, why);
+  }
 
  private:
+  bool deviceIntoLocked(const Desc& d, Rect roi, const engine::DeviceImageLease& lease, std::string& why) {
+    const bool halfStorage = lease.image.fmt == hal::Format::RGBA16F;
+    if (lease.context != access_->context() || lease.epoch != access_->context()->epoch() ||
+        !lease.completed || lease.completed->load() || !lease.image || !lease.lifetime ||
+        (lease.image.fmt != hal::Format::RGBA32F && !halfStorage) || roi.w() <= 0 || roi.h() <= 0 ||
+        lease.image.w < std::uint32_t(roi.w()) || lease.image.h < std::uint32_t(roi.h())) {
+      why = "foreign, published or undersized reconstruction target"; return false;
+    }
+    if (!deviceGpu_ || residentHalf_ != halfStorage) {
+      deviceGpu_.reset(); deviceGpu_ = GpuDemosaic::create(access_->device(), halfStorage, why, access_); residentHalf_ = halfStorage;
+    }
+    if (!deviceGpu_) return false;
+    GpuDemosaic::DeviceOutput target{lease.image, &access_->device(), 0, 0};
+    GpuStats stats; const auto status = deviceGpu_->run(d, roi, nullptr, 0, tile_, &stats, &target);
+    if (lease.transfers) {
+      auto& t=*lease.transfers;t.mosaicUploads+=stats.uploadCalls;t.mosaicUploadBytes+=stats.uploadBytes;
+      ++t.reconstructionWindows;t.reconstructionPixels+=std::uint64_t(roi.w())*roi.h();
+      t.reconstructionPrepNs+=std::uint64_t(stats.prepMs*1e6);t.reconstructionSetupNs+=std::uint64_t(stats.setupMs*1e6);
+      t.reconstructionQueueNs+=std::uint64_t(stats.queueMs*1e6);t.reconstructionWaitNs+=std::uint64_t(stats.waitMs*1e6);
+      t.reconstructionTurnWaitNs+=std::uint64_t(stats.turnWaitMs*1e6);
+    }
+    if (status != hal::Status::Ok || !access_->current() || (d.cancelCur && d.cancelCur->load() != d.cancelMine)) {
+      why = status == hal::Status::Ok ? "cancelled or device generation changed" : deviceGpu_->error(); return false;
+    }
+    // run already waited its bounded submissions; never publish a partial tile.
+    lease.completed->store(true, std::memory_order_release); return true;
+  }
   static constexpr int kMaxAttempts = 3;  // measurements per process and kind while each one was contended
   struct Verdict {
     bool full = true, region = true;
@@ -504,7 +676,7 @@ class DeviceBackend final : public GpuBackend {
     engine::gpu::cacheConfig(&dir, &app, &fp);
     char key[200];
     const bool hf = d.half && d.cfa == Cfa::XTrans;
-    std::snprintf(key, sizeof key, "%s|%s|%s|%s|%d|%d|%d|%d%s", fp.c_str(), app.c_str(), hal::apiName(dev_->caps().api), dev_->caps().key().c_str(), int(d.cfa), d.xtMode, d.hot ? 1 : 0, 3, hf ? "|half1" : "");
+    std::snprintf(key, sizeof key, "%s|%s|%s|%s|%d|%d|%d|%d%s", fp.c_str(), app.c_str(), access_->api().c_str(), access_->key().c_str(), int(d.cfa), d.xtMode, d.hot ? 1 : 0, 4, hf ? "|half1" : "");
     if (!dir.empty()) {
       char nm[96];
       std::snprintf(nm, sizeof nm, "demosaic_verdict_%016llx.txt", (unsigned long long)std::hash<std::string>{}(key));
@@ -533,6 +705,7 @@ class DeviceBackend final : public GpuBackend {
               std::to_string(int(engine::sched::fixedWorkMs(0))) + " ms");
     std::string contended = place.ok() ? "" : "no full-speed placement (" + engine::sched::describe(place.after()) + ")";
     if (interactionActive()) contended += contended.empty() ? "a finger on a control" : ", a finger on a control";
+    bool gpuFailed = false;
     if (auto h = probeStartHook().load()) h();
     const int sizes[2][2] = {{2048, 1536}, {1024, 576}};
     const int shrink = small ? 8 : 1;  // tests: the same probe on 1/8 of the edge
@@ -556,10 +729,18 @@ class DeviceBackend final : public GpuBackend {
       using Ck = std::chrono::steady_clock;
       auto ms = [](Ck::time_point t) { return std::chrono::duration<double, std::milli>(Ck::now() - t).count(); };
       double g = 1e30, c = 1e30;
-      if (gpu_->run(p, all, out.data(), std::size_t(all.w()) * 3, tile_) == hal::Status::Ok)  // warm-up: pipelines, allocation
+      auto gpuRun = [&] {
+        GpuStats stats;
+        const auto status = gpu_->run(p, all, out.data(), std::size_t(all.w()) * 3, tile_, &stats);
+        if (stats.turnWaitMs > 1.0 && contended.find("device turn") == std::string::npos)
+          contended += contended.empty() ? "device turn contention" : ", device turn contention";
+        if (status != hal::Status::Ok) gpuFailed = true;
+        return status;
+      };
+      if (gpuRun() == hal::Status::Ok)  // same scheduling as runtime, including warm-up
         for (int rep = 0; rep < 3; ++rep) {
           const auto t0 = Ck::now();
-          if (gpu_->run(p, all, out.data(), std::size_t(all.w()) * 3, tile_) != hal::Status::Ok) { g = 1e30; break; }
+          if (gpuRun() != hal::Status::Ok) { g = 1e30; break; }
           g = std::min(g, ms(t0));
         }
       double cr[2] = {0, 0};
@@ -573,6 +754,12 @@ class DeviceBackend final : public GpuBackend {
       if (interactionActive() && contended.find("finger") == std::string::npos) contended += contended.empty() ? "a finger on a control" : ", a finger on a control";
       v.ms[k * 2] = g < 1e29 ? g : -1.0, v.ms[k * 2 + 1] = c;
       (k == 0 ? v.full : v.region) = hf ? g * 1.3 < c : g < c;  // half-resolution path: the GPU must win clearly (the probe is small, the real frame adds read-back and window upload per tile)
+    }
+    if (gpuFailed) {
+      // Failed measurements are not evidence that this device's node is slow.
+      // Let run() report/recover the transient failure instead of caching CPU.
+      v.full = v.region = true;
+      contended += contended.empty() ? "GPU measurement failed" : ", GPU measurement failed";
     }
     v.provisional = !contended.empty();
     v.note = noteOf(v, v.provisional ? (", measured under load: " + contended + ", not cached").c_str() : "");
@@ -590,32 +777,33 @@ class DeviceBackend final : public GpuBackend {
   std::map<int, Verdict> verdicts_;
 
   bool ensure(std::string& why) {
-    if (gpu_) return true;
-    if (!failed_.empty()) return why = failed_, false;
-    hal::DeviceOptions o;
-    hal::Selection sel = hal::selectDevice(o);
-    if (!sel.device) {
-      for (const hal::Attempt& a : sel.attempts) failed_ += (failed_.empty() ? "" : "; ") + a.detail;
-      if (failed_.empty()) failed_ = "no GPU device";
-      return why = failed_, false;
-    }
-    dev_ = std::move(sel.device);
-    std::string err;
-    gpu_ = GpuDemosaic::create(*dev_, true, err);
+    if (!engine::gpu::runtimeEnabled()) return why = "GPU runtime switch off", false;
+    // Provider startup/self-tests happen before taking any device turn.
+    auto owner = engine::gpu::sharedContext(&why);
+    if (!owner) return false;
+    if (gpu_ && access_ && access_->matches(owner)) return true;
+    gpu_.reset();  // cleanup uses the saved old owner/device, not owner->core()
+    deviceGpu_.reset();
+    access_.reset();
+    verdicts_.clear();
+    access_ = std::make_shared<SharedAccess>(std::move(owner));
+    gpu_ = GpuDemosaic::create(access_->device(), true, why, access_);
 #if defined(__ANDROID__) || defined(__APPLE__)
     tile_ = 512;  // planes of a tile stay small on a phone (candidate planes are 68 B per pixel)
 #endif
-    return true;
+    return bool(gpu_);
   }
   std::mutex mu_;
-  std::unique_ptr<hal::Device> dev_;
+  std::shared_ptr<SharedAccess> access_;
   std::unique_ptr<GpuDemosaic> gpu_;
-  std::string failed_;
+  std::unique_ptr<GpuDemosaic> deviceGpu_;
+  bool residentHalf_ = false;
   int tile_ = 1024;
 };
 }  // namespace
 
 void setProbeStartHookForTest(void (*hook)()) { probeStartHook().store(hook); }
+void setTileBoundaryHookForTest(void (*hook)()) { tileBoundaryHook().store(hook, std::memory_order_release); }
 
 void installGpuBackend() {
   static DeviceBackend backend;

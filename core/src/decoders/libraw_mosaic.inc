@@ -105,12 +105,74 @@ bool bindLibRawThreads() {
 }
 }  // namespace
 
+Result<RawPreparationInfo> probeRawPreparation(const std::filesystem::path& path) {
+  PathDatastream stream(path);if(!stream.valid())return fail("Cannot open "+pathToUtf8(path));
+  auto raw=std::make_unique<LibRaw>();
+  if(int rc=raw->open_datastream(&stream);rc!=LIBRAW_SUCCESS)return fail("LibRaw open failed: "+std::string(libraw_strerror(rc)));
+  RawPreparationInfo info;const auto& id=raw->imgdata.idata;const auto& sizes=raw->imgdata.sizes;
+  auto* internal=raw->get_internal_data_pointer();libraw_decoder_info_t decoder{};
+  raw->get_decoder_info(&decoder);
+  info.rawWidth=sizes.raw_width;info.rawHeight=sizes.raw_height;info.activeWidth=sizes.width;info.activeHeight=sizes.height;
+  info.metadataBytes=internal->unpacker_data.meta_length;
+  if(raw->is_floating_point()||id.colors!=3||!(id.filters==9||id.filters>1000)||
+      (decoder.decoder_flags&(LIBRAW_DECODER_OWNALLOC|LIBRAW_DECODER_3CHANNEL|LIBRAW_DECODER_LEGACY_WITH_MARGINS|LIBRAW_DECODER_UNSUPPORTED_FORMAT|LIBRAW_DECODER_NOTSET))){
+    info.reason="non-scalar, floating or decoder-owned unpack layout";return info;
+  }
+  if(internal->internal_output_params.fuji_width){info.reason="rotated unpack allocation layout";return info;}
+  // Match LibRaw unpack.cpp's allocation extent, including hidden margins,
+  // its eight extra rows and any larger declared row pitch. Never infer this
+  // from the active sensor rectangle alone.
+  info.rawWidth=std::max(int(sizes.raw_width),int(sizes.width)+int(sizes.left_margin));
+  info.rawHeight=std::max(int(sizes.raw_height),int(sizes.height)+int(sizes.top_margin));
+  if(info.rawWidth<=0||info.rawHeight<=0||info.rawWidth>65535||info.rawHeight>65535||info.activeWidth<=0||info.activeHeight<=0){info.reason="invalid unpack extent";return info;}
+  info.rowBytes=std::max<std::uint64_t>(sizes.raw_pitch,std::uint64_t(info.rawWidth)*2);
+  info.rawAllocationBytes=info.rowBytes*(std::uint64_t(info.rawHeight)+8);
+  info.mosaicCopyBytes=std::uint64_t(info.activeWidth)*info.activeHeight*2;
+  // Planning allowance: the raw allocation and final mosaic coexist; reserve
+  // three additional raw-size work areas plus fixed decoder/tile workspace.
+  // This is deliberately not the RGB/dcraw 30 B/active-pixel model. Actual
+  // high-water measurements remain necessary for each unpack family.
+  info.planningPeakBytes=info.rawAllocationBytes*4+info.mosaicCopyBytes+info.metadataBytes+(64ull<<20);
+  info.scalar16=true;info.reason="scalar16 raw layout plus conservative planning workspace (requires measured peak validation)";return info;
+}
+
+// Reuse the codec's required pre-demosaic calibration before exposing scalar
+// samples to the common Bayer/X-Trans node. This is a loader capability, not a
+// manufacturer route; unsupported packed-image preparation retains LibRaw RGB.
+class MosaicPreparedRaw final : public LibRaw {
+ public:
+  ~MosaicPreparedRaw() { releasePreparation(); }
+  bool needsPackedImagePreparation() {
+    // Loader members are intentionally hidden outside LIBRAW_LIBRARY_BUILD;
+    // use its public decoder identity, not camera make/model routing.
+    libraw_decoder_info_t decoder{};get_decoder_info(&decoder);
+    return decoder.decoder_name&&std::strcmp(decoder.decoder_name,"canon_600_load_raw()")==0&&
+           imgdata.sizes.width<imgdata.sizes.raw_width;
+  }
+  int prepareScalarSamples() {
+    if (!is_phaseone_compressed() || (!imgdata.rawdata.raw_alloc &&
+        !(imgdata.process_warnings&LIBRAW_WARN_RAWSPEED3_PROCESSED))) return LIBRAW_SUCCESS;
+    raw2image_start();
+    phase_one_allocate_tempbuffer();
+    prepared_=true;
+    if (!imgdata.rawdata.raw_image) return LIBRAW_UNSUFFICIENT_MEMORY;
+    int status=phase_one_subtract_black(static_cast<ushort*>(imgdata.rawdata.raw_alloc),imgdata.rawdata.raw_image);
+    if (status==0 && imgdata.params.use_p1_correction) status=phase_one_correct();
+    return status;
+  }
+  void releasePreparation() noexcept {
+    if (prepared_) { phase_one_free_tempbuffer(); prepared_=false; }
+  }
+ private:
+  bool prepared_=false;
+};
+
 Result<MosaicImage> decodeRawMosaic(const std::filesystem::path& path, const DecodeOptions& options) {
   (void)options;
   const auto tOpen = std::chrono::steady_clock::now();
   PathDatastream stream(path);
   if (!stream.valid()) return fail("Cannot open " + pathToUtf8(path));
-  auto raw = std::make_unique<LibRaw>();
+  auto raw = std::make_unique<MosaicPreparedRaw>();
   auto& params = raw->imgdata.params;
   params.output_color = 4;
   params.output_bps = 16;
@@ -134,6 +196,25 @@ Result<MosaicImage> decodeRawMosaic(const std::filesystem::path& path, const Dec
   if (id.filters == 0) return none("no colour filter array (sRAW / monochrome / linear data): no demosaic needed");
   if (id.colors != 3) return none("four-colour sensor: LibRaw demosaic");
   const bool xtrans = id.filters == 9, bayer = id.filters > 1000;
+  if (bayer) {
+    // LibRaw's packed filter word describes eight rows, not merely the first
+    // 2x2 cell. Do not silently reinterpret non-periodic scalar CFAs as Bayer.
+    for (int y=0;y<8;++y) for (int x=0;x<2;++x)
+      if ((raw->COLOR(y,x)&3)!=(raw->COLOR(y%2,x)&3))
+        return none("non-periodic scalar CFA requires codec reconstruction");
+    int count[3]={0,0,0};
+    int colors[4];
+    for (int y=0;y<2;++y) for (int x=0;x<2;++x) {
+      const int encoded=raw->COLOR(y,x)&3;
+      const int channel=encoded==3?1:encoded;
+      colors[y*2+x]=channel;++count[channel];
+    }
+    if (count[0]!=1 || count[1]!=2 || count[2]!=1 ||
+        !((colors[0]==1&&colors[3]==1)||(colors[1]==1&&colors[2]==1)))
+      return none("scalar CFA is not a one-red two-diagonal-green one-blue Bayer cell");
+  }
+  if (raw->needsPackedImagePreparation())
+    return none("codec calibration requires its packed-image preparation");
   if (!xtrans && !bayer) return none("unsupported filter layout");
   const bool timing = std::getenv("DAPPLE_DECODE_TIMING") != nullptr;
   const auto t0 = std::chrono::steady_clock::now();
@@ -150,6 +231,8 @@ Result<MosaicImage> decodeRawMosaic(const std::filesystem::path& path, const Dec
     }).join();
   else unpackRc = raw->unpack();
   if (unpackRc != LIBRAW_SUCCESS) return fail("LibRaw unpack failed: " + std::string(libraw_strerror(unpackRc)));
+  if (const int status=raw->prepareScalarSamples();status!=LIBRAW_SUCCESS)
+    return fail("LibRaw scalar calibration failed: "+std::string(libraw_strerror(status)));
   const auto t1 = std::chrono::steady_clock::now();
   if (!raw->imgdata.rawdata.raw_image) return none("the format delivers 3 / 4-channel data, not a 16-bit mosaic");
   if (raw->imgdata.rawdata.ioparams.fuji_width) return none("Fuji rotated sensor layout: LibRaw demosaic");
@@ -270,6 +353,7 @@ Result<MosaicImage> decodeRawMosaic(const std::filesystem::path& path, const Dec
   const int copyH = std::min(int(S.height), int(S.raw_height) - int(S.top_margin)), copyW = std::min(int(S.width), int(S.raw_width) - int(S.left_margin));
   if (copyH != m.height || copyW != m.width) return none("raw buffer smaller than the active area");
   parallelRows(m.height, [&](int y) { std::memcpy(&m.data[std::size_t(y) * m.width], src + (std::size_t(y) + S.top_margin) * pitch + S.left_margin, std::size_t(m.width) * 2); });
+  raw->releasePreparation();
   raw->recycle();
   {  // one-line stage log (field diagnostics): the decompress of the whole frame, once per photo and mosaic-cache entry
     const auto t2 = std::chrono::steady_clock::now();
@@ -352,7 +436,7 @@ int anchorBinStep(const MosaicImage& m) {
 
 // Whether attachMosaicAnchor will compute (not read from the cache) and therefore wants the binned picture.
 bool anchorNeedsPicture(const MosaicImage& m, const std::filesystem::path& path, const DecodeOptions& options) {
-  if (!anchorEnabled()) return false;
+  if (!options.computeExposureAnchor || !anchorEnabled()) return false;
   if (!options.referenceImage.empty()) return true;
   for (const char* ext : {".jpg", ".JPG", ".jpeg", ".JPEG"}) {
     std::filesystem::path sib = path;
@@ -367,7 +451,7 @@ bool anchorNeedsPicture(const MosaicImage& m, const std::filesystem::path& path,
 // `binned` (optional): binnedOriented(m, anchorBinStep(m)) when the caller made it already (the editor's open makes it with its preview).
 void attachMosaicAnchor(ShotMetadata& meta, const MosaicImage& m, const std::filesystem::path& path, const DecodeOptions& options, std::future<Result<Image8>>* emb,
                         ImageF* binned = nullptr) {
-  if (!anchorEnabled()) return;
+  if (!options.computeExposureAnchor || !anchorEnabled()) return;
   // cached per file only when nothing outside the file can change the answer: no explicit reference image and no sibling camera JPEG (RAW+JPEG)
   bool cacheable = options.referenceImage.empty();
   for (const char* ext : {".jpg", ".JPG", ".jpeg", ".JPEG"}) {
@@ -430,7 +514,7 @@ void attachMosaicAnchor(ShotMetadata& meta, const MosaicImage& m, const std::fil
 // The embedded preview the anchor compares with, decoded on a second thread while the mosaic is fetched: only when the file's anchor is not cached yet. A FULL
 // open after the editor's preview open has it (the future's destructor would otherwise wait for a decode nobody reads: 100 - 300 ms on a phone).
 std::future<Result<Image8>> embeddedForAnchor(const std::filesystem::path& path, const DecodeOptions& options) {
-  if (!anchorEnabled() || !options.referenceImage.empty() || std::getenv("DAPPLE_NO_ASYNC_PREVIEW")) return {};
+  if (!options.computeExposureAnchor || !anchorEnabled() || !options.referenceImage.empty() || std::getenv("DAPPLE_NO_ASYNC_PREVIEW")) return {};
   std::uint64_t k[2];
   fileContentKey(path, k);
   {
@@ -438,6 +522,11 @@ std::future<Result<Image8>> embeddedForAnchor(const std::filesystem::path& path,
     if (anchorStore().count({k[0], k[1]})) return {};
   }
   return std::async(std::launch::async, [path] { return extractEmbeddedPreviewForAnchor(path); });
+}
+
+void handoffOrWait(std::future<Result<Image8>>& embedded, std::future<Result<Image8>>* fallback) {
+  if (fallback) *fallback = std::move(embedded);
+  else if (embedded.valid()) embedded.wait();
 }
 
 void logMosaicRefusal(const std::string& reason) {  // once per reason
@@ -472,6 +561,11 @@ void mosaicCacheCounters(unsigned long long* hits, unsigned long long* misses) {
 }
 
 Result<SourceImage> decodeFullFromMosaic(const std::filesystem::path& path, const DecodeOptions& options, std::string* reason) {
+  return decodeFullFromMosaic(path, options, reason, nullptr);
+}
+
+Result<SourceImage> decodeFullFromMosaic(const std::filesystem::path& path, const DecodeOptions& options, std::string* reason,
+                                       std::future<Result<Image8>>* fallback) {
   auto refuse = [&](const std::string& why) {
     if (reason) *reason = why;
     logMosaicRefusal(why);
@@ -485,12 +579,12 @@ Result<SourceImage> decodeFullFromMosaic(const std::filesystem::path& path, cons
   std::future<Result<Image8>> embedded = embeddedForAnchor(path, options);  // the embedded preview decode overlaps the decompression and the demosaic
   auto mr = mosaicCache().mosaic(path, options);
   if (!mr) {
-    if (embedded.valid()) embedded.wait();
+    handoffOrWait(embedded, fallback);
     return refuse(mr.error().message);
   }
   const std::shared_ptr<const MosaicImage> m = *mr;
   if (m->cfa == CfaKind::None) {
-    if (embedded.valid()) embedded.wait();
+    handoffOrWait(embedded, fallback);
     return refuse(m->reason);
   }
   SourceImage out;
@@ -520,6 +614,11 @@ Result<SourceImage> decodeFullFromMosaic(const std::filesystem::path& path, cons
 }
 
 Result<SourceImage> decodePreviewFromMosaic(const std::filesystem::path& path, const DecodeOptions& options, std::string* reason) {
+  return decodePreviewFromMosaic(path, options, reason, nullptr);
+}
+
+Result<SourceImage> decodePreviewFromMosaic(const std::filesystem::path& path, const DecodeOptions& options, std::string* reason,
+                                          std::future<Result<Image8>>* fallback) {
   auto refuse = [&](const std::string& why) {
     if (reason) *reason = why;
     return Result<SourceImage>(fail(why));
@@ -530,12 +629,12 @@ Result<SourceImage> decodePreviewFromMosaic(const std::filesystem::path& path, c
   std::future<Result<Image8>> embedded = embeddedForAnchor(path, options);  // the embedded preview read for the anchor overlaps the unpack
   auto mr = mosaicCache().mosaic(path, options);
   if (!mr) {
-    if (embedded.valid()) embedded.wait();
+    handoffOrWait(embedded, fallback);
     return refuse(mr.error().message);
   }
   const std::shared_ptr<const MosaicImage> m = *mr;
   if (m->cfa == CfaKind::None || !m->opcodeList3.empty()) {
-    if (embedded.valid()) embedded.wait();
+    handoffOrWait(embedded, fallback);
     return refuse(m->cfa == CfaKind::None ? m->reason : std::string("OpcodeList3 (lens warp): the picture needs the whole frame"));
   }
   // X-Trans: 3 x 3 blocks give a third of the width, which is softer than a half-size decode, so a request well above that size (the 2x view) is served by the
@@ -550,7 +649,7 @@ Result<SourceImage> decodePreviewFromMosaic(const std::filesystem::path& path, c
     if (double(options.wantLongEdge) > 1.25 * own) {
       const char* he = std::getenv("DAPPLE_XTRANS_HALF");
       if (he && std::strcmp(he, "off") == 0) {
-        if (embedded.valid()) embedded.wait();
+        handoffOrWait(embedded, fallback);
         return refuse("X-Trans: the half-size LibRaw picture is sharper than the block reduction at this size");
       }
       useHalf = true;
@@ -568,7 +667,8 @@ Result<SourceImage> decodePreviewFromMosaic(const std::filesystem::path& path, c
   if (out.linear.empty()) demosaic::binnedOrientedPair(*m, anchorBinStep(*m), &out.linear, anchorNeedsPicture(*m, path, options) ? &anchorPic : nullptr);
   const auto t2 = std::chrono::steady_clock::now();
   double anchorMs = 0;
-  std::future<void> anchor = std::async(std::launch::async, [&] {
+  std::future<void> anchor;
+  if (options.computeExposureAnchor) anchor = std::async(std::launch::async, [&] {
     const auto ta = std::chrono::steady_clock::now();
     attachMosaicAnchor(out.meta, *m, path, options, embedded.valid() ? &embedded : nullptr, &anchorPic);
     anchorMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta).count();
@@ -577,7 +677,7 @@ Result<SourceImage> decodePreviewFromMosaic(const std::filesystem::path& path, c
   // the caller's reduction (open.cpp: resizeToLongEdge to the session's long edge), here so that it overlaps the anchor: the same pixels
   if (options.wantLongEdge > 0 && std::max(out.linear.width, out.linear.height) > options.wantLongEdge) out.linear = resizeToLongEdge(out.linear, options.wantLongEdge);
   const auto t3 = std::chrono::steady_clock::now();
-  anchor.get();
+  if (anchor.valid()) anchor.get();
   {
     auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     char ln[240];
@@ -631,7 +731,7 @@ Result<SourceImage> decodeRawRegion(const std::filesystem::path& path, int x0, i
   };
   if (!mosaicPathEnabled()) return refuse("DAPPLE_DEMOSAIC=off");
   std::future<Result<Image8>> embedded;
-  const bool needAnchor = anchorEnabled();
+  const bool needAnchor = options.computeExposureAnchor && anchorEnabled();
   if (needAnchor && options.referenceImage.empty() && !std::getenv("DAPPLE_NO_ASYNC_PREVIEW")) embedded = std::async(std::launch::deferred, [&path] { return extractEmbeddedPreviewForAnchor(path); });
   const auto tr0 = std::chrono::steady_clock::now();
   auto mr = mosaicCache().mosaic(path, options);

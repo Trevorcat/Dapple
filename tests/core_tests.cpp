@@ -1,3 +1,4 @@
+#include "capi_frame.h"
 // Dependency-free unit tests for the Dapple core. Run with ctest.
 
 #include <algorithm>
@@ -13,10 +14,10 @@
 #include <string>
 
 #include "test_tmp.h"
-#include "color.h"
+#include "src/color/color.h"
 #include "colour_metrics.h"
-#include "parallel.h"
-#include "sysperf.h"
+#include "src/support/parallel.h"
+#include "src/support/sysperf.h"
 #include "dapple/camera.h"
 #include "dapple/dapple_c.h"
 #include "dapple/decoder.h"
@@ -606,7 +607,7 @@ void testCApi() {
   CHECK(dapple_session_analyze_json(nullptr) == nullptr);
 
   DappleImage img{};
-  CHECK(dapple_session_render(s, nullptr, nullptr, 0, &img) == DAPPLE_OK);
+  CHECK(dappleTestFrame(s, nullptr, nullptr, 0, &img) == DAPPLE_OK);
   CHECK(img.rgba != nullptr && std::max(img.width, img.height) == 1024);
   double mean = 0;
   if (img.rgba) {
@@ -622,7 +623,7 @@ void testCApi() {
   const fs::path cube = tmp / "id.cube";
   { std::ofstream(cube) << identityCubeText(9); }
   const std::string cubePath = u8(cube);
-  CHECK(dapple_session_render(s, "{\"exposure\": 20}", cubePath.c_str(), 256, &img) == DAPPLE_OK);
+  CHECK(dappleTestFrame(s, "{\"exposure\": 20}", cubePath.c_str(), 256, &img) == DAPPLE_OK);
   CHECK(std::max(img.width, img.height) == 256);
   double mean2 = 0;
   if (img.rgba) {
@@ -631,7 +632,7 @@ void testCApi() {
   }
   CHECK(mean2 > mean);  // +1 EV is brighter
   dapple_free_image(&img);
-  CHECK(dapple_session_render(s, "{not json", nullptr, 0, &img) == DAPPLE_ERROR);
+  CHECK(dappleTestFrame(s, "{not json", nullptr, 0, &img) == DAPPLE_ERROR);
   CHECK(std::string(dapple_last_error()).find("params") != std::string::npos);
 
   // interactive frame API: image + analysis in one call, region render
@@ -1255,7 +1256,7 @@ void testCApiPreviews(DappleSession* s) {
 
   // cropping through the C API changes the output size
   DappleImage img{};
-  CHECK(dapple_session_render(s, "{\"crop\": \"1:1\", \"straighten\": 5}", nullptr, 400, &img) == DAPPLE_OK);
+  CHECK(dappleTestFrame(s, "{\"crop\": \"1:1\", \"straighten\": 5}", nullptr, 400, &img) == DAPPLE_OK);
   CHECK(img.rgba && img.width == img.height);
   dapple_free_image(&img);
 }

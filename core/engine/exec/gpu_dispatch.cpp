@@ -1,14 +1,16 @@
 // GPU executor selection (docs/engine/pipeline-architecture.md 5.9) and the GPU renders of a session:
 //   Unsupported  this plan cannot run on the GPU -> this frame on the CPU executor, the GPU stays in use (counted by GpuReason)
-//   Transient    OOM / timeout / failed submission -> release the device copies and retry once; else this frame on the CPU
+//   Transient    release device copies and retry once only without an external sink; otherwise fail this frame
 //   DeviceLost   -> the provider rebuilds the device once (executors re-create their copies from SourceStore + tables);
-//                   a failed rebuild or a second loss gives the API up and the next one (Vulkan -> GLES 3.1 -> CPU) takes over
+//                   a failed rebuild or a second loss selects the next backend for subsequent frames
 // The provider owns the device(s); the session owns one executor per device generation, and its ResultCache holds the executor's device copies.
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 
 #include "engine/exec/engine_session_internal.h"
-#include "local_eval.h"
+#include "src/adjustments/local/local_eval.h"
 
 namespace dapple::engine {
 
@@ -123,8 +125,8 @@ int EngineSession::runOnGpu(const GpuRun& run, GpuOut& go) {
         x->release();  // drop the device copies (resident source, film tables; the cache's device slots): rebuilt from the SourceStore
         cache_.eraseIf([](const ResultCache::Entry& e) { return isDeviceSlot(e.slot); });
         frameWhy_ = "transient GPU failure: " + what;
-        if (attempt == 0) continue;
-        return 1;
+        if (attempt == 0&&!run.target.sink) continue;
+        return -1;
       case GpuFailure::DeviceLost: {
         ++stats_.gpuLost;
         totals().gpuLost.fetch_add(1, std::memory_order_relaxed);
@@ -140,9 +142,10 @@ int EngineSession::runOnGpu(const GpuRun& run, GpuOut& go) {
           }
           gpuOwned_.reset();
         }
-        return 1;
+        return -1;
       }
       default:
+        if(s!=Status::Unsupported){frameWhy_="GPU execution failed: "+what;return -1;}
         ++stats_.gpuUnsupported;
         if (go.reason == GpuReason::FilmEnlargerTiled) ++stats_.gpuEnlargerTiled;
         totals().gpuFallbacks.fetch_add(1, std::memory_order_relaxed);
@@ -156,7 +159,7 @@ int EngineSession::runOnGpu(const GpuRun& run, GpuOut& go) {
 int EngineSession::renderGpu(FrameJob& job, const ParamSet& ps, const BakedLut& bake, const FrameDraft& draft, FrameResult& out) {
   const auto t0 = Clock::now();
   point::Blocks fp = draft.point;
-  engine::point::hdrBind(job.point, job.src, fp.hdr, &bake.tone);  // single-image HDR: the field comes from the CPU source
+  if (job.hostWorking) engine::point::hdrBind(job.point, *job.hostWorking, fp.hdr, &bake.tone);
   if (!fp.supported) {
     ++stats_.gpuUnsupported;
     totals().gpuFallbacks.fetch_add(1, std::memory_order_relaxed);
@@ -167,18 +170,54 @@ int EngineSession::renderGpu(FrameJob& job, const ParamSet& ps, const BakedLut& 
   const FrameView view{&fp, &draft.blocks};
   // the GPU plan looks the frame-global solves up among the executor's device copies (the session cache's device slots): a frame whose dehaze /
   // clarity solve is still on the device skips the accumulation sweep and the solve
-  PlanRequest rq = session::request(fp.geo.outW, fp.geo.outH, ExecMode::Whole, 0, 0, view);
+  const bool outputSink=bool(job.outputTarget.sink);
+  const bool windowed=outputSink||job.mode==ExecMode::TiledExport||(job.store->supportsDeviceWindows()&&!job.store->deviceImage());
+  auto* executor=gpuExecutor();
+  if(!executor)return 1;
+  const auto& caps=executor->caps();
+  const int tile=job.tile>0?job.tile:outputSink?(caps.unifiedMemory?1024:2048):windowed?512:0;
+  PlanRequest rq=session::request(fp.geo.outW,fp.geo.outH,windowed?ExecMode::TiledExport:ExecMode::Whole,
+                                  tile,job.memoryBudget,view);
+  rq.maxSide=int(caps.maxImage2D);
   rq.device = true;
-  const Plan plan = Planner::plan(graph_, rq, &cache_);
+  rq.filmTiles=outputSink;
+  Plan plan=Planner::plan(graph_,rq,&cache_);
+  if(plan.hasFilm&&plan.mode==ExecMode::TiledExport){
+    const int want=std::min(plan.filmTileFor(1.3),std::max(64,rq.maxSide-2*(plan.maxHalo()+plan.filmHalo)));
+    if(want>plan.grid.tile){rq.tile=want;plan=Planner::plan(graph_,rq,&cache_);}
+  }
   session::notePlanned(stats_, msSince(t0));
   const std::shared_ptr<const std::vector<float>> over = overflowFor(ps, bake.n);
   GpuRun run{plan, graph_, cache_, fp, draft.blocks, *job.store, bake, over.get(), &job.point, GpuCancel{&latest_, latest_.load(std::memory_order_relaxed)}, {}, false};
-  run.target.external = job.gpuTarget;
+  run.target=job.outputTarget;run.forceStream=job.forceStream;
+  bool sinkStarted=false;
+  if(outputSink)run.target.sink=[&](int x,int y,int w,int h,const std::uint8_t* pixels,std::size_t stride){
+    sinkStarted=true;
+    return job.outputTarget.sink(x,y,w,h,pixels,stride);
+  };
+  if(job.gpuTarget)run.target.external=job.gpuTarget;
+  std::unique_ptr<std::uint8_t,decltype(&std::free)> tiledOutput(nullptr,&std::free);
+  if (windowed&&!outputSink) {
+    const auto pixels=std::uint64_t(fp.geo.outW)*fp.geo.outH;
+    if(pixels>SIZE_MAX/4) {out.error="output allocation overflow";return -1;}
+    tiledOutput.reset(static_cast<std::uint8_t*>(std::malloc(std::size_t(pixels)*4)));
+    if(!tiledOutput){out.error="out of memory";return -1;}
+    // The existing presenter accepts a final RGBA fallback. This remains a GPU
+    // image render; no complete source RGB is materialized or re-uploaded.
+    run.target.external=nullptr;
+    run.target.sink=[&](int x,int y,int w,int h,const std::uint8_t* rgba,std::size_t stride){
+      for(int row=0;row<h;++row)std::memcpy(tiledOutput.get()+(std::size_t(y+row)*fp.geo.outW+x)*4,
+                                          rgba+std::size_t(row)*stride,std::size_t(w)*4);
+      return true;
+    };
+  }
   run.interactive = job.request.interactive || job.gpuTarget != nullptr;  // a drag frame, or a frame into the presenter's image
   GpuOut go;
   const auto t1 = Clock::now();
   const int r = runOnGpu(run, go);
   if (r == 0) {
+    if(windowed){if(!outputSink)go.rgba=tiledOutput.release();go.w=fp.geo.outW;go.h=fp.geo.outH;}
+    out.sinkOutput=outputSink;
     const double ms = msSince(t1);
     stats_.execMs += ms;
     totals().execUs.fetch_add(std::uint64_t(ms * 1000.0), std::memory_order_relaxed);
@@ -196,181 +235,14 @@ int EngineSession::renderGpu(FrameJob& job, const ParamSet& ps, const BakedLut& 
     out.error = "cancelled";
     return -1;
   }
+  if(r==1&&sinkStarted){out.error="GPU capability decline after output began";return -1;}
+  if (r == 1 && go.failure != GpuFailure::None && go.failure != GpuFailure::Unsupported) {
+    out.error = go.error.empty() ? "device source GPU execution failed" : go.error;
+    return -1;  // cancellation/OOM/submission failure is not a capability decline
+  }
   if (r < 0) out.error = go.error.empty() ? "GPU frame failed" : go.error;
   return r;
 }
 
-int EngineSession::renderExactGpu(const EditParams& params, const engine::point::Params& point, const SourceImage& src, const ExactOptions& opt, Image8& out,
-                                  std::string* err) {
-  GpuProvider* pv = gpuProvider();
-  if (!gpuOverride_ && !(pv && pv->enabled())) return 1;
-  IGpuExecutor* x = gpuExecutor();
-  if (!x) return 1;
-  const int W = src.linear.width, H = src.linear.height;
-  if (W < 1 || H < 1) return 1;
-  FastOptions fo;
-  fo.spatial = SpatialQuality::Full;
-  point::Blocks fp = engine::point::resolveFrame(point, W, H, src.sceneReferred, fo, &src);
-  if (!fp.supported) return 1;
-  const std::shared_ptr<const local::Frame> lf = localadj::bind(point.p, src, false);
-  ParamInputs in;
-  in.edit = params;
-  in.frame.exact = true;
-  in.ctx.sourceId = id_;
-  in.ctx.sceneReferred = src.sceneReferred;
-  in.ctx.hasProxy = opt.hasProxy;
-  const std::shared_ptr<const film::FilmLibrary> lib = film::defaultLibrary();
-  in.ctx.filmLib = lib.get();
-  in.ctx.srcW = W;
-  in.ctx.srcH = H;
-  const ParamSet ps = ParamSet::make(std::move(in));
-  const FrameBlocks fb = resolveFrameBlocks(params, point::facts(fp, fo, src.sceneReferred), {lf.get(), fp.warp.field.get()});
-  Graph g = GraphBuilder::build(ps, FrameView{&fp, &fb});  // the exact variant: ToneColourExact, no table nodes
-  if (const ValidationResult v = g.validate(); !v.ok) {
-    if (err) *err = "engine graph: " + v.error;
-    return -1;
-  }
-  g.computeKeys(ps);
-  // The GPU evaluates the exact colour stage through the finest lattice (65^3 + the overflow lattice) baked with the exact analysis; the CPU
-  // executor remains the per-pixel reference (docs/engine/pipeline-architecture.md 21).
-  const std::shared_ptr<const BakedLut> bake = engine::point::bake(point, src, 65, nullptr, false);
-  if (!bake) return 1;
-  engine::point::hdrBind(point, src, fp.hdr, &bake->tone);
-  const bool tiled = opt.mode == ExecMode::TiledExport;
-  const int tile = opt.tile > 0 ? opt.tile : (x->caps().unifiedMemory ? 1024 : 2048);
-  PlanRequest rq = session::request(fp.geo.outW, fp.geo.outH, tiled ? ExecMode::TiledExport : ExecMode::Whole, tiled ? tile : 0, std::size_t(1) << 30,
-                                    FrameView{&fp, &fb});
-  rq.filmTiles = true;
-  rq.maxSide = int(x->caps().maxImage2D);
-  rq.device = true;
-  const Plan plan = Planner::plan(g, rq, nullptr);
-  MemorySourceStore store(src);
-  GpuRun run{plan, g, cache_, fp, fb, store, *bake, nullptr, &point, GpuCancel{&latest_, latest_.load(std::memory_order_relaxed)}, {}, false};
-  out.width = fp.geo.outW;
-  out.height = fp.geo.outH;
-  out.data.assign(std::size_t(out.width) * out.height * 3, 0);
-  if (tiled) {
-    run.target.sink = [&](int x0, int y0, int tw, int th, const std::uint8_t* rgba, std::size_t stride) {
-      for (int j = 0; j < th; ++j) {
-        const std::uint8_t* s = rgba + std::size_t(j) * stride;
-        std::uint8_t* d = out.data.data() + (std::size_t(y0 + j) * std::size_t(out.width) + std::size_t(x0)) * 3;
-        for (int i = 0; i < tw; ++i) {
-          d[3 * i] = s[4 * i];
-          d[3 * i + 1] = s[4 * i + 1];
-          d[3 * i + 2] = s[4 * i + 2];
-        }
-      }
-      return true;
-    };
-  }
-  GpuOut go;
-  const int r = runOnGpu(run, go);
-  if (r == 0) {
-    if (!tiled) {
-      if (!go.rgba || go.w != out.width || go.h != out.height) {
-        std::free(go.rgba);
-        return 1;
-      }
-      for (std::size_t i = 0, n = std::size_t(out.width) * out.height; i < n; ++i) {
-        out.data[3 * i] = go.rgba[4 * i];
-        out.data[3 * i + 1] = go.rgba[4 * i + 1];
-        out.data[3 * i + 2] = go.rgba[4 * i + 2];
-      }
-      std::free(go.rgba);
-    }
-    return 0;
-  }
-  if (r == -2) {
-    if (err) *err = "cancelled";
-    return -1;
-  }
-  if (r < 0 && err) *err = go.error;
-  return r;
-}
-
-int EngineSession::exportGpu(GpuExport& e, GpuStats* stats, std::string* err) {
-  auto bail = [&](int rc, const std::string& m) {
-    if (err) *err = m;
-    return rc;
-  };
-  GpuProvider* pv = gpuProvider();
-  if (!gpuOverride_ && !(pv && pv->enabled())) return 1;
-  IGpuExecutor* x = gpuExecutor();
-  if (!x) return 1;
-  const int W = e.image.linear.width, H = e.image.linear.height;
-  ParamInputs in;
-  in.edit = e.params;
-  in.frame.bakeSize = e.latticeN;
-  in.frame.fastAnalysis = false;
-  in.frame.noise = true;
-  in.frame.wantOverflow = true;
-  in.frame.longEdge = e.outLongEdge;
-  in.ctx.sourceId = id_;
-  in.ctx.sceneReferred = e.image.sceneReferred;
-  in.ctx.hasProxy = false;
-  in.ctx.cameraId = e.camera.id;
-  in.ctx.lutIdentity = e.lut ? std::uintptr_t(e.lut->contentId()) : 0;
-  const std::shared_ptr<const film::FilmLibrary> lib = film::defaultLibrary();
-  in.ctx.filmLib = lib.get();
-  in.ctx.srcW = W;
-  in.ctx.srcH = H;
-  FrameJob fj{e.params, e.point, e.image, nullptr, e.camera, e.lut, {}, {}, {}};
-  fj.request = in.frame;
-  fj.fastOptions.spatial = SpatialQuality::Full;
-  const ParamSet ps = ParamSet::make(std::move(in));
-
-  // the export's frame: the store downscaled to the long edge (image.cpp resizeToLongEdge), a little output sharpening after a downscale
-  int rw = W, rh = H;
-  const int srcLong = std::max(W, H);
-  const bool down = e.outLongEdge > 0 && srcLong > e.outLongEdge;
-  if (down) {
-    const double scale = double(e.outLongEdge) / srcLong;
-    rw = std::max(1, int(std::lround(W * scale)));
-    rh = std::max(1, int(std::lround(H * scale)));
-  }
-  FrameDraft draft;
-  draft.gpu = true;
-  draft.point = engine::point::resolveFrame(e.point, rw, rh, e.image.sceneReferred, fj.fastOptions, &e.image);
-  if (!draft.point.supported) return bail(1, "unsupported on the GPU: " + draft.point.why);
-  draft.local = localadj::bind(e.point.p, e.image, false);
-  draft.point.resizeSharpen = down ? e.resizeSharpen : 0.f;
-  draft.blocks = resolveFrameBlocks(e.point.p, point::facts(draft.point, fj.fastOptions, e.image.sceneReferred), {draft.local.get(), draft.point.warp.field.get()});
-
-  // one graph: its table nodes are evaluated here, then it is planned with the export's tiles
-  graph_ = GraphBuilder::build(ps, draft.view());
-  if (const ValidationResult v = graph_.validate(); !v.ok) return bail(-1, "engine graph: " + v.error);
-  graph_.computeKeys(ps);
-  FrameResult fr;
-  const std::shared_ptr<const BakedLut> bake = runHostTables(fj, ps, e.latticeN, fr);
-  if (!bake) return bail(-1, "tables");
-  point::Blocks fp = draft.point;
-  engine::point::hdrBind(e.point, e.image, fp.hdr, &bake->tone);
-  // mobile / unified memory: tile 1024 keeps the export pool near 320 MB (pixel-architecture.md 16 rule 8)
-  const int tile = e.tile > 0 ? e.tile : (x->caps().unifiedMemory ? 1024 : 2048);
-  PlanRequest rq = session::request(fp.geo.outW, fp.geo.outH, ExecMode::TiledExport, tile, std::size_t(1) << 30, FrameView{&fp, &draft.blocks});
-  rq.filmTiles = true;
-  rq.maxSide = int(x->caps().maxImage2D);
-  rq.device = true;
-  Plan plan = Planner::plan(graph_, rq, nullptr);
-  if (plan.hasFilm && plan.mode == ExecMode::TiledExport) {  // a film window grows the tile by the film's reach on every side: tiles wide enough that the windows cost at most 1.3 x (the low planes no longer need source walks: section 59)
-    const int want = std::min(plan.filmTileFor(1.3), std::max(64, rq.maxSide - 2 * (plan.maxHalo() + plan.filmHalo)));
-    if (want > plan.grid.tile) {
-      rq.tile = want;
-      plan = Planner::plan(graph_, rq, nullptr);
-    }
-  }
-  if (e.onSize) e.onSize(fp.geo.outW, fp.geo.outH);
-  const std::shared_ptr<const std::vector<float>> over = overflowFor(ps, bake->n);
-  GpuRun run{plan, graph_, cache_, fp, draft.blocks, e.store, *bake, over.get(), &e.point, GpuCancel{&latest_, latest_.load(std::memory_order_relaxed)}, e.target,
-             e.forceStream};
-  GpuOut go;
-  const int r = runOnGpu(run, go);
-  if (r == 0) {
-    if (stats) *stats = go.stats;
-    return 0;
-  }
-  if (r == -2) return bail(-1, "cancelled");
-  return bail(r, go.error);
-}
 
 }  // namespace dapple::engine

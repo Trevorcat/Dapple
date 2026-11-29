@@ -18,7 +18,6 @@ std::vector<DappleSession*>& sessionRegistry() {
   return v;
 }
 
-thread_local bool tlExportCall = false;
 
 namespace {
 thread_local std::string g_lastError;
@@ -172,7 +171,8 @@ double msSince(std::chrono::steady_clock::time_point t0) {
 
 }  // namespace capi
 
-DappleSession::DappleSession() {
+DappleSession::DappleSession(std::shared_ptr<dapple::SourceImage> backing)
+    :sourceOwned(backing?std::move(backing):std::make_shared<dapple::SourceImage>()) {
   std::lock_guard<std::mutex> lk(sessionRegistryMutex());
   sessionRegistry().push_back(this);
 }

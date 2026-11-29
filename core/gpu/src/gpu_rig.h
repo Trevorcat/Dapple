@@ -1,6 +1,6 @@
 #pragma once
 // Test / bench rig: one photo on the engine with a given GPU executor, driven through the public engine API
-// (EngineSession::renderFrame / exportGpu -> Planner -> GpuExecutor). Shared by dapple_gpu_tests and `dapple gpu-bench`.
+// (EngineSession::renderFrame -> Planner -> GpuExecutor). Shared by dapple_gpu_tests and `dapple gpu-bench`.
 //
 // A frame: tables are baked by the engine (lattice `latticeN`), `cpuSrc` is the CPU copy the bake and the frame size come from (the
 // full source, or its CPU-scaled copy); the executor reads the full-resolution `store` and resizes it to `cpuSrc`'s size itself.
@@ -64,7 +64,13 @@ struct Rig {
     job.fastOptions = fo;
     job.store = &store;
     job.resizeSharpen = resizeSharpen;
-    job.srcLongEdge = srcLongEdge;
+    if (srcLongEdge > 0) {
+      const int edge=std::max(store.width(),store.height());
+      const double scale=edge>srcLongEdge?double(srcLongEdge)/edge:1.;
+      job.workingWidth=std::max(1,int(std::lround(store.width()*scale)));
+      job.workingHeight=std::max(1,int(std::lround(store.height()*scale)));
+      if(cpuSrc.linear.width!=job.workingWidth||cpuSrc.linear.height!=job.workingHeight)job.hostWorking=nullptr;
+    }
     engine::FrameResult res;
     if (!es.renderFrame(job, res)) return err = res.error.empty() ? "render failed" : res.error, nullptr;
     w = res.w;
@@ -95,15 +101,23 @@ struct Rig {
   bool exportTiled(const EditParams& p, engine::point::Params& r, const SourceImage& full, int outLongEdge, int latticeN, int tile, bool forceStream, float resizeSharpen,
                    std::function<void(int, int)> onSize,
                    std::function<bool(int, int, int, int, const std::uint8_t*, std::size_t)> sink, engine::GpuStats* st, std::string& err, const Lut3D* lut = nullptr) {
-    engine::EngineSession::GpuExport e{p, r, full, exportStore ? *exportStore : store, cam, lut};
-    e.outLongEdge = outLongEdge;
-    e.tile = tile;
-    e.latticeN = latticeN;
-    e.forceStream = forceStream;
-    e.resizeSharpen = resizeSharpen;
-    e.onSize = std::move(onSize);
-    e.target.sink = std::move(sink);
-    return es.exportGpu(e, st, &err) == 0;
+    auto working=es.resizedSource(full,outLongEdge);
+    engine::FrameJob job{p,r,working?*working:full,nullptr,cam,lut};
+    job.tableGuide=&full;
+    job.store=exportStore?exportStore:&store;
+    job.request.bakeSize=latticeN;
+    job.request.fastAnalysis=false;
+    job.request.noise=true;
+    job.request.longEdge=outLongEdge;
+    job.fastOptions.spatial=SpatialQuality::Full;
+    job.mode=engine::ExecMode::TiledExport;job.tile=tile;
+    job.resizeSharpen=resizeSharpen;job.forceStream=forceStream;
+    job.onOutputSize=std::move(onSize);job.outputTarget.sink=std::move(sink);
+    engine::FrameResult result;
+    if(!es.renderFrame(job,result)){err=result.error;return false;}
+    std::free(result.rgba);
+    if(st)*st=result.gpu;
+    return result.executor!="cpu";
   }
 };
 

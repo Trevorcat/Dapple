@@ -5,6 +5,8 @@ import 'dart:isolate';
 import 'package:ffi/ffi.dart';
 
 import '../native/dapple_bindings.dart';
+import '../native/dapple_session.dart';
+import '../model/params.dart' show autoCorrectionParams;
 
 /// Progress / cancel memory shared with the native merge: the library writes the fraction into [cell]
 /// from its worker thread while the isolate is blocked in the call, and polls [cancel].
@@ -15,6 +17,7 @@ class MergeHandle {
   final ffi.Pointer<DappleProgressCell> cell;
   final ffi.Pointer<ffi.Int32> cancel;
   bool _disposed = false;
+  DappleSession? _archiveSession;
 
   double get fraction => _disposed ? 1 : cell.ref.fraction.clamp(0.0, 1.0).toDouble();
   int get stage => _disposed ? 0 : cell.ref.stage;
@@ -27,7 +30,9 @@ class MergeHandle {
   }
 
   void requestCancel() {
-    if (!_disposed) cancel.value = 1;
+    if (_disposed) return;
+    cancel.value = 1;
+    _archiveSession?.cancel();
   }
 
   void dispose() {
@@ -46,10 +51,13 @@ class MergeRequest {
     this.options = const {},
     this.previewJpeg,
     this.dngOut,
+    this.keepSession = false,
     this.previewEdge = 1024,
+    this.autoPreview = false,
+    this.autoStrength = .6,
   });
 
-  /// "hdr" | "pano"
+  /// "hdr" | "pano" | "focus"
   final String kind;
   final List<String> paths;
   final Map<String, dynamic> options;
@@ -58,19 +66,55 @@ class MergeRequest {
   /// When set, the merged image is rendered (engine auto correction) into this JPEG.
   final String? previewJpeg;
   final int previewEdge;
+  final bool autoPreview;
+  final double autoStrength;
 
   /// When set, the merged linear image is archived here as a linear DNG (the result becomes a normal photo).
   final String? dngOut;
+  final bool keepSession;
+
+  /// Consumes the worker's sole handle, including on archive failure or cancellation.
+  Future<MergeOutcome> finishOwned(DappleSession session, Map<String, dynamic>? report) async {
+    var transferred = false;
+    try {
+      if (handle.cancelled) return MergeOutcome.fail('cancelled', cancelled: true);
+      if (dngOut != null) {
+        handle._archiveSession = session;
+        try {
+          await session.archiveLinear(dngOut!);
+        } finally {
+          if (identical(handle._archiveSession, session)) handle._archiveSession = null;
+        }
+      }
+      if (handle.cancelled) return MergeOutcome.fail('cancelled', cancelled: true);
+      if (!keepSession) return MergeOutcome.ok(report);
+      final result = MergeOutcome.ok(report, session: session);
+      transferred = true;
+      return result;
+    } on DappleException catch (error) {
+      return MergeOutcome.fail(error.message, cancelled: handle.cancelled);
+    } finally {
+      if (!transferred) await session.close();
+    }
+  }
 }
 
 class MergeOutcome {
-  MergeOutcome.ok(this.report)
+  MergeOutcome.ok(this.report, {this._session})
       : ok = true,
         cancelled = false,
         error = null;
   MergeOutcome.fail(this.error, {this.cancelled = false})
       : ok = false,
         report = null;
+  DappleSession? _session;
+  DappleSession? takeSession() {
+    final owned = _session;
+    _session = null;
+    return owned;
+  }
+  Future<void> discard() async { await takeSession()?.close(); }
+
   final bool ok;
   final bool cancelled;
   final String? error;
@@ -148,15 +192,21 @@ class NativeMergeEngine implements MergeEngine {
   }
 
   @override
-  Future<MergeOutcome> merge(MergeRequest r) => _mergeStatic(r.kind, r.paths, jsonEncode(r.options),
-      r.handle.cell.address, r.handle.cancel.address, r.previewJpeg, r.dngOut, r.previewEdge);
+  Future<MergeOutcome> merge(MergeRequest r) async {
+    final reply = await _mergeStatic(r.kind, r.paths, jsonEncode(r.options),
+        r.handle.cell.address, r.handle.cancel.address, r.previewJpeg,
+        r.previewEdge, r.autoPreview, r.autoStrength, r.keepSession || r.dngOut != null);
+    if (reply.address == 0) return reply.outcome;
+    final session = DappleSession.adoptMerged(reply.address);
+    return r.finishOwned(session, reply.outcome.report);
+  }
 
-  static Future<MergeOutcome> _mergeStatic(String kind, List<String> paths, String options, int cellAddr,
-          int cancelAddr, String? previewJpeg, String? dngOut, int previewEdge) =>
+  static Future<({MergeOutcome outcome, int address})> _mergeStatic(String kind, List<String> paths, String options, int cellAddr,
+          int cancelAddr, String? previewJpeg, int previewEdge, bool autoPreview, double autoStrength, bool keepSession) =>
       Isolate.run(() {
         final b = _b();
         final open = b.sessionOpenMerged;
-        if (open == null) return MergeOutcome.fail('此版本的引擎不含合成功能');
+        if (open == null) return (outcome: MergeOutcome.fail('此版本的引擎不含合成功能'), address: 0);
         final arr = _strings(paths);
         final ck = kind.toNativeUtf8();
         final oj = options.toNativeUtf8();
@@ -164,52 +214,45 @@ class NativeMergeEngine implements MergeEngine {
         try {
           final s = open(arr, paths.length, ck, oj, b.progressToCell ?? ffi.nullptr, ffi.Pointer.fromAddress(cellAddr),
               ffi.Pointer.fromAddress(cancelAddr), rep);
-          final report = _take(b, rep.value);
-          if (s == ffi.nullptr) {
-            final e = _err(b);
-            return MergeOutcome.fail(e, cancelled: e == 'cancelled');
-          }
+          var transferred = false;
           try {
+            final report = _take(b, rep.value);
+            if (s == ffi.nullptr) {
+              final e = _err(b);
+              return (outcome: MergeOutcome.fail(e, cancelled: e == 'cancelled'), address: 0);
+            }
             if (previewJpeg != null) {
               Map<String, dynamic> corr = {};
-              final aj = _take(b, b.sessionAutoJson(s, 0.6));
-              if (aj != null) {
-                final m = jsonDecode(aj);
-                if (m is Map && m['correction'] is Map) corr = (m['correction'] as Map).cast<String, dynamic>();
+              // Preview correction is opt-in for every merge kind, matching the new photo's initial auto state.
+              if (autoPreview) {
+                final aj = _take(b, b.sessionAutoJson(s, autoStrength.clamp(0.0, 1.0)));
+                if (aj != null) {
+                  final m = jsonDecode(aj);
+                  if (m is Map && m['correction'] is Map) corr = autoCorrectionParams((m['correction'] as Map).cast<String, dynamic>());
+                }
               }
-              corr.remove('exposure');
               final pj = jsonEncode(corr).toNativeUtf8();
               final lp = ''.toNativeUtf8();
               final op = previewJpeg.toNativeUtf8();
               try {
-                if (b.sessionExportJpeg(s, pj, lp, previewEdge, 88, op) != dappleOk) return MergeOutcome.fail(_err(b));
+                if (b.sessionExportJpeg(s, pj, lp, previewEdge, 88, op) != dappleOk) return (outcome: MergeOutcome.fail(_err(b)), address: 0);
               } finally {
                 malloc.free(pj);
                 malloc.free(lp);
                 malloc.free(op);
               }
             }
-            if (dngOut != null) {
-              final save = b.sessionSaveLinear;
-              if (save == null) return MergeOutcome.fail('此版本的引擎不能保存合成结果');
-              final op = dngOut.toNativeUtf8();
-              final fp = 'dng'.toNativeUtf8();
-              try {
-                if (save(s, op, fp) != dappleOk) return MergeOutcome.fail(_err(b));
-              } finally {
-                malloc.free(op);
-                malloc.free(fp);
-              }
+            Map<String, dynamic>? rm;
+            if (report != null) {
+              final d = jsonDecode(report);
+              if (d is Map) rm = d.cast<String, dynamic>();
             }
+            final reply = (outcome: MergeOutcome.ok(rm), address: keepSession ? s.address : 0);
+            transferred = keepSession;
+            return reply;
           } finally {
-            b.sessionClose(s);
+            if (!transferred && s != ffi.nullptr) b.sessionClose(s);
           }
-          Map<String, dynamic>? rm;
-          if (report != null) {
-            final d = jsonDecode(report);
-            if (d is Map) rm = d.cast<String, dynamic>();
-          }
-          return MergeOutcome.ok(rm);
         } finally {
           _freeStrings(arr, paths.length);
           malloc.free(ck);

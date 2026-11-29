@@ -43,6 +43,7 @@ class FtpServer(
         fun onUploadStart(name: String) {}
         fun onUploadProgress(name: String, bytes: Long) {}
         fun onUploadDone(file: File) {}
+        fun onUploadDone(file: File, requestedName: String) { onUploadDone(file) }
         fun onUploadFailed(name: String) {}
         fun onLog(line: String) {}
     }
@@ -52,6 +53,7 @@ class FtpServer(
     private val pool = Executors.newCachedThreadPool()
     private val clients = Collections.synchronizedSet(HashSet<Socket>())
     private val clientCount = AtomicInteger(0)
+    private val publishLock = Any()
 
     val boundPort: Int get() = server?.localPort ?: -1
 
@@ -75,7 +77,9 @@ class FtpServer(
                     clients.add(c)
                     listener.onClients(clientCount.incrementAndGet())
                     pool.execute {
-                        try { Session(c).run() } catch (_: Exception) {} finally {
+                        try { Session(c).run() } catch (e: Exception) {
+                            listener.onLog("session ${c.remoteSocketAddress} ended: ${e.javaClass.simpleName}: ${e.message}")
+                        } finally {
                             clients.remove(c)
                             try { c.close() } catch (_: Exception) {}
                             listener.onClients(clientCount.decrementAndGet())
@@ -109,6 +113,7 @@ class FtpServer(
         private fun reply(line: String) {
             out.write((line + "\r\n").toByteArray(Charsets.UTF_8))
             out.flush()
+            listener.onLog("${ctl.remoteSocketAddress} -> $line")
         }
 
         private fun multi(code: Int, head: String, lines: List<String>, tail: String) {
@@ -120,16 +125,21 @@ class FtpServer(
         }
 
         fun run() {
-            ctl.soTimeout = CONTROL_TIMEOUT_MS
-            reply("220 Dapple FTP ready")
-            while (true) {
-                val line = try { input.readLine() } catch (_: SocketTimeoutException) { reply("421 Timeout"); return } ?: return
-                if (line.isBlank()) continue
-                val sp = line.indexOf(' ')
-                val cmd = (if (sp < 0) line else line.substring(0, sp)).uppercase(Locale.ROOT)
-                val arg = if (sp < 0) "" else line.substring(sp + 1).trim()
-                if (!dispatch(cmd, arg)) return
-            }
+            try {
+                ctl.soTimeout = CONTROL_TIMEOUT_MS
+                reply("220 Dapple FTP ready")
+                while (true) {
+                    val line = try { input.readLine() } catch (_: SocketTimeoutException) { reply("421 Timeout"); return } ?: return
+                    if (line.isBlank()) continue
+                    val sp = line.indexOf(' ')
+                    val cmd = (if (sp < 0) line else line.substring(0, sp)).uppercase(Locale.ROOT)
+                    val rawArg = if (sp < 0) "" else line.substring(sp + 1)
+                    val arg = if (cmd == "PASS") rawArg else rawArg.trim()
+                    // Commands only: never log passwords or other credential arguments.
+                    listener.onLog("${ctl.remoteSocketAddress} <- $cmd")
+                    if (!dispatch(cmd, arg)) return
+                }
+            } finally { closeData() }
         }
 
         private fun dispatch(cmd: String, arg: String): Boolean {
@@ -264,7 +274,10 @@ class FtpServer(
                     s.reuseAddress = true
                     s.bind(InetSocketAddress(p))
                     break
-                } catch (_: IOException) { s = null }
+                } catch (_: IOException) {
+                    try { s?.close() } catch (_: Exception) {}
+                    s = null
+                }
             }
             if (s == null) { reply("425 No passive port available"); return }
             s.soTimeout = DATA_ACCEPT_TIMEOUT_MS
@@ -351,10 +364,16 @@ class FtpServer(
             val f = resolve(arg)
             if (f == null || arg.isBlank() || f.isDirectory || f.name.startsWith(".")) { reply("553 Invalid file name"); return }
             f.parentFile?.mkdirs()
-            val part = File(f.parentFile, ".${f.name}.part")
+            // A retry may overlap the original connection. Never share its staging file.
+            val part = try { File.createTempFile(".dapple-", ".part", f.parentFile) } catch (e: IOException) {
+                listener.onLog("cannot stage ${f.name}: ${e.message}")
+                listener.onUploadFailed(f.name)
+                reply("550 Cannot create upload file")
+                return
+            }
             reply("150 Ready to receive")
             val d = openData()
-            if (d == null) { reply("425 Cannot open data connection"); return }
+            if (d == null) { part.delete(); reply("425 Cannot open data connection"); return }
             val name = f.name
             listener.onUploadStart(name)
             var total = 0L
@@ -388,11 +407,16 @@ class FtpServer(
                 reply(if (ok) "550 Empty upload" else "426 Transfer aborted")
                 return
             }
-            val dest = uniqueName(f)
-            if (part.renameTo(dest)) {
+            // Reserve and publish the final name together so parallel clients cannot overwrite each other.
+            val dest = synchronized(publishLock) {
+                uniqueName(f).takeIf { part.renameTo(it) }
+            }
+            if (dest != null) {
+                listener.onLog("stored $name: $total bytes as ${dest.name}")
                 reply("226 Transfer complete")
-                listener.onUploadDone(dest)
+                listener.onUploadDone(dest, name)
             } else {
+                listener.onLog("cannot publish $name after $total bytes")
                 part.delete()
                 listener.onUploadFailed(name)
                 reply("550 Cannot store file")

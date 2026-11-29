@@ -31,7 +31,7 @@
 #include "engine/nodes/point/point.h"
 #include "engine/exec/cpu_executor.h"
 #include "engine/exec/engine_session.h"
-#include "hdr_field.h"
+#include "src/adjustments/tone/hdr_field.h"
 #ifdef DAPPLE_HDR_GPU
 #include "engine/exec/gpu_executor.h"
 #include "gpu_rig.h"

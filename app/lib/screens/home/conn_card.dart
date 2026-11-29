@@ -6,6 +6,7 @@ import '../../state/app_state.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/controls.dart';
 import 'usb_picker_page.dart';
+import 'wireless_import_sheet.dart';
 
 /// Connection card (requirements 4.2.2): dot, title, status line, optional action, progress bar.
 class ConnCard extends StatelessWidget {
@@ -21,6 +22,8 @@ class ConnCard extends StatelessWidget {
       app.usb.cancelImport();
     } else if (app.usbCardActive && app.usb.phase == UsbPhase.ready) {
       openUsbPicker(context, app);
+    } else if (!app.usbCardActive && app.settings.ftpEnabled) {
+      openWirelessImport(context, app);
     } else {
       app.connectAction();
     }
@@ -38,7 +41,7 @@ class ConnCard extends StatelessWidget {
     };
     final wired = app.usbCardActive;
     final prog = wired ? app.usb.cardProgress : (st == ConnState.connected ? app.arrivingProgress : null);
-    final action = app.connAction;
+    final action = !wired && app.settings.ftpEnabled ? '接收照片' : app.connAction;
     if (compact) {
       return Padding(
         key: const ValueKey('conn-card-compact'),

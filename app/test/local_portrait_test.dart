@@ -49,14 +49,14 @@ Future<Rig> openPortrait(WidgetTester t, FakeLocalAi fake, AiJobResult r, {bool 
   final rig = await open(t, fake, dark: dark, phys: phys, dpr: dpr);
   await tapKey(t, 'kind-portrait');
   fake.finish(r);
-  await settle(t, 4);
+  await settle(t, 6);
   return rig;
 }
 
 /// The header buttons (对比, 分项) and the tool strip (点一下祛斑) belong to the pads body: 返回 from the chips.
 Future<void> toPads(WidgetTester t, Rig r) async {
   r.lc.showBody(LocalBody.pads);
-  await settle(t, 3);
+  await settle(t, 6);
 }
 
 /// A still press on the photo, away from the handles, held past the compare delay (380 ms): audit U4.

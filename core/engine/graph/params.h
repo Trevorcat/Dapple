@@ -42,6 +42,7 @@ struct SessionCtx {
   std::uintptr_t lutIdentity = 0;
   const film::FilmLibrary* filmLib = nullptr;
   float toneReach = 1.f;
+  int tableW = 0, tableH = 0, proxyW = 0, proxyH = 0; // actual table inputs, independent of working geometry
   int srcW = 0, srcH = 0;       // size of the (scaled) source this frame reads
   // ---- additive (film nodes) ----
   int fullLongEdge = 0;         // long edge of the full-resolution render this frame is a preview of (0 = none): scale-aware grain

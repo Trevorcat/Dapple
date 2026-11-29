@@ -31,7 +31,7 @@
 #include "dapple/ingest.h"
 #include "dapple/lut.h"
 #include "engine/nodes/point/point.h"
-#include "local_eval.h"
+#include "src/adjustments/local/local_eval.h"
 #include "engine/exec/engine_session.h"
 #include "dapple/xmp_preset.h"
 #include "eval.h"

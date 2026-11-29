@@ -231,7 +231,7 @@ void main() {
       final r = await audOpen(t, s, false, ai: fake);
       await tapKey(t, 'kind-portrait');
       fake.finish(portraitResult());
-      await settle(t, 4);
+      await settle(t, 6);
       final lc = r.lc!;
       expect(lc.selChip, PortraitChip.skin);
       final withTool = stageRect(t);

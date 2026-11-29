@@ -26,6 +26,8 @@ struct DecodeOptions {
   // half-resolution reconstruction of the cached mosaic (docs 32.12), which is at least as sharp as LibRaw's half-size picture; smaller requests stay block-reduced.
   // The mosaic preview returns its picture reduced to this long edge already (resizeToLongEdge: the pixels the caller's own reduction would give).
   int wantLongEdge = 0;
+  // Optional per-file metadata analysis; pixel decoding and all other metadata are unchanged.
+  bool computeExposureAnchor = true;
 };
 
 struct RegionParent;

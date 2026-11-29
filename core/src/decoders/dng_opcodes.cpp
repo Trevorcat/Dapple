@@ -4,7 +4,7 @@
 #include <cmath>
 #include <cstring>
 
-#include "parallel.h"
+#include "src/support/parallel.h"
 
 namespace dapple::dng {
 

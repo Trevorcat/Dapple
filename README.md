@@ -12,6 +12,10 @@ each photo automatically, and share quickly (e.g. WeChat Moments).
 * `app/` - Flutter app (calls the core through `dart:ffi`)
 * `docs/architecture.md` - layers, colour pipeline, calibration, adding cameras
 
+For Android setup, building and OPPO Find N5 / Sony α7R V debugging, see
+[`app/README.md`](app/README.md). In PowerShell, load the project environment with
+`. .\scripts\env.ps1` before invoking Flutter or ADB.
+
 ## Building the core and CLI (Windows, project-local toolchain)
 
 Every tool lives inside `tools/` (git-ignored); nothing is installed system-wide.

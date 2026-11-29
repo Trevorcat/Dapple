@@ -1,3 +1,4 @@
+#include "capi_frame.h"
 // Batch base swatches (dapple_session_base_previews): equality with the per-base interactive frame, the final-quality render within a stated tolerance, modern and
 // unknown ids, latest-wins cancellation, waiting for the interaction flag. `dapple_base_previews_tests <id>`; ids: equal cancel yield ids raw.
 // The C API is compiled in (as in export_meta_tests). `raw` skips (exit 77) without build/rawsamples.
@@ -15,7 +16,7 @@
 #include <thread>
 #include <vector>
 
-#include "color.h"
+#include "src/color/color.h"
 #include "dapple/camera.h"
 #include "dapple/dapple_c.h"
 #include "dapple/decoder.h"
@@ -169,7 +170,7 @@ static void testEqual(DappleSession* s, const char* label) {
     // the final-quality render (what the old per-base route called): coarse tables and the interactive tier stay close
     DappleImage fin{};
     const std::string pf = withFilm(params, ids[i]);
-    CHECK(dapple_session_render(s, pf.c_str(), nullptr, 96, &fin) == DAPPLE_OK);
+    CHECK(dappleTestFrame(s, pf.c_str(), nullptr, 96, &fin) == DAPPLE_OK);
     double mf;
     int xf;
     diff(got[i], take(fin), mf, xf);
@@ -211,7 +212,7 @@ static void probeTiers(DappleSession* s) {
   };
   fr(DAPPLE_FRAME_INTERACTIVE, nullptr, 0);
   DappleImage fin{};
-  dapple_session_render(s, p.c_str(), nullptr, 96, &fin);
+  dappleTestFrame(s, p.c_str(), nullptr, 96, &fin);
   const Img F = take(fin);
   const char* names[] = {"interactive coarse", "interactive exact", "final frame", "final frame bake 33"};
   const Img v[] = {fr(DAPPLE_FRAME_INTERACTIVE, "film_swatch", 33), fr(DAPPLE_FRAME_INTERACTIVE, nullptr, 0), fr(0, nullptr, 0), fr(0, nullptr, 33)};

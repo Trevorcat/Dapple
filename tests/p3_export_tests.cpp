@@ -22,7 +22,7 @@
 #include <string>
 #include <vector>
 
-#include "color.h"
+#include "src/color/color.h"
 #include "dapple/dapple_c.h"
 #include "dapple/camera.h"
 #include "dapple/decoder.h"
@@ -31,7 +31,7 @@
 #include "engine/nodes/point/point.h"
 #include "render_f.h"
 #include "dapple/ultrahdr.h"
-#include "exif_writer.h"
+#include "src/io/exif_writer.h"
 
 namespace fs = std::filesystem;
 using namespace dapple;

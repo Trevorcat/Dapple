@@ -1,31 +1,30 @@
 # Dapple app (Flutter)
 
-Android first (minSdk 26, arm64-v8a only), iOS scaffold present but not wired to the native core yet.
+Android first (minSdk 29, arm64-v8a only), iOS scaffold present but not wired to the native core yet.
 All UI strings are Chinese. The image engine is the C++ core (`../core`, shared lib `libdapple.so`)
 called through `dart:ffi` (`lib/native/dapple_bindings.dart`, hand-written from `core/include/dapple/dapple_c.h`).
 
-## Toolchain (all inside the repo, `tools/`, gitignored)
+## Toolchain
 
 | Item | Version |
 | --- | --- |
 | Flutter | 3.47.8 (Dart 3.13.7), `tools/flutter` |
-| Android SDK | `tools/android-sdk`: platform-tools, platforms;android-36, build-tools;36.0.0, cmake;3.31.6, ndk;28.2.13676358 |
-| JDK | system JDK 17 (read-only use, `JAVA_HOME` set per session) |
+| Android SDK | `ANDROID_HOME`: platform-tools, platforms;android-36, build-tools;36.0.0, cmake;3.31.6, ndk;28.2.13676358 |
+| JDK | JDK 17 or newer; this workstation uses Android Studio's JBR 21 (`JAVA_HOME`) |
 | pub cache / gradle home | `tools/pub-cache`, `tools/gradle-home` |
 
 Session environment (does not touch system PATH):
 
-```bash
-source tools/env.sh          # Git Bash
-. .\tools\env.ps1            # PowerShell
+```powershell
+. .\scripts\env.ps1           # PowerShell, from the repository root
 ```
 
 ## Build and install
 
-```bash
-source tools/env.sh
+```powershell
+. .\scripts\env.ps1
 cd app
-flutter pub get
+flutter pub get --enforce-lockfile
 flutter analyze
 flutter build apk --debug --target-platform android-arm64
 adb install -r build/app/outputs/flutter-apk/app-debug.apk
@@ -33,10 +32,35 @@ adb install -r build/app/outputs/flutter-apk/app-debug.apk
 
 Gradle drives CMake (`android/app/build.gradle.kts`): it builds the repo-root `CMakeLists.txt` with
 `-DDAPPLE_BUILD_CLI=OFF -DDAPPLE_BUILD_TESTS=OFF`, target `dapple`, ABI `arm64-v8a`, LibRaw from
-`tools/_dl/libraw/LibRaw-0.22.2` (`FETCHCONTENT_SOURCE_DIR_LIBRAW`). The first native build compiles LibRaw and
+`tools/_dl/libraw/LibRaw-a9a14b1970d188c25dade81f8326ff00a6e33649` when cached (the pinned 202611 snapshot),
+otherwise downloaded with SHA-256 verification by CMake.
+OpenCV 4.12.0 is also built from source, using `tools/_dl/opencv/opencv-4.12.0` when cached.
+The first native build compiles LibRaw and
 takes a few minutes. Release: `flutter build apk --release --target-platform android-arm64` (signed with the debug key for now).
 
+The default GPU build uses the host shader translator at `build/shaderc/dapple_shaderc.exe`, built from
+`tools/shaderc` and SPIRV-Cross `vulkan-sdk-1.4.309.0`. The session environment also exposes the NDK's `glslc`.
+AI models and runtimes are staged under `tools/ai-rt` (see `docs/legal/ai-models.md`); this workstation uses
+the official full ONNX Runtime 1.32.0 Android library instead of the custom minimal build, with the same API
+and a larger APK. The depth model is excluded by default, as configured upstream.
+
 If `libdapple.so` is missing or fails to load the app still starts and shows a banner; no photo can be developed then.
+
+## Physical-device debugging (OPPO Find N5 / Sony α7R V)
+
+Enable USB debugging on the phone, connect a data-capable USB cable, unlock the phone and accept the
+computer's debugging authorization. From the repository root:
+
+```powershell
+. .\scripts\env.ps1
+adb devices -l
+cd app
+flutter run -d <device-id> --debug
+```
+
+Use `flutter devices` or `adb devices -l` to obtain the device ID. Test both the outer display and
+the unfolded inner display, then import an α7R V ARW and matching JPEG to verify native decoding,
+editing and export. The built-in camera profile is `sony.ilce-7rm5` (`ILCE-7RM5`).
 
 ## Architecture
 

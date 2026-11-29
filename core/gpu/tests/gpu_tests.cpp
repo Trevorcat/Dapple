@@ -1,3 +1,4 @@
+#include "../../../tests/capi_frame.h"
 // GPU backend tests (ctest "gpu_parity", "gpu_parity_swiftshader"): per-stage parity with the CPU reference, tiled
 // export seams, streamed source, downscale, region, steady-state allocation, blocklist. Prints a table (mean / p99 / max
 // Delta E 2000); the pass criterion of a stage is mean <= 0.5.
@@ -994,9 +995,9 @@ void testCApiHook(Env& env) {
   // export path (exact CPU reference vs the baked, tiled GPU render)
   DappleImage cpu{}, gpu{};
   dapple_gpu_set_enabled(0);
-  CHECK(dapple_session_render(s, json.c_str(), nullptr, 0, &cpu) == DAPPLE_OK, "cpu render");
+  CHECK(dappleTestFrame(s, json.c_str(), nullptr, 0, &cpu) == DAPPLE_OK, "cpu render");
   dapple_gpu_set_enabled(1);
-  CHECK(dapple_session_render(s, json.c_str(), nullptr, 0, &gpu) == DAPPLE_OK, "gpu render");
+  CHECK(dappleTestFrame(s, json.c_str(), nullptr, 0, &gpu) == DAPPLE_OK, "gpu render");
   if (cpu.rgba && gpu.rgba && cpu.width == gpu.width && cpu.height == gpu.height) {
     const DeStats d = compareRgba8(gpu.rgba, cpu.rgba, std::size_t(cpu.width) * cpu.height);
     std::printf("  export (exact CPU vs baked GPU)  %dx%d mean %.4f p99 %.3f max %.2f\n", cpu.width, cpu.height, d.mean, d.p99, d.max);

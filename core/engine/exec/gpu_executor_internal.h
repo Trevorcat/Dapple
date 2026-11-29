@@ -94,9 +94,11 @@ struct DeviceDisplay : DeviceCopy {
 // evicting a variant between two tiles of an export retires it only after the export let go.
 struct ResidentSource : DeviceCopy {
   hal::ImageH img;
+  std::shared_ptr<const DeviceImageLease> adopted;
   bool have = false;
   // the level-2 reduction of the source (reduce_l2.h, RGBA16F, l2w x l2h): the film's low planes are built from it (section 59)
   hal::ImageH l2img;
+  std::shared_ptr<const DeviceImageLease> l2adopted;
   bool haveL2 = false;
   int l2w = 0, l2h = 0;
   struct Resized : DeviceCopy {
@@ -108,8 +110,8 @@ struct ResidentSource : DeviceCopy {
   std::vector<std::shared_ptr<Resized>> resized;
   std::uint64_t tick = 0;
   ~ResidentSource() {
-    if (have) retire(img);
-    if (haveL2) retire(l2img);
+    if (have && !adopted) retire(img);
+    if (haveL2 && !l2adopted) retire(l2img);
   }
 };
 // The film tables of the current film frame (raw LUT, print + scan LUT, curves, sRGB decode) and its grain sampler tables, kept by the
@@ -254,6 +256,7 @@ class Executor final : public IGpuExecutor {
   DeviceTurn* turn_ = nullptr;  // the running frame's turn (yieldTurn)
   std::uint64_t epoch_ = 0;
   SourceStore* store_ = nullptr;
+  std::shared_ptr<const DeviceImageLease> sourceLease_;  // captured outside the device turn
   std::uint64_t srcId_ = 0;
   int W_ = 0, H_ = 0;
   int resizeBuilt_ = 0;

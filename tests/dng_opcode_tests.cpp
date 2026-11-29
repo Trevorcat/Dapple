@@ -19,11 +19,11 @@
 #include "test_tmp.h"
 #include "dapple/camera.h"
 #include "dapple/encode.h"
-#include "color.h"
+#include "src/color/color.h"
 #include "dapple/decoder.h"
 #include "decoders/dng_illuminant.h"
 #include "decoders/dng_jxl.h"
-#include "dng_thumbnail.h"
+#include "src/io/dng_thumbnail.h"
 #include "decoders/dng_opcodes.h"
 
 using namespace dapple;

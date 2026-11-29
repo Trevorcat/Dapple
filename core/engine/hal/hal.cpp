@@ -1,5 +1,8 @@
 // Backend independent parts of the HAL: caps text / key, blocklist, device factory.
 #include "engine/hal/hal.h"
+#if defined(DAPPLE_HAL_GLES)
+#include "engine/hal/gles/gles_device.h"
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -94,6 +97,9 @@ std::string blockReason(const DeviceCaps& di, const std::vector<BlockRule>& rule
 std::unique_ptr<Device> createDevice(Api api, const DeviceOptions& opt, std::string& err) {
   switch (api) {
     case Api::Vulkan: return vk::createVulkanDevice(opt, err);
+#if defined(DAPPLE_HAL_GLES)
+    case Api::Gles31: return gles::createGlesDevice(opt, err);
+#endif
 #if defined(DAPPLE_HAL_METAL)
     case Api::Metal: return metal::createMetalDevice(opt, err);
 #endif

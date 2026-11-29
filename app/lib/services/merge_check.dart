@@ -204,5 +204,46 @@ MergeVerdict checkPanorama(List<FrameProbe?> frames) {
   return MergeVerdict.ok;
 }
 
-/// Runs the check for [kind] ('hdr' | 'pano').
-MergeVerdict checkFrames(String kind, List<FrameProbe?> frames) => kind == 'pano' ? checkPanorama(frames) : checkBracket(frames);
+/// Focus changes redistribute detail energy across the frame. Compare local
+/// structure as well: a globally weak match can still have the same edges in
+/// several independently textured regions, at different contrast levels.
+MergeVerdict checkFocus(List<FrameProbe?> frames) {
+  final f = [for (final p in frames) ?p];
+  if (f.length < 2) return MergeVerdict.ok;
+  if (!_sameSize(f)) return _problem(MergeProblem.notSameScene);
+  final base = f[f.length ~/ 2];
+  FrameProbe region(FrameProbe p, int col, int row) {
+    final x0 = col * p.w ~/ 2, x1 = (col + 1) * p.w ~/ 2;
+    final y0 = row * p.h ~/ 2, y1 = (row + 1) * p.h ~/ 2;
+    return FrameProbe(x1 - x0, y1 - y0, Float32List.fromList([
+      for (var y = y0; y < y1; y++)
+        for (var x = x0; x < x1; x++) p.luma[y * p.w + x],
+    ]));
+  }
+  for (final p in f) {
+    if (identical(p, base)) continue;
+    final shift = math.max(2, base.w ~/ 12);
+    final global = _align(base, p, shift, shift, .5);
+    if (global == null || global.score >= .35) continue;
+    var matched = 0, compared = 0;
+    for (var row = 0; row < 2; row++) {
+      for (var col = 0; col < 2; col++) {
+        final a = region(base, col, row), b = region(p, col, row);
+        final local = _align(a, b, math.max(1, a.w ~/ 12), math.max(1, a.h ~/ 12), .65);
+        if (local == null) continue;
+        compared++;
+        if (local.score >= .65) matched++;
+      }
+    }
+    // No measurable structure is inconclusive, rather than a false warning.
+    if (compared > 0 && matched < 2) return _problem(MergeProblem.notSameScene);
+  }
+  return MergeVerdict.ok;
+}
+
+/// Runs the check for [kind] ('hdr' | 'pano' | 'focus').
+MergeVerdict checkFrames(String kind, List<FrameProbe?> frames) {
+  if (kind == 'pano') return checkPanorama(frames);
+  if (kind == 'focus') return checkFocus(frames);
+  return checkBracket(frames);
+}

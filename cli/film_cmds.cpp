@@ -31,7 +31,7 @@
 #include "dapple/auto_adjust.h"
 #include "engine/nodes/point/point.h"
 #include "engine/exec/engine_session.h"
-#include "film_internal.h"
+#include "src/film/film_internal.h"
 
 namespace fs = std::filesystem;
 using namespace dapple;

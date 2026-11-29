@@ -8,8 +8,8 @@
 #include "engine/nodes/point/cpu_impl.h"
 #include "engine/nodes/point/scratch.h"
 #include "engine/nodes/vignette/vignette_kernel.h"
-#include "film_skin.h"
-#include "parallel.h"
+#include "src/film/film_skin.h"
+#include "src/support/parallel.h"
 
 namespace dapple::engine::point {
 

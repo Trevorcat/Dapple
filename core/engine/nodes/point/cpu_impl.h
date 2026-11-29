@@ -10,9 +10,9 @@
 #include "engine/nodes/local/local.h"
 #include "engine/nodes/point/cpu.h"
 #include "engine/nodes/point/kernels.h"
-#include "hdr_field.h"
-#include "local_eval.h"
-#include "warp_field.h"
+#include "src/adjustments/tone/hdr_field.h"
+#include "src/adjustments/local/local_eval.h"
+#include "src/adjustments/warp/warp_field.h"
 
 namespace dapple::engine::point {
 
@@ -42,11 +42,19 @@ struct CpuFrame::Impl {
   const warp::Field* wf = nullptr;  // portrait reshaping (section 45): the backward field of b.warp, null = none
   warp::Map wm;
 
-  Impl(const Params& rr, const SourceImage& src, const BakedLut* lut, const FastOptions& o)
+  Impl(const Params& rr, const SourceImage& src, const BakedLut* lut, const FastOptions& o,
+       const CpuFrame::Resolved* resolved = nullptr)
       : r(rr), source(src), in(src.linear), lutp(lut), exact(lut == nullptr), opt(o) {
     if (in.empty() || (lut && lut->n < 2)) return;
     fr = resolveFilm(r.p);
-    b = resolveFrame(r, in.width, in.height, source.sceneReferred, opt, &source, exact);
+    if (resolved) {
+      // The engine resolved these blocks for the same working source before dispatch; keep every field it already filled
+      // (resizeSharpen, geometry, warp, gain, film, radii) instead of resolving them a second time.
+      if (resolved->blocks.geo.srcW != in.width || resolved->blocks.geo.srcH != in.height) return;
+      b = resolved->blocks;
+    } else {
+      b = resolveFrame(r, in.width, in.height, source.sceneReferred, opt, &source, exact);
+    }
     if (!exact) {
       sample.emplace(*lut);
     } else {
@@ -55,6 +63,8 @@ struct CpuFrame::Impl {
     wf = b.warp.field.get();
     if (wf) wm.ax = b.warp.ax, wm.bx = b.warp.bx, wm.ay = b.warp.ay, wm.by = b.warp.by, wm.lpx = b.warp.lpx;
     if (effectiveHdr(r.p) > 0.f) {
+      // HDR is bound after the tone table exists; the draft cannot carry this part. Reuse the resolved geometry/warp/gain/film
+      // fields above and bind only the HDR block against the same source and the variant's tone table.
       std::vector<float> exactTone;
       if (exact) fillToneTable(exactTone, *exactOp);
       hdrBind(r, source, b.hdr, exact ? &exactTone : &lut->tone);
@@ -64,7 +74,8 @@ struct CpuFrame::Impl {
       hdrP.s = hdr.s, hdrP.ev = hdr.ev, hdrP.key = hdr.key, hdrP.yn = hdr.yn, hdrP.yclip = hdr.yclip;
       hdrP.lo = hdr.lo, hdrP.hi = hdr.hi, hdrP.ls = hdr.ls, hdrP.hp = hdr.hp;
     }
-    local = engine::localadj::bind(r.p, source, opt.spatial == SpatialQuality::Interactive);
+    local = resolved ? resolved->local
+                     : engine::localadj::bind(r.p, source, opt.spatial == SpatialQuality::Interactive);
     valid = true;
   }
 

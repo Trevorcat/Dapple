@@ -1,0 +1,300 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#include "border.glsl"
+#include "float_math.glsl"
+#include "hdr_mapping.glsl"
+// Shared FP32 merge math. Color values are never display-clamped. Per-pixel
+// in-place writes only read the same pixel; geometry/filter outputs are distinct.
+layout(local_size_x = 16, local_size_y = 16, local_size_x_id = 16, local_size_y_id = 17) in;
+layout(constant_id = 0) const int MODE = 0;
+#ifndef OUT_FMT
+#define OUT_FMT rgba32f
+#endif
+layout(std140, binding = 0) uniform P {
+  ivec4 shape; // output w,h,input w,h
+  ivec4 op; // mode, origin x,y, interpolation
+  vec4 params;
+  vec4 matrix0; vec4 matrix1; vec4 matrix2;
+  ivec4 window; // input origin x/y, full width/height
+  ivec4 place; // destination origin x/y, local source crop x/y
+  vec4 lowMatrix0;vec4 lowMatrix1;vec4 lowMatrix2;
+} u;
+layout(binding = 1) uniform sampler2D A;
+layout(binding = 2) uniform sampler2D B;
+layout(binding = 3) uniform sampler2D C;
+layout(binding = 4) uniform sampler2D D;
+layout(binding = 5) uniform sampler2D E;
+layout(binding = 6, OUT_FMT) uniform writeonly image2D O;
+layout(binding = 7, std430) readonly buffer Affine { int affine[]; };
+vec4 at(ivec2 p) {
+  ivec2 full = max(u.window.zw,u.shape.zw);
+  ivec2 global = p + u.window.xy;
+  ivec2 q = ivec2(reflect101(global.x,full.x),reflect101(global.y,full.y))-u.window.xy;
+  return texelFetch(A,clamp(q,ivec2(0),u.shape.zw-ivec2(1)),0);
+}
+vec4 borderZero(ivec2 p) {
+  ivec2 q=p-u.window.xy;ivec2 full=max(u.window.zw,u.shape.zw);
+  return any(lessThan(p,ivec2(0)))||any(greaterThanEqual(p,full))||any(lessThan(q,ivec2(0)))||any(greaterThanEqual(q,u.shape.zw))?vec4(0):texelFetch(A,q,0);
+}
+float lanczos(float x) {
+  x = abs(x); if (x < 1e-6) return 1.0; if (x >= 4.0) return 0.0;
+  float a = 3.14159265358979323846 * x;
+  return sin(a) * sin(a * .25) * 4.0 / (a * a);
+}
+// Pinned 1/32 Lanczos4 phases: double coefficient generation followed by
+// ordered FP32 normalization; phase zero is an exact unit impulse.
+const uint HDR_LANCZOS[256]=uint[256](
+  0x00000000u,0x00000000u,0x00000000u,0x3f800000u,0x00000000u,0x00000000u,0x00000000u,0x00000000u,
+  0xbb435d58u,0x3c1db160u,0xbcdd9d59u,0x3f7f8e50u,0x3cef1919u,0xbc27dd32u,0x3b55edc1u,0xb881cc52u,
+  0xbbb97e6au,0x3c98105bu,0xbd548a0bu,0x3f7e3a4du,0x3d776d9au,0xbcac5167u,0x3bde730du,0xb9832e67u,
+  0xbc038275u,0x3cdb335cu,0xbd9878c3u,0x3f7c06bdu,0x3dbf938au,0xbd0438adu,0x3c2cc333u,0xba14a6b3u,
+  0xbc2501abu,0x3d0bf2d4u,0xbdc1ecb2u,0x3f78f7f5u,0x3e038accu,0xbd33c192u,0x3c6d8c67u,0xba84a524u,
+  0xbc413255u,0x3d26f14au,0xbde69540u,0x3f7513c4u,0x3e28f6d8u,0xbd64543du,0x3c987a70u,0xbacf596fu,
+  0xbc581dccu,0x3d3e7e2bu,0xbe033870u,0x3f706158u,0x3e4fe258u,0xbd8abc62u,0x3cbb249fu,0xbb14d735u,
+  0xbc69dff9u,0x3d528da8u,0xbe10c3ddu,0x3f6ae93bu,0x3e781e2cu,0xbda357adu,0x3cde623cu,0xbb4943e6u,
+  0xbc76a5c9u,0x3d631e7au,0xbe1bf58eu,0x3f64b51du,0x3e90bbf3u,0xbdbbb88au,0x3d00e454u,0xbb821bf1u,
+  0xbc7eab99u,0x3d70395fu,0xbe24da8eu,0x3f5dcfdau,0x3ea5dd19u,0xbdd39883u,0x3d127315u,0xbba26665u,
+  0xbc811db0u,0x3d79f064u,0xbe2b83f1u,0x3f564548u,0x3ebb5694u,0xbdeaae9fu,0x3d23a175u,0xbbc4f94fu,
+  0xbc80d56au,0x3d802f10u,0xbe300683u,0x3f4e221eu,0x3ed10b56u,0xbe0057f3u,0x3d34310au,0xbbe93922u,
+  0xbc7d597eu,0x3d81d279u,0xbe327a76u,0x3f4573dau,0x3ee6dd63u,0xbe0aa7fdu,0x3d43e18au,0xbc073c2cu,
+  0xbc75aec9u,0x3d81f713u,0xbe32fb08u,0x3f3c48a8u,0x3efcae06u,0xbe1420d6u,0x3d527172u,0xbc19fcaau,
+  0xbc6b181bu,0x3d80b491u,0xbe31a625u,0x3f32af3fu,0x3f092f01u,0xbe1c9bd2u,0x3d5f9ebbu,0xbc2c784du,
+  0xbc5e06e0u,0x3d7c4a83u,0xbe2e9c09u,0x3f28b6c8u,0x3f13e6e0u,0xbe23f279u,0x3d6b2796u,0xbc3e4398u,
+  0xbc4eeeb1u,0x3d74cb30u,0xbe29fee1u,0x3f1e6ec0u,0x3f1e6ec0u,0xbe29fee1u,0x3d74cb30u,0xbc4eeeb1u,
+  0xbc3e4398u,0x3d6b2796u,0xbe23f279u,0x3f13e6e0u,0x3f28b6c8u,0xbe2e9c09u,0x3d7c4a83u,0xbc5e06e0u,
+  0xbc2c784du,0x3d5f9ebbu,0xbe1c9bd2u,0x3f092f01u,0x3f32af3fu,0xbe31a625u,0x3d80b491u,0xbc6b181bu,
+  0xbc19fcabu,0x3d527174u,0xbe1420d7u,0x3efcae08u,0x3f3c48a9u,0xbe32fb09u,0x3d81f714u,0xbc75aecbu,
+  0xbc073c2cu,0x3d43e18au,0xbe0aa7fdu,0x3ee6dd63u,0x3f4573dau,0xbe327a76u,0x3d81d279u,0xbc7d597eu,
+  0xbbe93923u,0x3d34310bu,0xbe0057f4u,0x3ed10b57u,0x3f4e221fu,0xbe300684u,0x3d802f10u,0xbc80d56bu,
+  0xbbc4f94fu,0x3d23a175u,0xbdeaae9fu,0x3ebb5694u,0x3f564548u,0xbe2b83f1u,0x3d79f064u,0xbc811db0u,
+  0xbba26665u,0x3d127315u,0xbdd39883u,0x3ea5dd19u,0x3f5dcfdau,0xbe24da8eu,0x3d70395fu,0xbc7eab99u,
+  0xbb821bf1u,0x3d00e454u,0xbdbbb88au,0x3e90bbf3u,0x3f64b51du,0xbe1bf58eu,0x3d631e7au,0xbc76a5c9u,
+  0xbb4943e5u,0x3cde623bu,0xbda357acu,0x3e781e2au,0x3f6ae939u,0xbe10c3dcu,0x3d528da6u,0xbc69dff7u,
+  0xbb14d736u,0x3cbb24a0u,0xbd8abc63u,0x3e4fe259u,0x3f70615au,0xbe033871u,0x3d3e7e2cu,0xbc581dcdu,
+  0xbacf596fu,0x3c987a70u,0xbd64543du,0x3e28f6d8u,0x3f7513c4u,0xbde69540u,0x3d26f14au,0xbc413255u,
+  0xba84a524u,0x3c6d8c69u,0xbd33c193u,0x3e038acdu,0x3f78f7f7u,0xbdc1ecb3u,0x3d0bf2d5u,0xbc2501abu,
+  0xba14a6b3u,0x3c2cc333u,0xbd0438adu,0x3dbf938au,0x3f7c06bdu,0xbd9878c3u,0x3cdb335cu,0xbc038275u,
+  0xb9832e67u,0x3bde730eu,0xbcac5168u,0x3d776d9bu,0x3f7e3a4eu,0xbd548a0du,0x3c98105cu,0xbbb97e6bu,
+  0xb881cc53u,0x3b55edc2u,0xbc27dd33u,0x3cef191au,0x3f7f8e51u,0xbcdd9d5bu,0x3c1db161u,0xbb435d59u
+);
+float affineValidity(ivec2 global){
+  int row=2*int(u.params.z)+2*global.y;
+  ivec2 fixedPoint=(ivec2(affine[2*global.x],affine[2*global.x+1])+ivec2(affine[row],affine[row+1]))>>5;
+  ivec2 lo=fixedPoint>>5;vec2 t=vec2(fixedPoint&ivec2(31))/32.;float coverage=0;
+  for(int y=0;y<2;++y)for(int x=0;x<2;++x){ivec2 q=lo+ivec2(x,y);
+    if(all(greaterThanEqual(q,ivec2(0)))&&q.x<int(u.params.z)&&q.y<int(u.params.w))coverage+=(x==0?1.-t.x:t.x)*(y==0?1.-t.y:t.y);}
+  return coverage>.999?1.:0.;
+}
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(p, u.shape.xy))) return;
+  const int mode = MODE;
+  vec4 value = vec4(0);
+  if (mode <= 3) {
+    bool horizontal = (mode & 1) == 0;
+    int axis = horizontal ? p.x+u.op.y : p.y+u.op.z;
+    int origin = horizontal ? u.window.x : u.window.y;
+    int n = horizontal ? max(u.window.z,u.shape.z) : max(u.window.w,u.shape.w);
+    const float k[5] = float[](1., 4., 6., 4., 1.);
+    for (int i = -2; i <= 2; ++i) {
+      int c;
+      if (mode < 2) c = reflect101(axis * 2 + i, n);
+      else {
+        // Reflect on the doubled lattice (including the inserted zeroes), as
+        // OpenCV pyrUp_. Reflecting n coarse samples gives a different edge.
+        int doubled = reflect101(axis + i, 2 * n);
+        if ((doubled & 1) != 0) continue;
+        c = doubled / 2;
+      }
+      c -= origin;
+      ivec2 sampleAt = horizontal ? ivec2(c,p.y) : ivec2(p.x,c);
+      value += texelFetch(A,clamp(sampleAt,ivec2(0),u.shape.zw-ivec2(1)),0) * k[i+2];
+    }
+    value *= mode < 2 ? 1. / 16. : 1. / 8.;
+  } else if (mode == 4) {
+    ivec2 global = p + u.op.yz;
+    vec2 xy;
+    // HDR's CV_64F transform and its validity mask share this compensated
+    // fixed-point projection. Do not discard the uploaded low coefficients.
+    if(u.op.w>=3)xy=hdrProject64(global,u.matrix0,u.matrix1,u.matrix2,u.lowMatrix0,u.lowMatrix1,u.lowMatrix2);
+    else {
+      vec3 q = vec3(global, 1);
+      vec3 v = vec3(dot(u.matrix0.xyz, q), dot(u.matrix1.xyz, q), dot(u.matrix2.xyz, q));
+      xy = v.xy / v.z;
+    }
+    // OpenCV remap/warp quantizes interpolation coordinates to 1/32 pixel.
+    if (u.op.w == 2) {
+      int row = 2 * int(u.params.z) + 2 * global.y;
+      ivec2 fixedPoint = (ivec2(affine[2 * global.x], affine[2 * global.x + 1]) + ivec2(affine[row], affine[row + 1])) >> 5;
+      xy = vec2(fixedPoint) / 32.0;
+    } else if(u.op.w<3)xy = roundEven(xy * 32.0) / 32.0;
+    ivec2 lo = ivec2(floor(xy)); vec2 t = xy - vec2(lo);
+    if (u.op.w == 0 || u.op.w == 2 || u.op.w == 3) {
+      value = mix(mix(borderZero(lo), borderZero(lo + ivec2(1, 0)), t.x),
+                  mix(borderZero(lo + ivec2(0, 1)), borderZero(lo + ivec2(1, 1)), t.x), t.y);
+    } else if(u.op.w==4) {
+      int phaseX=int(t.x*32.),phaseY=int(t.y*32.);
+      ivec2 extent=max(u.window.zw,u.shape.zw);
+      bool interior=all(greaterThanEqual(lo-ivec2(3),ivec2(0)))&&all(lessThan(lo+ivec2(4),extent));
+      precise vec4 accumulated=vec4(0);
+      for(int y=0;y<8;++y){
+        precise vec4 rowValue=vec4(0);
+        for(int x=0;x<8;++x){
+          precise float weight=uintBitsToFloat(HDR_LANCZOS[phaseY*8+y])*uintBitsToFloat(HDR_LANCZOS[phaseX*8+x]);
+          precise vec4 contribution=borderZero(lo+ivec2(x-3,y-3))*weight;
+          if(interior){
+            if(x==0)rowValue=contribution;else rowValue=rowValue+contribution;
+          }else accumulated=accumulated+contribution;
+        }
+        if(interior)accumulated=accumulated+rowValue;
+      }
+      value=accumulated;
+    } else {
+      float wx[8], wy[8]; float sx = 0, sy = 0;
+      for (int i = 0; i < 8; ++i) { wx[i] = lanczos(float(i - 3) - t.x); wy[i] = lanczos(float(i - 3) - t.y); sx += wx[i]; sy += wy[i]; }
+      for (int y = 0; y < 8; ++y) for (int x = 0; x < 8; ++x)
+        value += borderZero(lo + ivec2(x - 3, y - 3)) * (wx[x] / sx) * (wy[y] / sy);
+    }
+  } else if (mode <= 8) {
+    vec4 a = texelFetch(A, p, 0), b = texelFetch(B, p, 0);
+    if (mode == 5) value = a + b;
+    if (mode == 6) value = a - b;
+    if (mode == 7) value = a * (u.params.y != 0 ? vec4(b.x) : b);
+    if (mode == 8) { float den = max(u.params.x, b.x); value = a / den; }
+  } else if (mode == 9) {
+    vec3 rgb = texelFetch(A, p, 0).rgb;
+    value.x = proPhotoLogLuma(rgb);
+  } else if (mode == 27) {
+    value.x=proPhotoLogLuma(texelFetch(A,p,0).rgb);
+  } else if(mode==28){
+    vec2 y=proPhotoLumaPair(texelFetch(A,p,0).rgb);
+    vec2 logarithm=fpPairLog1p(y);
+    value=vec4(y,logarithm);
+  } else if(mode==29){
+    // A texture-dependent low bit prevents glslc from folding this test.
+    float sampleValue=texelFetch(A,p,0).g;
+    precise float a=1.+float((floatBitsToUint(sampleValue)&1u)+1u)*.00000011920928955078125;
+    const float b=.99999988079071044921875;
+    precise float product=a*b;
+    precise float residual=fma(a,b,-product);
+    precise float split=splitProductResidual(a,b,product);
+    value=vec4(product,residual,split,a);
+  } else if (mode == 10) {
+    float tl = at(p + ivec2(-1,-1)).x, tc = at(p + ivec2(0,-1)).x, tr = at(p + ivec2(1,-1)).x;
+    float ml = at(p + ivec2(-1,0)).x, m = at(p).x, mr = at(p + ivec2(1,0)).x;
+    float bl = at(p + ivec2(-1,1)).x, bc = at(p + ivec2(0,1)).x, br = at(p + ivec2(1,1)).x;
+    // filter2D's sparse row-major 3x3 Laplacian, not a reassociated sum
+    // of four corners. Cancellation at smooth pixels makes this significant.
+    precise float lap=2.0*tl;
+    lap=lap+2.0*tr;lap=lap-8.0*m;lap=lap+2.0*bl;lap=lap+2.0*br;
+    // Sobel is separable: preserve each horizontal pass's FP32 rounding
+    // before the vertical sum/difference (without an extra image allocation).
+    precise float dxTop=tr-tl,dxMiddle=mr-ml,dxBottom=br-bl;
+    precise float dx=dxTop+dxBottom;dx=dx+dxMiddle;dx=dx+dxMiddle;
+    precise float dyTop=tl+tr;dyTop=dyTop+tc;dyTop=dyTop+tc;
+    precise float dyBottom=bl+br;dyBottom=dyBottom+bc;dyBottom=dyBottom+bc;
+    precise float dy=dyBottom-dyTop;
+    precise float magnitude=sqrt(dx*dx+dy*dy);
+    value.x=abs(lap)+.25*magnitude;
+  } else if (mode == 11) {
+    float e = max(0.0, texelFetch(A, p, 0).x); value.x = max(u.params.x, e * e * e * e);
+  } else if (mode == 12) {
+    ivec2 q = p + u.place.zw;
+    precise float weight = texelFetch(C,q,0).x * texelFetch(D,q,0).x;
+    precise vec4 lap = texelFetch(B,q,0) - (u.params.x != 0 ? texelFetch(A,q,0) : vec4(0));
+    // A is expanded for the subtraction, B current, C weight, D validity.
+    precise vec4 contribution = weight * lap;
+    vec4 previous = texelFetch(E,p+u.place.xy,0);
+    value.rgb = previous.rgb + contribution.rgb;
+    value.a = previous.a + weight;
+  } else if (mode == 13) value = vec4(u.params.x);
+  else if (mode == 14) {
+    precise float contribution = texelFetch(B, p, 0).x * texelFetch(C, p, 0).x;
+    value.x = texelFetch(A, p, 0).x + contribution;
+  } else if (mode == 15) {
+    float low = 3.402823466e38, high = -3.402823466e38, sum = 0, count = 0;
+    for (int y = 0; y < 16; ++y) for (int x = 0; x < 16; ++x) {
+      ivec2 q = p * 16 + ivec2(x,y); if (any(greaterThanEqual(q, u.shape.zw))) continue;
+      vec4 v = texelFetch(A, q, 0);
+      for (int c = int(u.params.y); c < int(u.params.y + u.params.x); ++c) if (!isnan(v[c]) && !isinf(v[c])) {
+        low = min(low, v[c]); high = max(high, v[c]); sum += v[c]; count += 1.;
+      }
+    }
+    value = vec4(low, high, sum, count);
+  } else if (mode == 16) {
+    vec4 sum = texelFetch(A, p, 0); value = vec4(sum.rgb / sum.a, 1.0);
+  } else if (mode == 17 || mode == 18) {
+    bool horizontal=mode==17;
+    int sourceSize=horizontal?u.window.z:u.window.w;
+    int targetSize=horizontal?int(u.params.x):int(u.params.y);
+    int position=horizontal?p.x+u.op.y:p.y+u.op.z;
+    float a=float(position)*float(sourceSize)/float(targetSize),b=float(position+1)*float(sourceSize)/float(targetSize);
+    vec4 sum=vec4(0);float weights=0;
+    for(int i=int(floor(a));i<min(sourceSize,int(ceil(b)));++i){
+      float weight=min(float(i+1),b)-max(float(i),a);
+      ivec2 q=horizontal?ivec2(i-u.window.x,p.y):ivec2(p.x,i-u.window.y);
+      sum+=texelFetch(A,q,0)*weight;weights+=weight;
+    }
+    value=sum/weights;
+  } else if (mode == 19) value=texelFetch(A,p+u.place.zw,0);
+  else if (mode == 20) {
+    ivec2 global=p+u.place.xy;
+      vec4 fine=texelFetch(B,p,0);vec3 expanded=vec3(0);
+    const float k[5]=float[](1.,4.,6.,4.,1.);
+    for(int j=-2;j<=2;++j){int sy=reflect101(global.y+j,2*u.window.w);if((sy&1)!=0)continue;
+      precise vec3 row=vec3(0);
+      for(int i=-2;i<=2;++i){int sx=reflect101(global.x+i,2*u.window.z);if((sx&1)!=0)continue;row+=texelFetch(A,ivec2(sx/2,sy/2)-u.window.xy,0).rgb*k[i+2];}
+      row*=1./8.;expanded+=row*k[j+2];
+    }
+    expanded*=1./8.;precise vec3 normalized=fine.rgb/fine.a;value=vec4(expanded+normalized,1);
+  } else if (mode == 21) {
+    ivec2 global=p+u.op.yz;float valid=1.;
+    for(int y=-1;y<=1;++y)for(int x=-1;x<=1;++x){ivec2 q=global+ivec2(x,y);
+      if(all(greaterThanEqual(q,ivec2(0)))&&q.x<int(u.params.z)&&q.y<int(u.params.w))valid=min(valid,affineValidity(q));}
+    value=vec4(valid);
+  } else if (mode == 22) {
+    value=texelFetch(C,p,0).x==0?texelFetch(B,p,0):texelFetch(A,p,0);
+  } else if(mode==26){
+      ivec2 first=(p+u.op.yz)*4;
+      ivec2 count=min(ivec2(4),u.window.zw-first);
+      if(all(equal(count,ivec2(4)))){
+        precise vec3 rows[4];
+        for(int y=0;y<4;++y){ivec2 q=first+ivec2(0,y)-u.window.xy;
+          precise vec3 a=texelFetch(A,q,0).rgb+texelFetch(A,q+ivec2(1,0),0).rgb;
+          precise vec3 b=texelFetch(A,q+ivec2(2,0),0).rgb+texelFetch(A,q+ivec2(3,0),0).rgb;
+          rows[y]=a+b;}
+        precise vec3 top=rows[0]+rows[1],bottom=rows[2]+rows[3];value=vec4((top+bottom)*.0625,1);
+      }else{
+        vec2 r=vec2(0),g=vec2(0),b=vec2(0);
+        for(int y=0;y<count.y;++y)for(int x=0;x<count.x;++x){vec3 sampleValue=texelFetch(A,first+ivec2(x,y)-u.window.xy,0).rgb;
+          r=hdrAdd(r,vec2(sampleValue.r,0));g=hdrAdd(g,vec2(sampleValue.g,0));b=hdrAdd(b,vec2(sampleValue.b,0));}
+        float n=float(count.x*count.y);value=vec4((r.x+r.y)/n,(g.x+g.y)/n,(b.x+b.y)/n,1);
+      }
+    } else if (mode == 25) {
+    ivec2 q=p+u.place.zw,global=q+u.op.yz;
+    const float k[5]=float[](1.,4.,6.,4.,1.);
+    precise vec3 expanded=vec3(0);
+    for(int j=-2;j<=2;++j){int sy=reflect101(global.y+j,2*u.window.w);if((sy&1)!=0)continue;
+      precise vec3 row=vec3(0);
+      for(int i=-2;i<=2;++i){int sx=reflect101(global.x+i,2*u.window.z);if((sx&1)!=0)continue;
+        ivec2 sampleAt=clamp(ivec2(sx/2,sy/2)-u.window.xy,ivec2(0),u.shape.zw-ivec2(1));
+        row+=texelFetch(A,sampleAt,0).rgb*k[i+2];}
+      row*=1./8.;expanded+=row*k[j+2];
+    }
+    expanded*=1./8.;precise vec3 lap=texelFetch(B,q,0).rgb-expanded;
+    precise float weight=texelFetch(C,q,0).x*texelFetch(D,q,0).x;
+    precise vec3 contribution=weight*lap;vec4 previous=texelFetch(E,p+u.place.xy,0);
+    value=vec4(previous.rgb+contribution,previous.a+weight);
+  } else if (mode == 23 || mode == 24) {
+    bool horizontal=mode==23;
+    int position=horizontal?p.x+u.op.y:p.y+u.op.z;
+    int metadata=horizontal?2*position:2*int(u.params.z)+2*position;
+    int first=affine[metadata],count=affine[metadata+1];precise vec4 sum=vec4(0);
+    for(int i=0;i<count;++i){int index=affine[first+2*i];float weight=intBitsToFloat(affine[first+2*i+1]);
+      ivec2 q=horizontal?ivec2(index-u.window.x,p.y):ivec2(p.x,index-u.window.y);
+      sum+=texelFetch(A,q,0)*weight;
+    }
+    value=sum;
+  }
+  imageStore(O,p+u.place.xy,value);
+}

@@ -1,4 +1,7 @@
 #version 450
+#extension GL_GOOGLE_include_directive : enable
+#include "border.glsl"
+#include "float_math.glsl"
 // One direction of a separable filter (box, weight table, or minimum) with replicated edges. A group is ALONG pixels
 // along the axis x PERP lines (256 invocations: 16x16 for radii up to 8 = the SMALL build, otherwise 64x4); the line segment (+- radius) is
 // staged in shared memory, sized for the largest radius of the build (RCAP) so small radii do not
@@ -12,6 +15,8 @@ layout(constant_id = 0) const int DIR = 0;  // 0 horizontal, 1 vertical
 layout(constant_id = 1) const int LX = 64;
 layout(constant_id = 2) const int LY = 4;
 layout(constant_id = 3) const int OP = 0;    // 0 box, 1 weight table (symmetric, w[0..R]), 2 minimum
+layout(constant_id = 4) const int BORDER = 0; // default replicate; 1 reflect101
+layout(constant_id = 5) const int LUMA = 0; // default sRGB; 1 ProPhoto; 2 ProPhoto log1p
 #ifdef SMALL
 const int RCAP = 8;   // radii up to 8: 16x16 groups, small tile
 const int NOUT = 1;
@@ -59,7 +64,9 @@ shared T sh[SHN];
 T fetch(ivec2 c) {
   const vec4 v = texelFetch(uIn, c, 0);
 #if IN_MODE == 1
-  return dot(v.rgb, vec3(0.2126729, 0.7151522, 0.0721750));
+  float l = LUMA == 0 ? dot(v.rgb, vec3(0.2126729, 0.7151522, 0.0721750))
+                     : dot(v.rgb, vec3(0.2880402, 0.7118741, 0.0000857));
+  return LUMA == 2 ? positiveLog1p(max(0.0, l)) : l;
 #elif IN_MODE == 2
   return min(v.r, min(v.g, v.b));
 #elif defined(SCALAR)
@@ -83,7 +90,9 @@ void main() {
   const int row = q * ROW;
 
   for (int j = a; j < ALONG + 2 * R; j += TA) {
-    const int c = clamp(baseAlong - R + j, 0, len - 1);
+    int c = baseAlong - R + j;
+    if (BORDER == 1) c = reflect101(c, len);
+    else c = clamp(c, 0, len - 1);
     sh[row + j] = fetch((DIR == 0) ? ivec2(c, lc) : ivec2(lc, c));
   }
   barrier();

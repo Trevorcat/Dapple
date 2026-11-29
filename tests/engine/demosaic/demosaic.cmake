@@ -16,6 +16,7 @@ endif()
 
 add_executable(dapple_demosaic_tests ${CMAKE_CURRENT_LIST_DIR}/demosaic_tests.cpp)
 target_link_libraries(dapple_demosaic_tests PRIVATE dapple_core)
+target_link_libraries(dapple_demosaic_tests PRIVATE dapple_libraw)
 target_include_directories(dapple_demosaic_tests PRIVATE ${PROJECT_SOURCE_DIR}/core ${PROJECT_SOURCE_DIR}/core/include ${CMAKE_CURRENT_LIST_DIR})
 if(NOT MSVC)
   target_compile_options(dapple_demosaic_tests PRIVATE -Wall -Wextra -Wno-unused-parameter)

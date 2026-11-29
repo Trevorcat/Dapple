@@ -4,7 +4,7 @@
 #include <algorithm>
 
 #include "engine/exec/gpu_executor_internal.h"
-#include "local_eval.h"
+#include "src/adjustments/local/local_eval.h"
 
 namespace dapple::engine::gpu {
 

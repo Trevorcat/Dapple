@@ -1,0 +1,139 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#include "border.glsl"
+layout(local_size_x=16,local_size_y=16,local_size_x_id=16,local_size_y_id=17) in;
+layout(constant_id=0) const int MODE=0;
+layout(std140,binding=0) uniform P { ivec4 shape; ivec4 op; vec4 params; vec4 residual; } u;
+layout(binding=1) uniform sampler2D A;
+layout(binding=2) uniform sampler2D B;
+layout(binding=3) uniform sampler2D C;
+layout(binding=4) uniform sampler2D D;
+layout(binding=5,rgba32f) uniform writeonly image2D O;
+layout(binding=6,std430) readonly buffer Affine { int affine[]; };
+// Float expansions retain the double-accumulated dot/statistics contract on
+// devices without shaderFloat64. Every pixel/Jacobian itself remains FP32.
+vec2 addPair(vec2 a,vec2 b) {
+  precise float s=a.x+b.x; precise float v=s-a.x;
+  precise float e=(a.x-(s-v))+(b.x-v);
+  precise float t=e+a.y+b.y; precise float hi=s+t;
+  return vec2(hi,t-(hi-s));
+}
+vec2 product(float a,float b) {
+  precise float p=a*b;
+  precise float ca=4097.0*a,cb=4097.0*b;
+  precise float ah=ca-(ca-a),bh=cb-(cb-b);
+  precise float al=a-ah,bl=b-bh;
+  precise float e=((ah*bh-p)+ah*bl+al*bh)+al*bl;
+  return vec2(p,e);
+}
+vec4 zeroAt(ivec2 p) {
+  return any(lessThan(p,ivec2(0)))||any(greaterThanEqual(p,u.shape.zw))?vec4(0):texelFetch(A,p,0);
+}
+float reflected(ivec2 p) { return texelFetch(A,ivec2(reflect101(p.x,u.shape.z),reflect101(p.y,u.shape.w)),0).x; }
+float jac(vec4 v,ivec2 p,int k) {
+  if(k==0)return v.y*float(p.x); if(k==1)return v.z*float(p.x);
+  if(k==2)return v.y*float(p.y); if(k==3)return v.z*float(p.y);
+  return k==4?v.y:v.z;
+}
+vec2 term(int metric,ivec2 p) {
+  vec4 v=texelFetch(A,p,0); float t=texelFetch(B,p,0).x;
+  if(MODE==4) {
+    if(v.w==0)return vec2(0);
+    if(metric==0)return vec2(1,0);
+    if(metric==1)return vec2(v.x,0); if(metric==2)return vec2(t,0);
+    return vec2(0);
+  }
+
+  vec2 meanI=MODE==5?texelFetch(C,ivec2(0),0).xy:vec2(u.params.x,u.residual.x);
+  vec2 meanT=MODE==5?texelFetch(C,ivec2(1,0),0).xy:vec2(u.params.y,u.residual.y);
+  // subtract(..., mask) leaves the warped image unchanged outside the mask;
+  // templateZM is explicitly zero there in OpenCV.
+  float i=v.w!=0?v.x-meanI.x:v.x;
+  t=v.w!=0?t-meanT.x:0;
+  if(MODE==7) {
+    // MatExpr lambda*templateZM-imageWarped evaluates at FP32 output.
+    precise float error=u.params.z*t-i;
+    return product(jac(v,p,metric),error);
+  }
+  if(metric==0)return product(t,i);
+  if(metric<22) {
+    int n=metric-1;
+    for(int a=0;a<6;++a)for(int b=a;b<6;++b) {
+      if(n==0)return product(jac(v,p,a),jac(v,p,b)); --n;
+    }
+  }
+  if(metric>=34) {
+    if(v.w==0)return vec2(0);
+    float raw=metric==34?v.x:texelFetch(B,p,0).x;
+    float mean=metric==34?meanI.x:meanT.x;
+    float low=metric==34?meanI.y:meanT.y;
+    vec2 centered=addPair(vec2(raw,0),vec2(-mean,-low));
+    return addPair(product(centered.x,centered.x),vec2(2.0*centered.x*centered.y+centered.y*centered.y,0));
+  }
+  int k=(metric-22)%6;
+  return product(jac(v,p,k),metric<28?i:t);
+}
+void main() {
+  ivec2 p=ivec2(gl_GlobalInvocationID.xy); if(any(greaterThanEqual(p,u.shape.xy)))return;
+  vec4 value=vec4(0);
+  if(MODE<=1) {
+    // getGaussianKernel(5,0): exact [1,4,6,4,1]/16, reflect101.
+    ivec2 axis=MODE==0?ivec2(1,0):ivec2(0,1);
+    precise float sum=reflected(p)*0.375;
+    sum+=(reflected(p-axis)+reflected(p+axis))*0.25;
+    sum+=(reflected(p-2*axis)+reflected(p+2*axis))*0.0625;
+    value.x=sum;
+  } else if(MODE==2) {
+    value=vec4(texelFetch(A,p,0).x,(reflected(p+ivec2(1,0))-reflected(p-ivec2(1,0)))*0.5,
+      (reflected(p+ivec2(0,1))-reflected(p-ivec2(0,1)))*0.5,1);
+  } else if(MODE==3) {
+    int row=2*u.shape.x+2*p.y;
+    ivec2 fixedPoint=ivec2(affine[2*p.x],affine[2*p.x+1])+ivec2(affine[row],affine[row+1]);
+    ivec2 nearest=(fixedPoint+ivec2(496))>>10;
+    ivec2 xy=fixedPoint>>5,lo=xy>>5;
+    vec2 t=vec2(xy&ivec2(31))/32.0;
+    // Four table coefficients, as remap's bilinear FP32 accumulation.
+    precise vec4 a=zeroAt(lo)*((1-t.x)*(1-t.y));
+    precise vec4 b=zeroAt(lo+ivec2(1,0))*(t.x*(1-t.y));
+    precise vec4 c=zeroAt(lo+ivec2(0,1))*((1-t.x)*t.y);
+    precise vec4 d=zeroAt(lo+ivec2(1,1))*(t.x*t.y);
+    value=a+b+c+d;
+    value.w=all(greaterThanEqual(nearest,ivec2(0)))&&all(lessThan(nearest,u.shape.zw))?1:0;
+  } else if(MODE==5&&p.x>=36) {
+    value.xy=p.y==0?texelFetch(C,ivec2(p.x-36,0),0).xy:vec2(0);
+  } else if(MODE==8) {
+    // The population count is an exact integer at the <=1024 guide boundary.
+    // Refine division with the product residual before rounding the FP32 mean;
+    // keep its low component for centered norms.
+    vec2 count=texelFetch(A,ivec2(0),0).xy;
+    if(p.x==2)value.xy=count;
+    else if(count.x!=0) {
+      vec2 total=texelFetch(A,ivec2(p.x+1,0),0).xy;
+      precise float q=total.x/count.x;
+      vec2 qn=product(q,count.x);
+      vec2 residual=addPair(total,-qn);
+      precise float correction=(residual.x+residual.y)/count.x;
+      value.xy=addPair(vec2(q,0),vec2(correction,0));
+    }
+  } else if(MODE==6) {
+    vec2 sum=vec2(0);
+    for(int n=0;n<256;++n) {
+      int y=p.y*256+n; if(y>=u.shape.w)break;
+      sum=addPair(sum,texelFetch(A,ivec2(p.x,y),0).xy);
+    }
+    value.xy=sum;
+  } else {
+    vec2 sum=vec2(0);
+    for(int n=0;n<256;++n) {
+      int index=p.y*256+n; if(index>=u.shape.z*u.shape.w)break;
+      sum=addPair(sum,term(p.x,ivec2(index%u.shape.z,index/u.shape.z)));
+    }
+    value.xy=sum;
+  }
+  imageStore(O,p,value);
+}
+
+
+
+
+

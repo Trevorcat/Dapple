@@ -109,7 +109,24 @@ char* dapple_session_info_json(DappleSession* session) {
           setError("null session");
           return nullptr;
         }
-        return dupString(metaJson(session->source.meta, *session->camera));
+        std::string json = metaJson(session->source.meta, *session->camera);
+        std::shared_ptr<engine::SourceTransfers> transfers;
+        { std::lock_guard<std::mutex> lock(session->storeMtx); transfers = session->sourceTransfers; }
+        if (transfers) {
+          json.pop_back();
+          json += ",\"sourceTransfers\":{\"hostMaterializations\":" + std::to_string(transfers->hostMaterializations.load());
+          json += ",\"sourceUploads\":" + std::to_string(transfers->sourceUploads.load()) + ",\"sourceUploadBytes\":" + std::to_string(transfers->sourceUploadBytes.load());
+          json += ",\"sourceReadbacks\":" + std::to_string(transfers->sourceReadbacks.load()) + ",\"sourceReadbackBytes\":" + std::to_string(transfers->sourceReadbackBytes.load());
+          json += ",\"mosaicUploads\":" + std::to_string(transfers->mosaicUploads.load()) + ",\"mosaicUploadBytes\":" + std::to_string(transfers->mosaicUploadBytes.load());
+          json += ",\"guideReadbacks\":" + std::to_string(transfers->guideReadbacks.load()) + ",\"guideReadbackBytes\":" + std::to_string(transfers->guideReadbackBytes.load());
+          json += ",\"scalarReadbacks\":" + std::to_string(transfers->scalarReadbacks.load()) + ",\"scalarReadbackBytes\":" + std::to_string(transfers->scalarReadbackBytes.load());
+          json += ",\"archiveReadbacks\":"+std::to_string(transfers->archiveReadbacks.load())+",\"archiveReadbackBytes\":"+std::to_string(transfers->archiveReadbackBytes.load());
+          json += ",\"spillReads\":"+std::to_string(transfers->spillReads.load())+",\"spillReadBytes\":"+std::to_string(transfers->spillReadBytes.load());
+          json += ",\"spillWrites\":"+std::to_string(transfers->spillWrites.load())+",\"spillWriteBytes\":"+std::to_string(transfers->spillWriteBytes.load());
+          json += ",\"recordedSourceWindows\":"+std::to_string(transfers->recordedSourceWindows.load())+",\"recordedSourcePixels\":"+std::to_string(transfers->recordedSourcePixels.load());
+          json += ",\"finalReadbacks\":" + std::to_string(transfers->finalReadbacks.load()) + ",\"finalReadbackBytes\":" + std::to_string(transfers->finalReadbackBytes.load()) + "}}";
+        }
+        return dupString(json);
       },
       nullptr);
 }
@@ -121,10 +138,11 @@ char* dapple_session_auto_json(DappleSession* session, float strength) {
           setError("null session");
           return nullptr;
         }
-        if (!ensureSource(session)) return nullptr;
-        AutoOptions opt;
-        opt.strength = strength;
-        const AutoResult r = computeAutoAdjust(session->source, *session->camera, opt);
+        auto analysis=sourceGuide(session,kAutoAnalysisEdge);
+        auto proxy=sourceGuide(session,256);
+        if (!analysis||!proxy) {setError(!analysis?analysis.error().message:proxy.error().message);return nullptr;}
+        AutoOptions opt;opt.strength=strength;
+        const AutoResult r=computeAutoAdjustViews(**analysis,**proxy,*session->camera,opt);
         const ImageStats& st = r.stats;
         std::string j = "{\"correction\":" + toJson(r.correction) + ",\"stats\":{";
         j += "\"medianLuma\":" + n(st.medianLuma) + ",\"p01Luma\":" + n(st.p01Luma) + ",\"p99Luma\":" + n(st.p99Luma);

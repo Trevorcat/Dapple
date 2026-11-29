@@ -17,7 +17,7 @@
 #include "dapple/film.h"
 #include "dapple/film_match.h"
 #include "engine/nodes/point/point.h"
-#include "parallel.h"
+#include "src/support/parallel.h"
 
 using namespace dapple;
 

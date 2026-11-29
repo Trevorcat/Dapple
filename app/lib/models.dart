@@ -23,7 +23,7 @@ enum FailKind { gone, unsupported, unreadable, corrupt, other }
 
 enum FailAction { retry, remove, none }
 
-enum PhotoKind { photo, hdr, pano, live, video, bracket, frame }
+enum PhotoKind { photo, hdr, pano, live, video, bracket, frame, focus, burst }
 
 /// A photo known to the app (MediaStore, system picker, a future FTP source, or the demo set).
 /// Version of the engine's automatic correction (computeAutoAdjust). 2: Lightroom-style Auto (exposure, tone, vibrance on every photo).
@@ -64,11 +64,16 @@ class Photo {
     this.liveGen = 0,
     this.liveSource = 0,
     this.liveInfo,
+    this.mergeSources = const [],
+    this.mergeReport,
   });
 
   final String id;
   final String name;
   final int addedMs;
+  final List<String> mergeSources;
+  final Map<String, dynamic>? mergeReport;
+  bool get isMerged => kind == PhotoKind.hdr || kind == PhotoKind.pano || kind == PhotoKind.focus;
 
   /// content:// URI (MediaStore) when the file is not directly readable.
   final String? uri;
@@ -204,10 +209,12 @@ class Photo {
         'takenMs': takenMs,
         'pairedJpeg': pairedJpeg,
         if (kind == PhotoKind.live) ...{'liveSrc': liveSrc, 'liveStartMs': liveStartMs, 'liveCoverMs': liveCoverMs, 'liveMute': liveMute, 'liveGen': liveGen, 'liveSource': liveSource, 'liveInfo': liveInfo},
-        if (kind == PhotoKind.hdr || kind == PhotoKind.pano || kind == PhotoKind.live) ...{'kind': kind.name, 'badge': badge},
+        if (isMerged || kind == PhotoKind.live) ...{'kind': kind.name, 'badge': badge},
+        if (mergeSources.isNotEmpty) 'mergeSources': mergeSources,
+        if (mergeReport != null) 'mergeReport': mergeReport,
       };
 
-  factory Photo.fromJson(Map<String, dynamic> j) => Photo(
+  factory Photo.fromJson(Map<String, dynamic> j, {bool legacyAuto = true}) => Photo(
         id: j['id'] as String,
         name: j['name'] as String,
         addedMs: (j['addedMs'] as num).toInt(),
@@ -216,7 +223,7 @@ class Photo {
         camera: j['camera'] as String?,
         status: PhotoStatus.values.firstWhere((s) => s.name == j['status'], orElse: () => PhotoStatus.pending),
         previewPath: j['previewPath'] as String?,
-        edit: j['edit'] is Map ? EditState.fromJson((j['edit'] as Map).cast<String, dynamic>()) : EditState.empty,
+        edit: j['edit'] is Map ? EditState.fromJson((j['edit'] as Map).cast<String, dynamic>(), legacyAuto: legacyAuto) : EditState.empty.copyWith(auto: legacyAuto),
         correction: (j['correction'] as Map?)?.cast<String, dynamic>(),
         correctionV: (j['correctionV'] as num?)?.toInt(),
         error: j['error'] as String?,
@@ -236,6 +243,8 @@ class Photo {
         liveGen: (j['liveGen'] as num?)?.toInt() ?? 0,
         liveSource: (j['liveSource'] as num?)?.toInt() ?? 0,
         liveInfo: j['liveInfo'] as String?,
+        mergeSources: (j['mergeSources'] as List?)?.cast<String>() ?? const [],
+        mergeReport: (j['mergeReport'] as Map?)?.cast<String, dynamic>(),
         kind: PhotoKind.values.firstWhere((k) => k.name == j['kind'], orElse: () => PhotoKind.photo),
         badge: j['badge'] as String?,
       );
@@ -247,7 +256,7 @@ class AppSettings {
     this.defaultLookId = 'std',
     this.defaultBaseId,
     this.toneStrength = 60,
-    this.autoProcess = true,
+    this.autoProcess = false,
     this.exportLongEdge = 0,
     this.stripLocation = true,
     this.jpegQuality = 95,

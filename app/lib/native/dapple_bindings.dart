@@ -84,10 +84,6 @@ typedef _CancelD = int Function(ffi.Pointer<DappleSessionStruct>);
 typedef _Info = ffi.Pointer<Utf8> Function(ffi.Pointer<DappleSessionStruct>);
 typedef _Auto = ffi.Pointer<Utf8> Function(ffi.Pointer<DappleSessionStruct>, ffi.Float);
 typedef _AutoD = ffi.Pointer<Utf8> Function(ffi.Pointer<DappleSessionStruct>, double);
-typedef _Render = ffi.Int32 Function(ffi.Pointer<DappleSessionStruct>, ffi.Pointer<Utf8>, ffi.Pointer<Utf8>,
-    ffi.Int32, ffi.Pointer<DappleImageStruct>);
-typedef _RenderD = int Function(
-    ffi.Pointer<DappleSessionStruct>, ffi.Pointer<Utf8>, ffi.Pointer<Utf8>, int, ffi.Pointer<DappleImageStruct>);
 typedef _Export = ffi.Int32 Function(ffi.Pointer<DappleSessionStruct>, ffi.Pointer<Utf8>, ffi.Pointer<Utf8>,
     ffi.Int32, ffi.Int32, ffi.Pointer<Utf8>);
 typedef _ExportD = int Function(ffi.Pointer<DappleSessionStruct>, ffi.Pointer<Utf8>, ffi.Pointer<Utf8>, int, int,
@@ -229,12 +225,8 @@ class DappleBindings {
         sessionCancel = lib.providesSymbol('dapple_session_cancel') ? lib.lookupFunction<_Cancel, _CancelD>('dapple_session_cancel') : null,
         sessionInfoJson = lib.lookupFunction<_Info, _Info>('dapple_session_info_json'),
         sessionAutoJson = lib.lookupFunction<_Auto, _AutoD>('dapple_session_auto_json'),
-        sessionRender = lib.lookupFunction<_Render, _RenderD>('dapple_session_render'),
         sessionExportJpeg = lib.lookupFunction<_Export, _ExportD>('dapple_session_export_jpeg'),
-        // Interactive frames (image + analysis in one call, baked lattice, regions); null on older libraries.
-        sessionRenderFrame = lib.providesSymbol('dapple_session_render_frame')
-            ? lib.lookupFunction<_RenderFrame, _RenderFrameD>('dapple_session_render_frame')
-            : null,
+        sessionRenderFrame = lib.lookupFunction<_RenderFrame, _RenderFrameD>('dapple_session_render_frame'),
         // Added by the engine work running in parallel: guard against older libraries.
         perfConfigure = lib.providesSymbol('dapple_perf_configure')
             ? lib.lookupFunction<_PerfConf, _PerfConfD>('dapple_perf_configure')
@@ -337,14 +329,13 @@ class DappleBindings {
   final _CancelD? sessionCancel; // lock-free, safe from any thread while a render is in flight
   final _Info sessionInfoJson;
   final _AutoD sessionAutoJson;
-  final _RenderD sessionRender;
   final _ExportD sessionExportJpeg;
   final _ExportHdrD? sessionExportJpegHdr; // Ultra HDR (gain-map JPEG); null when the library predates it
   final _ExportExD? sessionExportJpegEx; // export with Exif / ICC (metadata options JSON); null when the library predates it
   final _ExportHdrExD? sessionExportJpegHdrEx;
   final _HdrProbeD? sessionHdrHeadroom;
   final _WideProbeD? sessionWideGamutFraction;
-  final _RenderFrameD? sessionRenderFrame;
+  final _RenderFrameD sessionRenderFrame;
   final _PerfConfD? perfConfigure;
   final _PerfConf1D? threadBackground;
   final _PerfConf1D? setInteraction; // dapple_set_interaction: background demosaic tiles wait while a finger is on a control

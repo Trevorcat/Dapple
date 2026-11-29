@@ -14,7 +14,7 @@ aimask::Source aiSource(DappleSession* s) {
     p.crop = "orig", p.rotate = 0, p.straighten = 0.f, p.flip = false, p.outputSpace = 0;
     p.local.clear();
     Image8 img;
-    if (!renderSessionParams(s, p, nullptr, aimask::kPlaneLongEdge, img) || img.data.empty()) {
+    if (!renderOutputFrame(s, p, nullptr, aimask::kPlaneLongEdge, img) || img.data.empty()) {
       err = lastError().empty() ? "render failed" : lastError();
       return false;
     }

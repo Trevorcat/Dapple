@@ -1,3 +1,4 @@
+#include "../capi_frame.h"
 // Evidence sheets of local adjustments through the C API (not a regression test; docs/engine/pipeline-architecture.md section 40).
 //   dapple_local_sheets <raw> <mask.png> <outdir> <tag> [cx cy r]
 // Writes <outdir>/<tag>_<case>.jpg, cases gradient radial luminance brush raster raster_edges. The first five are three panels side by side: the original,
@@ -48,7 +49,7 @@ Pic take(DappleImage& im) {
 
 Pic render(DappleSession* s, const std::string& params, int longEdge) {
   DappleImage im{};
-  if (dapple_session_render(s, params.c_str(), "", longEdge, &im) != DAPPLE_OK) {
+  if (dappleTestFrame(s, params.c_str(), "", longEdge, &im) != DAPPLE_OK) {
     std::printf("  render failed: %s\n", dapple_last_error());
     return Pic{};
   }

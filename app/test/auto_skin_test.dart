@@ -21,6 +21,7 @@ Future<(AppState, String)> openAt(WidgetTester t, Size size, {double top = 36, d
   final app = AppState.demo();
   if (film) app.film = testFilmCatalog;
   final id = app.photos.firstWhere((p) => p.title == '外滩夕阳' && p.id.startsWith('d')).id;
+  app.photoById(id)!.edit = app.editOf(id).copyWith(auto: true); // This fixture explicitly starts on before testing off/on.
   if (film) app.applyEdit(id, (e) => e.copyWith(film: 'kodak_portra_400'));
   await t.pumpWidget(RepaintBoundary(
     key: shotKey,
@@ -40,22 +41,24 @@ Map<String, dynamic> wireOf(EditState e) => e.toWire(defaultLook: 'natural', def
 
 void main() {
   group('自动: the model and the wire', () {
-    test('default on, saved only when off, old edits are on, no schema bump', () {
-      expect(EditState.empty.auto, isTrue);
-      expect(EditState.empty.toJson().containsKey('auto'), isFalse);
+    test('new edits default off, persist both choices, and old missing fields retain historical on', () {
+      expect(EditState.empty.auto, isFalse);
+      expect(EditState.empty.toJson()['auto'], isFalse);
       final off = EditState.empty.copyWith(auto: false);
       expect(off.toJson()['auto'], false);
       expect(EditState.fromJson(jsonDecode(jsonEncode(off.toJson())) as Map<String, dynamic>).auto, isFalse);
       expect(EditState.fromJson({'v': 2, 'lookStrength': 100, 'values': {}}).auto, isTrue);
       expect(EditState.fromJson({'lookStrength': 100, 'values': {'film_wb': 1}}).auto, isTrue, reason: 'an old (schema 1) edit');
       expect(kEditSchema, 2);
-      expect(off.isAdjusted, isTrue);
-      expect(off.sameAs(EditState.empty), isFalse);
+      expect(off.isAdjusted, isFalse);
+      expect(off.sameAs(EditState.empty), isTrue);
+      expect(off.copyWith(auto: true).isAdjusted, isTrue);
     });
 
-    test('wireParams: the correction is the base only with 自动 on (and the global setting on)', () {
+    test('wireParams: the correction follows per-photo 自动 independently of new-arrival preference', () {
       final app = AppState.demo();
       final ph = app.photos.first;
+      ph.edit = ph.edit.copyWith(auto: true);
       ph.correction = {'contrast': 12.0, 'exposure': 8.0};
       expect(app.wireParams(ph)['contrast'], 12.0);
       expect(app.wireParams(ph)['exposure'], 8.0, reason: 'the correction JSON is in wire units already (EV x 20): exposure reaches the engine');
@@ -65,12 +68,13 @@ void main() {
       expect(app.wireParams(ph).containsKey('contrast'), isFalse);
       ph.edit = ph.edit.copyWith(auto: true);
       app.settings.autoProcess = false;
-      expect(app.wireParams(ph).containsKey('contrast'), isFalse);
+      expect(app.wireParams(ph).containsKey('contrast'), isTrue);
     });
 
     test('the toggle is one undo step; 还原为自动结果 turns it back on', () {
       final app = AppState.demo();
       final id = app.photos.first.id;
+      app.photoById(id)!.edit = app.editOf(id).copyWith(auto: true);
       app.applyEdit(id, (e) => e.copyWith(auto: false));
       expect(app.editOf(id).auto, isFalse);
       app.undo(id);
@@ -145,14 +149,14 @@ void main() {
       expect(k('toolbar-auto'), findsNothing);
     });
 
-    testWidgets('with the global setting off the switch stays, off and not tappable', (t) async {
+    testWidgets('with the new-arrival setting off the single-photo switch remains tappable', (t) async {
       final (app, id) = await openAt(t, const Size(412, 915));
       app.settings.autoProcess = false;
       app.changed();
       await settle(t, 3);
       await t.tap(k('toolbar-auto'), warnIfMissed: false);
       await settle(t, 3);
-      expect(app.editOf(id).auto, isTrue, reason: 'nothing changes');
+      expect(app.editOf(id).auto, isFalse, reason: 'manual choice is independent of arrival preference');
       await dump(t, 'auto_global_off');
     });
 

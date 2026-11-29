@@ -25,7 +25,7 @@
 #include <string>
 #include <vector>
 
-#include "ai_masks.h"
+#include "src/masks/ai_masks.h"
 #include "dapple/camera.h"
 #include "dapple/decoder.h"
 #include "dapple/edit_params.h"
@@ -34,8 +34,8 @@
 #include "engine/exec/cpu_executor.h"
 #include "engine/exec/engine_session.h"
 #include "engine/nodes/point/cpu.h"
-#include "local_eval.h"
-#include "local_retouch.h"
+#include "src/adjustments/local/local_eval.h"
+#include "src/adjustments/local/local_retouch.h"
 #ifdef DAPPLE_RETOUCH_GPU
 #include "engine/exec/gpu_executor.h"
 #include "gpu_rig.h"

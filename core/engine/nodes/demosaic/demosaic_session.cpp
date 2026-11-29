@@ -1,22 +1,23 @@
 #include "engine/nodes/demosaic/demosaic_session.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <vector>
 
 #include "engine/nodes/demosaic/demosaic_backend.h"
-#include "parallel.h"
+#include "src/support/parallel.h"
 #include "engine/nodes/demosaic/demosaic_desc.h"
 
 namespace dapple::demosaic {
 
 namespace {
-GpuBackend* g_backend = nullptr;
+std::atomic<GpuBackend*> g_backend{nullptr};
 
 // GPU when a backend is installed and usable, else the CPU node. `usedGpu` (optional) says which one ran.
 void runNode(const Desc& d, Rect roi, float* out, std::size_t stride, int threads, bool* usedGpu = nullptr) {
   if (usedGpu) *usedGpu = false;
-  if (GpuBackend* b = g_backend) {
+  if (GpuBackend* b = g_backend.load(std::memory_order_acquire)) {
     std::string why;
     if (b->available(why) && b->prefer(d, roi, why) && b->run(d, roi, out, stride, why)) {
       if (usedGpu) *usedGpu = true;
@@ -42,8 +43,8 @@ ImageF rotateFlipImg(const ImageF& in, int flip) {
 }
 }  // namespace
 
-void setGpuBackend(GpuBackend* b) { g_backend = b; }
-GpuBackend* gpuBackend() { return g_backend; }
+void setGpuBackend(GpuBackend* b) { g_backend.store(b, std::memory_order_release); }
+GpuBackend* gpuBackend() { return g_backend.load(std::memory_order_acquire); }
 
 void orientedSize(const MosaicImage& m, int* w, int* h) {
   const int cw = m.hasCrop ? m.cropW : m.width, ch = m.hasCrop ? m.cropH : m.height;
@@ -84,7 +85,7 @@ ImageF demosaicOrientedRegion(const MosaicImage& m, int x0, int y0, int x1, int 
 }
 
 bool fullUsesGpu(const MosaicImage& m) {
-  GpuBackend* b = g_backend;
+  GpuBackend* b = g_backend.load(std::memory_order_acquire);
   if (!b) return false;
   const Desc d = makeDesc(m);
   std::string why;
@@ -98,7 +99,7 @@ ImageF demosaicOrientedRegionOn(const MosaicImage& m, int x0, int y0, int x1, in
   ImageF tmp(r.w(), r.h());
   bool done = false;
   if (gpu) {
-    if (GpuBackend* b = g_backend) {
+    if (GpuBackend* b = g_backend.load(std::memory_order_acquire)) {
       std::string why;
       done = b->run(d, r, tmp.data.data(), std::size_t(r.w()) * 3, why);
     }
@@ -121,7 +122,7 @@ bool demosaicOrientedRegionInto(const MosaicImage& m, int x0, int y0, int x1, in
   const Desc d = makeDesc(m);
   bool done = false;
   if (gpu) {
-    if (GpuBackend* b = g_backend) {
+    if (GpuBackend* b = g_backend.load(std::memory_order_acquire)) {
       std::string why;
       done = b->run(d, r, out, strideFloats, why);
     }

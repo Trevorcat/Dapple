@@ -1,4 +1,4 @@
-"""Mask planes + face metadata for the CC0 portraits (retouch evidence). Mirrors core/src/ai_masks_build.cpp faceFeatures + person parts.
+"""Mask planes + face metadata for the CC0 portraits (retouch evidence). Mirrors core/src/masks/ai_masks_build.cpp faceFeatures + person parts.
 Run: F:/projects/sony-render/tools/py-ai/Scripts/python.exe -I F:/projects/sony-render/scripts/retouch/make_masks.py [name ...]
 Writes build/retouch/masks/<name>/ (photo.png 2048, planes at long edge 1024, meta.json) and build/retouch/masks/<name>_check.jpg."""
 import sys, os, math, json

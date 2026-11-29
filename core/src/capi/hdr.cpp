@@ -6,7 +6,7 @@ namespace {
 bool renderBright(DappleSession* s, const EditParams& params, const char* lutPath, int longEdge, float H, Image8& out) {
   EditParams p = params;
   p.exposure -= H;
-  return renderSessionParams(s, p, lutPath, longEdge, out);
+  return renderOutputFrame(s, p, lutPath, longEdge, out);
 }
 
 // EV of the modern rendering's white point against the standard curve's 1.0 (0 for any other base): the exposure the bright rendition is lowered by
@@ -130,7 +130,7 @@ int32_t dapple_session_wide_gamut_fraction(DappleSession* session, const char* p
         if (!parseParams(params_json, params)) return DAPPLE_ERROR;
         params.outputSpace = 1;
         Image8 img;
-        if (!renderSessionParams(session, params, lut_path, 384, img)) return DAPPLE_ERROR;
+        if (!renderOutputFrame(session, params, lut_path, 384, img)) return DAPPLE_ERROR;
         static const std::array<float, 256> dec = [] {
           std::array<float, 256> t{};
           for (int i = 0; i < 256; ++i) t[std::size_t(i)] = dapple::color::srgbDecode(float(i) / 255.f);

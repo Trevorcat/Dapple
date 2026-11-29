@@ -8,6 +8,7 @@ import 'package:flutter/services.dart' show rootBundle;
 import 'package:path_provider/path_provider.dart';
 
 import '../models.dart';
+import '../model/params.dart' show autoCorrectionParams;
 import '../native/dapple_session.dart';
 import '../state/app_state.dart';
 import 'base_swatches.dart';
@@ -21,7 +22,7 @@ const int kSwatchBatch = 6;
 Map<String, dynamic> swatchParams(Map<String, dynamic>? correction, String? baseId, {bool auto = true}) {
   final out = <String, dynamic>{};
   if (auto && correction != null) {
-    correction.forEach((k, v) {
+    autoCorrectionParams(correction).forEach((k, v) {
       if (!k.startsWith('film')) out[k] = v; // wire units already (exposure is EV x 20 in toJson), see AppState.wireParams
     });
   }
@@ -90,7 +91,7 @@ class LookSwatchSource implements BatchSwatchSource {
   DappleSession? _live;
 
   @override
-  String get key => 'looks|${photo.id}|${photo.path}|${photo.correction?.hashCode ?? 0}|${app.settings.autoProcess && photo.edit.auto}|${baseId ?? ''}';
+  String get key => 'looks|${photo.id}|${photo.path}|${photo.correction?.hashCode ?? 0}|${photo.edit.auto}|${baseId ?? ''}';
 
   @override
   int get batchSize => 1;
@@ -103,7 +104,7 @@ class LookSwatchSource implements BatchSwatchSource {
     final s = await app.sessions.get(photo, background: true);
     if (s == null) return List.filled(ids.length, null);
     _live = s;
-    return renderLookBatch(s, photo.correction, app.settings.autoProcess && photo.edit.auto, baseId, ids, longEdge);
+    return renderLookBatch(s, photo.correction, photo.edit.auto, baseId, ids, longEdge);
   }
 
   @override
@@ -117,7 +118,7 @@ class SessionSwatchSource implements BatchSwatchSource {
   DappleSession? _live;
 
   @override
-  String get key => '${photo.id}|${photo.path}|${photo.correction?.hashCode ?? 0}|${app.settings.autoProcess && photo.edit.auto}';
+  String get key => '${photo.id}|${photo.path}|${photo.correction?.hashCode ?? 0}|${photo.edit.auto}';
 
   @override
   int get batchSize => DappleSession.hasBaseSwatches ? kSwatchBatch : 1;
@@ -130,7 +131,7 @@ class SessionSwatchSource implements BatchSwatchSource {
     final s = await app.sessions.get(photo, background: true);
     if (s == null) return List.filled(ids.length, null);
     _live = s;
-    return _engineSerial(() => renderSwatchBatch(s, photo.correction, app.settings.autoProcess && photo.edit.auto, ids, longEdge));
+    return _engineSerial(() => renderSwatchBatch(s, photo.correction, photo.edit.auto, ids, longEdge));
   }
 
   @override

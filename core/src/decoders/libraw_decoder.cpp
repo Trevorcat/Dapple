@@ -3,9 +3,10 @@
 
 #include <libraw/libraw.h>
 
-#include "../sysperf.h"
+#include "../support/sysperf.h"
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <chrono>
 #include <future>
@@ -32,11 +33,12 @@
 #include "decoders/dng_illuminant.h"
 #include "decoders/dng_jxl.h"
 #include "decoders/dng_opcodes.h"
-#include "exposure_anchor.h"
-#include "file_util.h"
-#include "color.h"
-#include "parallel.h"
+#include "src/catalog/exposure_anchor.h"
+#include "src/support/file_util.h"
+#include "src/color/color.h"
+#include "src/support/parallel.h"
 #include "decoders/jpeg_dc.h"
+#include "decoders/raw_preparation.h"
 #if defined(__ANDROID__)
 #include <android/log.h>
 #elif defined(__APPLE__)
@@ -44,6 +46,11 @@
 #endif
 
 namespace dapple {
+
+// TU-private fallback handoff. Public three-argument mosaic entry points keep
+// their existing ownership; the decoder can reuse work started before refusal.
+Result<SourceImage> decodePreviewFromMosaic(const std::filesystem::path&, const DecodeOptions&, std::string*, std::future<Result<Image8>>*);
+Result<SourceImage> decodeFullFromMosaic(const std::filesystem::path&, const DecodeOptions&, std::string*, std::future<Result<Image8>>*);
 
 namespace {
 
@@ -495,6 +502,7 @@ void suppressShadowChroma(ImageF& img) {
 
 // the file's exposure anchor (core/src/exposure_anchor.h) into out.meta: an explicit reference first, else the embedded preview, else a sibling camera JPEG
 void attachExposureAnchor(SourceImage& out, const std::filesystem::path& path, const DecodeOptions& options, float dngBaselineEv, std::future<Result<Image8>>* embeddedFuture = nullptr) {
+  if (!options.computeExposureAnchor) return;
   // camera RAW (not a Dapple linear merge): the file's own exposure anchor
   // reference of this frame: an explicit one first, else the embedded preview, else a sibling camera JPEG (RAW+JPEG)
   ExposureAnchor an;
@@ -636,7 +644,7 @@ Result<SourceImage> decodeJxlDngFile(LibRaw& raw, const std::filesystem::path& p
   if (!out.meta.rawFormat.empty()) out.meta.rawFormat += ", ";
   out.meta.rawFormat += "DNG 1.7 JPEG XL";
   const float be = dc.dng_levels.baseline_exposure > -50.f && dc.dng_levels.baseline_exposure < 16.f ? dc.dng_levels.baseline_exposure : std::numeric_limits<float>::quiet_NaN();
-  if (anchorEnabled()) attachExposureAnchor(out, path, options, be);
+  if (options.computeExposureAnchor && anchorEnabled()) attachExposureAnchor(out, path, options, be);
   return out;
 }
 
@@ -707,13 +715,14 @@ class LibRawDecoder final : public ImageDecoder {
   }
 
   Result<SourceImage> decode(const std::filesystem::path& path, const DecodeOptions& options) const override {
+    std::future<Result<Image8>> embeddedPreview;
     if (options.quality == DecodeQuality::Preview) {  // the same cached mosaic as the full decode and the regions: one unpack, then block reduction
       std::string why;
-      if (auto r = decodePreviewFromMosaic(path, options, &why)) return r;
+      if (auto r = decodePreviewFromMosaic(path, options, &why, &embeddedPreview)) return r;
     }
     if (options.quality == DecodeQuality::Full) {  // the Demosaic node: LibRaw only decompresses (core/src/decoders/libraw_mosaic.inc, docs 32); refusals fall through
       std::string why;
-      if (auto r = decodeFullFromMosaic(path, options, &why)) return r;
+      if (auto r = decodeFullFromMosaic(path, options, &why, &embeddedPreview)) return r;
     }
     PathDatastream stream(path);
     if (!stream.valid()) return fail("Cannot open " + pathToUtf8(path));
@@ -739,8 +748,9 @@ class LibRawDecoder final : public ImageDecoder {
     timer.on = std::getenv("DAPPLE_DECODE_TIMING") != nullptr;
     timer.start();
     timer.mark("open (file read of headers, identify)");
-    std::future<Result<Image8>> embeddedPreview;  // for the exposure anchor: the full-size JPEG decode (0.25 - 0.8 s) overlaps the demosaic
-    if (anchorEnabled() && options.referenceImage.empty() && !std::getenv("DAPPLE_NO_ASYNC_PREVIEW")) embeddedPreview = std::async(std::launch::async, [&path] { return extractEmbeddedPreviewForAnchor(path); });
+    // A rejected mosaic already started this extraction. Keep it overlapped
+    // with LibRaw processing instead of waiting, discarding, and restarting it.
+    if (!embeddedPreview.valid() && options.computeExposureAnchor && anchorEnabled() && options.referenceImage.empty() && !std::getenv("DAPPLE_NO_ASYNC_PREVIEW")) embeddedPreview = std::async(std::launch::async, [path] { return extractEmbeddedPreviewForAnchor(path); });
 #if defined(__APPLE__)
     dapple::sys::appleOmpInit();
 #endif
@@ -871,7 +881,7 @@ class LibRawDecoder final : public ImageDecoder {
     out.meta.dngCorrections = corr.summary();
     if (dappleGain == 1.f) suppressShadowChroma(out.linear);  // not for Dapple merges (their values are not sensor data)
     timer.mark("geometry / shadow floor");
-    if (dappleGain == 1.f && anchorEnabled()) attachExposureAnchor(out, path, options, dngBaselineEv, &embeddedPreview);
+    if (dappleGain == 1.f && options.computeExposureAnchor && anchorEnabled()) attachExposureAnchor(out, path, options, dngBaselineEv, &embeddedPreview);
     timer.mark("exposure anchor (preview decode + compare)");
     timer.print(path.filename().string().c_str());
     return out;
@@ -952,7 +962,12 @@ static Result<Image8> extractPreviewImpl(const std::filesystem::path& rawPath, i
 
 Result<Image8> extractEmbeddedPreview(const std::filesystem::path& rawPath, int longEdge) { return extractPreviewImpl(rawPath, longEdge, false); }
 
-Result<Image8> extractEmbeddedPreviewForAnchor(const std::filesystem::path& rawPath) { return extractPreviewImpl(rawPath, 0, true); }
+namespace { std::atomic<unsigned long long> g_embeddedAnchorPreviewCount{0}; }
+unsigned long long embeddedAnchorPreviewCount() { return g_embeddedAnchorPreviewCount.load(std::memory_order_relaxed); }
+Result<Image8> extractEmbeddedPreviewForAnchor(const std::filesystem::path& rawPath) {
+  g_embeddedAnchorPreviewCount.fetch_add(1, std::memory_order_relaxed);
+  return extractPreviewImpl(rawPath, 0, true);
+}
 
 #include "decoders/libraw_mosaic.inc"  // decodeRawMosaic (Demosaic node input), docs/engine/pipeline-architecture.md section 32
 

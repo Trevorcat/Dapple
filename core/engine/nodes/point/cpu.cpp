@@ -27,6 +27,9 @@ std::uint64_t nextFrameId() { return nextFrameIdImpl(); }
 
 CpuFrame::CpuFrame(const Params& r, const SourceImage& src, const BakedLut* lut, const FastOptions& opt)
     : impl_(std::make_unique<Impl>(r, src, lut, opt)) {}
+CpuFrame::CpuFrame(const Params& r, const SourceImage& src, const BakedLut* lut, const FastOptions& opt,
+                   const Resolved& resolved)
+    : impl_(std::make_unique<Impl>(r, src, lut, opt, &resolved)) {}
 CpuFrame::~CpuFrame() = default;
 
 bool CpuFrame::valid() const { return impl_->valid; }

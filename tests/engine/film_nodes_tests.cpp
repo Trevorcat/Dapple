@@ -31,7 +31,7 @@
 
 #include "dapple/film.h"
 #include "dapple/film_match.h"
-#include "edit_params_fields.h"
+#include "src/params/edit_params_fields.h"
 #include "engine/graph/graph.h"
 #include "engine/nodes/film/film_node_internal.h"
 #include "engine/nodes/film/film_nodes.h"

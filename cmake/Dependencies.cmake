@@ -10,6 +10,11 @@ include(FetchContent)
 # cannot open the Sony ILCE-7M5 (A7 V) and cannot decode Nikon HE / HE* (TicoRAW) NEF of the Z6 III / Z8 / Z9 / Z f; the snapshot does both
 # (docs/engine/raw-compat.md). No local patches to LibRaw. Switch back to a tagged release as soon as upstream publishes one with these bodies.
 # ---------------------------------------------------------------------------
+if(NOT DEFINED FETCHCONTENT_SOURCE_DIR_LIBRAW AND
+   EXISTS "${PROJECT_SOURCE_DIR}/tools/_dl/libraw/LibRaw-a9a14b1970d188c25dade81f8326ff00a6e33649/libraw/libraw.h")
+  set(FETCHCONTENT_SOURCE_DIR_LIBRAW "${PROJECT_SOURCE_DIR}/tools/_dl/libraw/LibRaw-a9a14b1970d188c25dade81f8326ff00a6e33649")
+endif()
+
 FetchContent_Declare(libraw
   URL https://github.com/LibRaw/LibRaw/archive/a9a14b1970d188c25dade81f8326ff00a6e33649.tar.gz
   URL_HASH SHA256=453b1311b4825cc1946f114b5a0bcf0d4ad62a52c667dd5cc8b2b70e28342020
@@ -125,6 +130,48 @@ if(NOT _lr_txt MATCHES "dapple patch 2")
   file(WRITE "${_lr_fuji}" "${_lr_txt}")
 endif()
 
+# Local patch 3: Sony YCC tile decompression, original snapshot pinned by file
+# hash as well as archive hash. Marker makes repeated configurations idempotent.
+set(_lr_ycc "${libraw_SOURCE_DIR}/src/decoders/sonycc.cpp")
+file(READ "${_lr_ycc}" _lr_txt)
+if(NOT _lr_txt MATCHES "dapple patch 3")
+  file(SHA256 "${_lr_ycc}" _lr_ycc_sha)
+  if(NOT _lr_ycc_sha STREQUAL "5e3c23ac1f04556684dd495dd19257300fdf7a348ff3ccfa6c0f07643547c41b")
+    message(FATAL_ERROR "LibRaw patch 3: sonycc.cpp differs from pinned a9a14b19; review the patch (docs/legal/libraw.md)")
+  endif()
+  string(FIND "${_lr_txt}" "  std::vector<uint8_t> iobuffer(maxcomprlen+4u);" _lr_ycc_start)
+  string(FIND "${_lr_txt}" "  for (int i = 0; i < 6; i++)" _lr_ycc_end)
+  if(_lr_ycc_start LESS 0 OR _lr_ycc_end LESS _lr_ycc_start)
+    message(FATAL_ERROR "LibRaw patch 3: Sony YCC tile-loop boundary changed")
+  endif()
+  string(SUBSTRING "${_lr_txt}" 0 ${_lr_ycc_start} _lr_ycc_prefix)
+  string(SUBSTRING "${_lr_txt}" ${_lr_ycc_end} -1 _lr_ycc_suffix)
+  file(READ "${PROJECT_SOURCE_DIR}/cmake/patches/libraw-sony-ycc-tiles.inc" _lr_ycc_tiles)
+  set(_lr_txt "${_lr_ycc_prefix}${_lr_ycc_tiles}\n${_lr_ycc_suffix}")
+  string(REPLACE "#include <algorithm>" "#include <algorithm>\n#include <atomic>\n#include <mutex>\n#include <exception>\n#include <cstdlib>\n#include <cstring>\n#ifdef LIBRAW_USE_OPENMP\n#include <omp.h>\n#endif" _lr_txt "${_lr_txt}")
+  file(WRITE "${_lr_ycc}" "${_lr_txt}")
+endif()
+
+# Local patch 4: color scaling's independent pixels use LibRaw's existing
+# OpenMP team/runtime settings. Preserve all four channels, zero tests,
+# black-pattern indexing, float multiply -> int truncation and CLIP order.
+set(_lr_scale "${libraw_SOURCE_DIR}/src/postprocessing/postprocessing_utils.cpp")
+file(READ "${_lr_scale}" _lr_txt)
+if(NOT _lr_txt MATCHES "dapple patch 4")
+  file(SHA256 "${_lr_scale}" _lr_scale_sha)
+  if(NOT _lr_scale_sha STREQUAL "f4ee00e239ceb008e03b2a79264ea0b9f1bb0083812328c9675ebc8a0905b0d0")
+    message(FATAL_ERROR "LibRaw patch 4: postprocessing_utils.cpp differs from pinned a9a14b19; review the color-scaling patch")
+  endif()
+  string(FIND "${_lr_txt}" "void LibRaw::scale_colors_loop(float scale_mul[4])" _lr_scale_start)
+  if(_lr_scale_start LESS 0)
+    message(FATAL_ERROR "LibRaw patch 4: scale_colors_loop boundary changed")
+  endif()
+  # This function is the final body in the hash-pinned upstream file.
+  string(SUBSTRING "${_lr_txt}" 0 ${_lr_scale_start} _lr_scale_prefix)
+  file(READ "${PROJECT_SOURCE_DIR}/cmake/patches/libraw-scale-colors.inc" _lr_scale_body)
+  file(WRITE "${_lr_scale}" "${_lr_scale_prefix}${_lr_scale_body}")
+endif()
+
 file(GLOB_RECURSE DAPPLE_LIBRAW_SOURCES CONFIGURE_DEPENDS "${libraw_SOURCE_DIR}/src/*.cpp")
 # *_ph.cpp are placeholder units that are #included by other sources.
 list(FILTER DAPPLE_LIBRAW_SOURCES EXCLUDE REGEX "_ph\\.cpp$")
@@ -195,3 +242,4 @@ target_include_directories(dapple_stb SYSTEM INTERFACE "${PROJECT_SOURCE_DIR}/th
 # LibRaw relies on POSIX/GNU extras (M_PI etc.) that strict -std=c++23 hides.
 set_target_properties(dapple_libraw PROPERTIES CXX_EXTENSIONS ON)
 target_compile_definitions(dapple_libraw PRIVATE _USE_MATH_DEFINES)
+

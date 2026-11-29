@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import '../../editor/panel_layout.dart';
 import '../../services/ftp_ingest.dart';
@@ -16,6 +15,7 @@ import '../../widgets/icons.dart';
 import 'codec_diagnostics_page.dart';
 import 'licenses_page.dart';
 import 'page_bar.dart';
+import 'ftp_password_dialog.dart';
 
 /// 设置 tab (requirements 4.13). Android: no cards, accent section titles. Wide: categories + detail.
 class SettingsPage extends StatefulWidget {
@@ -173,15 +173,12 @@ class _SettingsPageState extends State<SettingsPage> {
         kv('用户名', s.ftpUser, key: 'ftp-user'),
         _row(context, '密码',
             key: 'ftp-pass',
-            onTap: () {
-              Clipboard.setData(ClipboardData(text: s.ftpPass));
-              app.showToast('已复制密码');
-            },
-            trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-              Text(s.ftpPass, style: T.body(c.text2, tabular: true)),
+            onTap: () => editFtpPassword(context, app),
+            trailing: SizedBox(width: 180, child: Row(children: [
+              Expanded(child: Text(s.ftpPass.isEmpty ? '空密码' : s.ftpPass, maxLines: 1, overflow: TextOverflow.ellipsis, style: T.body(c.text2, tabular: true))),
               const SizedBox(width: Sp.s),
-              ActionChip32('重新生成', onPressed: () => app.regenerateFtpPassword()),
-            ])),
+              ActionChip32('修改', onPressed: () => editFtpPassword(context, app)),
+            ]))),
         Container(
           key: const ValueKey('ftp-setup'),
           margin: const EdgeInsets.fromLTRB(Sp.l, Sp.m, Sp.l, 0),
@@ -197,6 +194,8 @@ class _SettingsPageState extends State<SettingsPage> {
             Text('被动模式 开　安全协议 关', style: T.body(c.text)),
             const SizedBox(height: Sp.s),
             Text('相机与手机连同一 Wi-Fi，或连手机热点', style: T.smallL(c.text2)),
+            const SizedBox(height: 4),
+            Text('热点重启后地址可能变化。拍摄期间保持热点开启，相机主机名填写当前地址。', style: T.smallL(c.text2)),
           ]),
         ),
       ],

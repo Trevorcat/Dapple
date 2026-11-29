@@ -8,6 +8,9 @@ import '../../widgets/icons.dart';
 import '../../services/tool_models.dart';
 import '../editor/editor_page.dart';
 import '../tools/launcher.dart';
+import 'wireless_import_sheet.dart';
+
+export 'wireless_import_sheet.dart' show openWirelessImport;
 
 bool _busy = false;
 
@@ -31,10 +34,12 @@ bool get canPickFiles => Platform.isAndroid;
 /// (iOS today: one source, no tools) it goes straight to the album.
 Future<void> importMenu(BuildContext context, AppState app) async {
   final merge = app.engine.available, live = app.videoLayer;
-  if (!canPickFiles && !merge && !live) return importAndEdit(context, app);
+  final wireless = Platform.isAndroid || app.isDemo;
+  if (!canPickFiles && !merge && !live && !wireless) return importAndEdit(context, app);
   final source = await showModalBottomSheet<String>(
     context: context,
     backgroundColor: context.c.surface,
+    isScrollControlled: true,
     showDragHandle: true,
     shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(Rd.sheet))),
     builder: (ctx) {
@@ -54,24 +59,30 @@ Future<void> importMenu(BuildContext context, AppState app) async {
             ),
           );
       return SafeArea(
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
+        child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
           row('import-photos', DI.photos, '从相册选…', 'photos'),
           if (canPickFiles) row('import-files', DI.folder, '从文件选…', 'files'),
+          if (wireless) row('import-wireless', DI.camera, '从相机无线导入…', 'camera:wireless'),
           if (merge || live) Divider(height: Sp.l, color: c.sep),
           if (merge) row('tool-hdr', DI.hdr, 'HDR 合成…', 'tool:hdr'),
           if (merge) row('tool-pano', DI.pano, '全景拼接…', 'tool:pano'),
+          if (merge) row('tool-focus', DI.auto, '景深合成…', 'tool:focus'),
           if (live) row('tool-live', DI.play, '视频 → 动态照片…', 'tool:live'),
           const SizedBox(height: Sp.s),
-        ]),
+        ])),
       );
     },
   );
   if (source == null || !context.mounted) return;
   switch (source) {
+    case 'camera:wireless':
+      return openWirelessImport(context, app);
     case 'tool:hdr':
       return openMergeTool(context, app, MergeDraft(kind: ToolKind.hdr, sources: []));
     case 'tool:pano':
       return openMergeTool(context, app, MergeDraft(kind: ToolKind.pano, sources: []));
+    case 'tool:focus':
+      return openMergeTool(context, app, MergeDraft(kind: ToolKind.focus, sources: []));
     case 'tool:live':
       return openLiveTool(context, app);
     default:

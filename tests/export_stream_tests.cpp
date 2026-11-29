@@ -37,11 +37,11 @@
 #include "engine/nodes/point/point.h"
 #include "engine/exec/engine_session.h"
 #include "engine/nodes/demosaic/demosaic_session.h"
-#include "export_stream.h"
+#include "src/pipeline/export_stream.h"
 #include "dapple/film.h"
 #include "engine/nodes/film/film_node_internal.h"
-#include "local_eval.h"
-#include "mem_probe.h"
+#include "src/adjustments/local/local_eval.h"
+#include "src/support/mem_probe.h"
 
 #if defined(_WIN32)
 #include <io.h>
@@ -1024,35 +1024,55 @@ static int testBudget() {
   return 0;
 }
 
-// ---- gpuoom: a GPU allocation failure during a whole-frame export switches the export to bands (42.9) ------------------------------------------------
+// ---- gpuoom: failed GPU work never replays an external sink on the CPU ----
 static int testGpuOom() {
-  const fs::path xr = sampleRaw();
-  if (xr.empty()) {
-    std::printf("  SKIP: sample missing\n");
-    return 77;
+  struct FailureExecutor final : engine::IGpuExecutor {
+    hal::DeviceCaps capabilities=[]{hal::DeviceCaps caps;caps.maxImage2D=16384;return caps;}();
+    engine::Status outcome=engine::Status::OutOfMemory;
+    bool partial=false;int calls=0;
+    hal::Api api() const override {return hal::Api::Vulkan;}
+    const hal::DeviceCaps& caps() const override {return capabilities;}
+    void injectFailure(engine::GpuFailure,int) override {}
+    void release() override {}
+    engine::Status run(const engine::GpuRun& run,engine::GpuOut& out) override {
+      ++calls;
+      if(partial){std::uint8_t pixel[4]={0,0,0,255};run.target.sink(0,0,1,1,pixel,4);}
+      out.failure=outcome==engine::Status::Unsupported?engine::GpuFailure::Unsupported:engine::GpuFailure::Transient;
+      out.reason=outcome==engine::Status::Cancelled?engine::GpuReason::Cancelled:
+          outcome==engine::Status::Unsupported?engine::GpuReason::FrameUnsupported:engine::GpuReason::OutOfMemory;
+      out.error="injected frame failure";
+      return outcome;
+    }
+  } gpu;
+  SourceImage source;source.linear=ImageF(128,96);
+  for(std::size_t i=0;i<source.linear.data.size();++i)source.linear.data[i]=float(i%251)/300.f;
+  engine::MemorySourceStore store(source);
+  EditParams params;
+  auto resolved=engine::point::resolve(params,cam(),nullptr);
+  for(auto status:{engine::Status::OutOfMemory,engine::Status::Cancelled,engine::Status::Unsupported}){
+    engine::EngineSession session;session.useGpuExecutor(&gpu,false);
+    engine::FrameJob job{params,resolved,source,nullptr,cam(),nullptr};job.store=&store;
+    job.request.bakeSize=17;job.fastOptions.spatial=SpatialQuality::Off;
+    job.workingWidth=64;job.workingHeight=48;
+    int sinks=0;job.outputTarget.sink=[&](int,int,int,int,const std::uint8_t*,std::size_t){++sinks;return true;};
+    gpu.outcome=status;gpu.partial=status==engine::Status::Unsupported;gpu.calls=0;
+    engine::FrameResult result;
+    CHECK(!session.renderFrame(job,result));
+    CHECK(result.executor.empty()&&gpu.calls==1);
+    CHECK(sinks==(gpu.partial?1:0));
+    CHECK(!result.error.empty());
+    std::free(result.rgba);
   }
-  if (dapple_gpu_set_enabled(1) != 1) {
-    std::printf("  SKIP: no GPU executor here\n");
-    return 77;
-  }
-  const fs::path out = root() / "build" / "exp-out" / "gpuoom.jpg";
-  fs::create_directories(out.parent_path());
-  fs::remove(out);
-  setEnv("DAPPLE_EXPORT_STREAM", "auto");
-  setEnv("DAPPLE_EXPORT_BUDGET_MB", "20000");  // the whole frame fits the CPU budget: only the GPU failure can switch it
-  DappleSession* s = dapple_session_open(xr.string().c_str(), DAPPLE_QUALITY_FULL, 0);
-  CHECK(s && dapple_session_is_streaming(s) == 0);
-  if (s) {
-    setEnv("DAPPLE_EXPORT_GPU_OOM", "1");
-    const int rc = dapple_session_export_jpeg(s, "{}", nullptr, 0, 92, out.string().c_str());
-    setEnv("DAPPLE_EXPORT_GPU_OOM", nullptr);
-    std::printf("  whole-frame session, GPU allocation fails: rc %d, %s, file %s\n", rc, dapple_session_is_streaming(s) == 1 ? "switched to bands" : "NOT switched",
-                fs::exists(out) ? "written" : "MISSING");
-    CHECK(rc == DAPPLE_OK && dapple_session_is_streaming(s) == 1 && fs::exists(out) && fs::file_size(out) > 100000);
-    dapple_session_close(s);
-  }
-  setEnv("DAPPLE_EXPORT_BUDGET_MB", nullptr);
-  setEnv("DAPPLE_EXPORT_STREAM", nullptr);
+  // A decline before any output is the legitimate same-graph CPU fallback.
+  engine::EngineSession session;session.useGpuExecutor(&gpu,false);
+  engine::FrameJob job{params,resolved,source,nullptr,cam(),nullptr};job.store=&store;
+  job.request.bakeSize=17;job.fastOptions.spatial=SpatialQuality::Off;
+  job.workingWidth=64;job.workingHeight=48;gpu.outcome=engine::Status::Unsupported;gpu.partial=false;
+  int sizeCalls=0;job.onOutputSize=[&](int,int){++sizeCalls;};
+  engine::FrameResult result;
+  CHECK(session.renderFrame(job,result));
+  CHECK(result.executor=="cpu"&&result.w==64&&result.h==48&&result.rgba&&sizeCalls==1);
+  std::free(result.rgba);
   return 0;
 }
 

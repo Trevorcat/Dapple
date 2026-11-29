@@ -588,7 +588,11 @@ void GlesDev::queryCaps() {
 
 bool GlesDev::init(const DeviceOptions& opt, std::string& err) {
   opt_ = opt;
-  splitGroups_ = opt.splitGroups;
+  // HAL's 0 means device default, not "flush every pass". Keep the same
+  // bounded-work protection and explicit override semantics as Vulkan.
+  splitGroups_ = opt.splitGroups > 0 ? opt.splitGroups : 250000;
+  if (const char* groups = std::getenv("DAPPLE_GPU_SPLIT_GROUPS"))
+    splitGroups_ = std::atof(groups) > 0 ? std::atof(groups) : 1e30;
   poolBudget_ = opt.poolBudgetBytes;
   cachePath_ = opt.pipelineCachePath;
   if (!loadLibs(err)) return false;
@@ -602,6 +606,9 @@ bool GlesDev::init(const DeviceOptions& opt, std::string& err) {
     th_.stop();
     return false;
   }
+  if (!poolBudget_)
+    poolBudget_ = std::size_t(std::min<std::uint64_t>(std::max<std::uint64_t>(caps_.deviceLocalBytes / 4, 256u << 20),
+                       std::uint64_t(caps_.unifiedMemory ? 512u : 1024u) << 20));
   return true;
 }
 
@@ -652,6 +659,8 @@ Status GlesDev::createBuffer(const BufferDesc& d, BufferH* out) {
   out->impl = b;
   out->bytes = d.bytes;
   out->mapped = b->shadow;
+  const std::string tag="gles buf "+std::to_string(d.bytes);
+  liveMemAdd(std::int64_t(d.bytes),1,std::uint64_t(reinterpret_cast<std::uintptr_t>(b)),&tag);
   return Status::Ok;
 }
 
@@ -688,6 +697,8 @@ Status GlesDev::createImage(const ImageDesc& d, ImageH* out) {
   out->h = d.h;
   out->d = d.d;
   out->bytes = std::uint64_t(d.w) * d.h * d.d * bytesPerTexel(d.fmt);
+  const std::string tag="gles img "+std::to_string(d.w)+"x"+std::to_string(d.h)+" f"+std::to_string(int(d.fmt));
+  liveMemAdd(std::int64_t(out->bytes),1,std::uint64_t(reinterpret_cast<std::uintptr_t>(im)),&tag);
   return Status::Ok;
 }
 
@@ -695,6 +706,7 @@ void GlesDev::destroy(BufferH& b) {
   auto* g = static_cast<GBuffer*>(b.impl);
   if (!g) return;
   th_.run([&] { gl_.glDeleteBuffers(1, &g->id); });
+  liveMemAdd(-std::int64_t(b.bytes),-1,std::uint64_t(reinterpret_cast<std::uintptr_t>(g)),nullptr);
   std::free(g->shadow);
   delete g;
   b = BufferH{};
@@ -703,6 +715,7 @@ void GlesDev::destroy(ImageH& i) {
   auto* g = static_cast<GImage*>(i.impl);
   if (!g) return;
   th_.run([&] { gl_.glDeleteTextures(1, &g->tex); });
+  liveMemAdd(-std::int64_t(i.bytes),-1,std::uint64_t(reinterpret_cast<std::uintptr_t>(g)),nullptr);
   delete g;
   i = ImageH{};
 }

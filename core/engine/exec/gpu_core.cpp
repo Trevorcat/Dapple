@@ -187,5 +187,9 @@ std::size_t Core::retiredCount() {
   std::lock_guard<std::mutex> lk(retireMtx_);
   return retired_.size();
 }
+std::size_t Core::retiredImageCountForTest(std::uint64_t imageId) {
+  std::lock_guard<std::mutex> lock(retireMtx_);
+  return std::count_if(retired_.begin(), retired_.end(), [=](const Retired& item) { return item.image && item.image.id == imageId; });
+}
 
 }  // namespace dapple::engine::gpu

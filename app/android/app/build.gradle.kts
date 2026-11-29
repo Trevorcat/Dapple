@@ -52,11 +52,11 @@ android {
         }
         externalNativeBuild {
             cmake {
+                abiFilters += packAbis
                 arguments(
                     "-DDAPPLE_BUILD_CLI=OFF",
                     "-DDAPPLE_BUILD_TESTS=OFF",
                     "-DANDROID_STL=c++_shared",
-                    "-DFETCHCONTENT_SOURCE_DIR_LIBRAW=F:/projects/sony-render/tools/_dl/libraw/LibRaw-0.22.2",
                 )
                 // GPU executor (core/engine, docs/engine/pipeline-architecture.md 24): Vulkan + GLES 3.1 are compiled in by default and used when the
                 // start-up self-test of the device passed (no user switch; developer kill switch: setprop debug.dapple.gpu 0).
@@ -65,7 +65,7 @@ android {
                     arguments(
                         "-DDAPPLE_GPU=ON",
                         "-DDAPPLE_GLES=ON",
-                        "-DDAPPLE_SHADERC_EXE=F:/projects/sony-render/build/shaderc/dapple_shaderc.exe",
+                        "-DDAPPLE_SHADERC_EXE=${file("../../../build/shaderc/dapple_shaderc.exe").absolutePath.replace('\\', '/')}",
                     )
                 }
                 // AI masks (core/ai: LiteRT + ONNX Runtime, docs/engine/pipeline-architecture.md section 41): on by default when the runtime libraries are

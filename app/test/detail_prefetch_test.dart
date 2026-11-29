@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:dapple/model/local_adjust.dart';
 import 'package:dapple/model/wire_json.dart';
 import 'package:dapple/models.dart';
+import 'package:dapple/native/dapple_session.dart';
 import 'package:dapple/screens/editor/editor_page.dart';
 import 'package:dapple/services/editor_engine.dart';
 import 'package:dapple/state/app_state.dart';
@@ -57,6 +59,41 @@ void main() {
       expect(opened, 0);
     });
   });
+
+  for (final interrupt in ['none', 'drag', 'zoom', 'switch', 'dispose']) {
+    testWidgets('idle prefetch opens next then previous before optional detail; interrupt=$interrupt', (t) async {
+      final app = AppState.demo();
+      final current = _raw('current'), next = _raw('next'), previous = _raw('previous');
+      final gate = Completer<DappleSession?>();
+      final events = <String>[];
+      app.sessions.testAvailable = true;
+      app.sessions.testOpener = (p) async {
+        if (p.id == 'next') { events.add('next'); return gate.future; }
+        if (p.id == 'previous') events.add('previous');
+        return null;
+      };
+      app.sessions.testFullSize = (_) async => (w: 6240, h: 4160);
+      app.sessions.testDetailOpener = (_) async { events.add('detail'); return null; };
+      EditorEngine.meminfoForTest = () => _meminfo(11800000, 6000000);
+      addTearDown(() => EditorEngine.meminfoForTest = null);
+      final engine = EditorEngine(app);
+      engine.attach(current, neighbors: [next, previous]);
+      await t.pump(); await t.pump();
+      engine.beginInteraction(); engine.endInteraction();
+      await t.pump(EditorEngine.prefetchIdle);
+      expect(events, ['next'], reason: 'the next navigation target gets the first idle decode, ahead of zoom warm-up');
+      if (interrupt == 'drag') engine.beginInteraction();
+      if (interrupt == 'zoom') engine.setViewport(const Rect.fromLTWH(0, 0, .5, .5), 2);
+      if (interrupt == 'switch') engine.attach(_raw('another'));
+      if (interrupt == 'dispose') engine.dispose();
+      gate.complete(null);
+      await t.pump(); await t.pump();
+      expect(events, interrupt == 'none' ? ['next', 'previous', 'detail'] : ['next']);
+      if (interrupt != 'dispose') engine.dispose();
+      await t.pump(const Duration(seconds: 5));
+      expect(t.takeException(), isNull);
+    });
+  }
 
   testWidgets('the session open starts at the tap, before the editor page is built', (tester) async {
     final app = AppState.demo();

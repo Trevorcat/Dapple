@@ -7,8 +7,10 @@
 #include <stb_image.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -20,12 +22,13 @@
 #include <android/log.h>
 #endif
 
-#include "../color.h"
-#include "../colour_space.h"
+#include "../color/color.h"
+#include "../color/colour_space.h"
 #include "dapple/decoder.h"
 #include "deband.h"
-#include "file_util.h"
-#include "parallel.h"
+#include "src/support/file_util.h"
+#include "../io/exif_writer.h"
+#include "src/support/parallel.h"
 
 namespace dapple {
 
@@ -34,12 +37,14 @@ namespace {
 struct ExifInfo {
   int orientation = 1;
   std::string make, model;
+  ExportMeta capture;
 };
 
 // Minimal EXIF reader: IFD0 Make/Model/Orientation from a TIFF block (the payload of a JPEG APP1 "Exif" segment or a PNG eXIf chunk).
 ExifInfo readTiffExif(const std::uint8_t* t, std::size_t tlen) {
   ExifInfo info;
   if (tlen < 8) return info;
+  parseExifTiff(t, tlen, info.capture);
   const bool le = t[0] == 'I';
   auto u16 = [&](std::size_t o) -> unsigned {
     if (o + 2 > tlen) return 0;
@@ -69,6 +74,47 @@ ExifInfo readTiffExif(const std::uint8_t* t, std::size_t tlen) {
     }
   }
   return info;
+}
+
+long long captureTimestamp(const ExportMeta& m) {
+  if (!m.dateTimeOriginalPresent) return 0;
+  const auto& s = m.dateTimeOriginal;
+  if (s.size() != 19 || s[4] != ':' || s[7] != ':' || s[10] != ' ' || s[13] != ':' || s[16] != ':') return 0;
+  auto digits = [](const std::string& str, int pos, int n) {
+    int value = 0;
+    for (int i = 0; i < n; ++i) {
+      const char c = str[std::size_t(pos + i)];
+      if (c < '0' || c > '9') return -1;
+      value = value * 10 + c - '0';
+    }
+    return value;
+  };
+  const int y = digits(s, 0, 4), mon = digits(s, 5, 2), day = digits(s, 8, 2);
+  const int h = digits(s, 11, 2), min = digits(s, 14, 2), sec = digits(s, 17, 2);
+  const std::chrono::year_month_day date{std::chrono::year{y}, std::chrono::month{unsigned(mon)}, std::chrono::day{unsigned(day)}};
+  if (y < 1970 || !date.ok() || h < 0 || h > 23 || min < 0 || min > 59 || sec < 0 || sec > 59) return 0;
+  if (m.offsetTimeOriginalPresent) {
+    const auto& off = m.offsetTime;
+    if (off.size() != 6 || (off[0] != '+' && off[0] != '-') || off[3] != ':') return 0;
+    const int oh = digits(off, 1, 2), om = digits(off, 4, 2);
+    if (oh < 0 || oh > 23 || om < 0 || om > 59) return 0;
+    const auto local = std::chrono::sys_days{date} + std::chrono::hours{h} + std::chrono::minutes{min} + std::chrono::seconds{sec};
+    return std::chrono::duration_cast<std::chrono::seconds>(local.time_since_epoch()).count() -
+        (off[0] == '+' ? 1 : -1) * (oh * 60 + om) * 60;
+  }
+  // Missing offset means camera local wall-clock, as in LibRaw. Never mtime.
+  std::tm tm{}; tm.tm_year = y - 1900; tm.tm_mon = mon - 1; tm.tm_mday = day;
+  tm.tm_hour = h; tm.tm_min = min; tm.tm_sec = sec; tm.tm_isdst = -1;
+  const auto stamp = std::mktime(&tm);
+  return stamp < 0 ? 0 : static_cast<long long>(stamp);
+}
+
+void fillCapture(ShotMetadata& m, const ExifInfo& exif) {
+  m.make = exif.make; m.model = exif.model;
+  m.lens = exif.capture.lens;
+  m.shutterSeconds = exif.capture.shutterSeconds; m.iso = exif.capture.iso;
+  m.aperture = exif.capture.aperture; m.focalLengthMm = exif.capture.focalLengthMm;
+  m.timestamp = captureTimestamp(exif.capture);
 }
 
 std::uint32_t be32(const std::uint8_t* p) { return (std::uint32_t(p[0]) << 24) | (std::uint32_t(p[1]) << 16) | (std::uint32_t(p[2]) << 8) | p[3]; }
@@ -201,21 +247,24 @@ class JpegDecoder final : public ImageDecoder {
     m.cfa = CfaKind::None;
     m.bitsPerSample = stbi_is_16_bit_from_memory(bytes->data(), int(bytes->size())) ? 16 : 8;
     const ExifInfo exif = readContainer(*bytes).exif;
-    m.make = exif.make;
-    m.model = exif.model;
+    fillCapture(m, exif);
     if (exif.orientation >= 5) std::swap(m.sensorWidth, m.sensorHeight);
     return m;
   }
 
   Result<SourceImage> decode(const std::filesystem::path& path, const DecodeOptions&) const override {
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
     auto bytes = readFile(path);
     if (!bytes) return std::unexpected(bytes.error());
+    const auto readDone = Clock::now();
     int w = 0, h = 0, n = 0;
     const bool deep = stbi_is_16_bit_from_memory(bytes->data(), int(bytes->size())) != 0;
     std::unique_ptr<void, void (*)(void*)> px(nullptr, stbi_image_free);
     if (deep) px.reset(stbi_load_16_from_memory(bytes->data(), int(bytes->size()), &w, &h, &n, 3));
     else px.reset(stbi_load_from_memory(bytes->data(), int(bytes->size()), &w, &h, &n, 3));
     if (!px) return fail("JPEG decode failed: " + std::string(stbi_failure_reason()));
+    const auto stbDone = Clock::now();
 
     // Colour space from the container's own tags / profile (sRGB when there are none: that path is unchanged, bit for bit).
     const Container ct = readContainer(*bytes);
@@ -228,8 +277,7 @@ class JpegDecoder final : public ImageDecoder {
     SourceImage out;
     out.sceneReferred = false;
     const ExifInfo& exif = ct.exif;
-    out.meta.make = exif.make;
-    out.meta.model = exif.model;
+    fillCapture(out.meta, exif);
     out.meta.sensorWidth = w;
     out.meta.sensorHeight = h;
     out.meta.cfa = CfaKind::None;
@@ -245,13 +293,17 @@ class JpegDecoder final : public ImageDecoder {
         }
       });
     };
+    const auto pixelsStart = Clock::now();
+    double debandMs = 0;
     if (deep) {
       convert(static_cast<const std::uint16_t*>(px.get()));
     } else {
       // 8-bit source: dequantise the flat gradients first (decoders/deband.h); 16-bit sources are not touched
       const stbi_uc* src8 = static_cast<const stbi_uc*>(px.get());
       const char* off = std::getenv("DAPPLE_DEBAND");
+      const auto debandStart = Clock::now();
       const Deband8 db(src8, w, h);
+      debandMs = std::chrono::duration<double, std::milli>(Clock::now() - debandStart).count();
       if (db.active() && !(off && std::string(off) == "off")) {
         auto interp = [&](int c, float v) {
           const int i = std::min(int(v), 255);
@@ -271,11 +323,23 @@ class JpegDecoder final : public ImageDecoder {
         convert(src8);
       }
     }
+    const auto pixelsDone = Clock::now();
     if (exif.orientation > 1) {
       out.linear = applyOrientation(out.linear, exif.orientation);
       out.meta.sensorWidth = out.linear.width;
       out.meta.sensorHeight = out.linear.height;
     }
+    const auto end = Clock::now();
+    auto ms = [](auto from, auto to) { return std::chrono::duration<double, std::milli>(to - from).count(); };
+    char timing[768];
+    std::snprintf(timing, sizeof timing,
+                  "jpeg_decode %s %dx%d read_ms=%.1f stb_ms=%.1f space_alloc_ms=%.1f deband_prepare_ms=%.1f pixel_color_ms=%.1f orientation_ms=%.1f total_ms=%.1f",
+                  pathToUtf8(path.filename()).c_str(), w, h, ms(start, readDone), ms(readDone, stbDone), ms(stbDone, pixelsStart),
+                  debandMs, ms(pixelsStart, pixelsDone) - debandMs, ms(pixelsDone, end), ms(start, end));
+    std::fprintf(stderr, "%s\n", timing);
+#ifdef __ANDROID__
+    __android_log_write(ANDROID_LOG_INFO, "dapple_engine", timing);
+#endif
     return out;
   }
 };

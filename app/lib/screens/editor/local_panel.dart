@@ -492,13 +492,9 @@ class LocalBodyView extends StatelessWidget {
     // one full-size pad (the one the switch in the header chose) beside the strip: the global categories' pad and strength idiom
     final cat = lc.padCat;
     final texture = cat == PadCat.texture;
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        StrengthStrip(ctl: ctl, cat: cat, source: lc.pad, label: '强度'),
-        const SizedBox(width: Sp.m),
-        Expanded(
-          child: PadFace(
+    return AdaptivePadRow(
+      strip: StrengthStrip(ctl: ctl, cat: cat, source: lc.pad, label: '强度', followFoldLayout: true),
+      pad: PadFace(
             key: ValueKey('local-pad-${cat.name}'),
             ctl: ctl,
             cat: cat,
@@ -506,8 +502,6 @@ class LocalBodyView extends StatelessWidget {
             edgeIcons: texture ? kLocalTextureIcons : null,
             edgeWords: texture ? kLocalTextureWords : null,
           ),
-        ),
-      ],
     );
   }
 }

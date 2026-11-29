@@ -1,4 +1,7 @@
 #include "session.h"
+#ifdef DAPPLE_HAVE_GPU
+#include "engine/exec/device_source.h"
+#endif
 
 #if defined(__ANDROID__) || defined(__linux__)
 #include <malloc.h>
@@ -9,12 +12,34 @@ static thread_local int tlExportFilm = -1;  // dapple_export_intent: the next FU
 // Streaming export (section 42): the FULL open of a mosaic RAW whose whole-frame export would not fit the device (xstream::openLazy) keeps the cached
 // mosaic and the metadata only; with long_edge > 0 the reduction is built band by band (bit-identical to resizeToLongEdge of the full decode) and
 // the session is an ordinary one. Null = open it the usual way (the mosaic and the anchor are cached: no second unpack).
-static DappleSession* openLazySession(const fs::path& p, const DecodeOptions& opts, int32_t longEdge, bool* mosaicPath) {
+static DappleSession* openLazySession(const fs::path& p, const DecodeOptions& opts, int32_t longEdge, bool* mosaicPath, bool film) {
   const auto t0 = std::chrono::steady_clock::now();
   std::string why;
   auto z = openFullLazy(p, opts, &why);
   if (!z) return nullptr;
   if (mosaicPath) *mosaicPath = true;
+#ifdef DAPPLE_HAVE_GPU
+  if (engine::gpu::runtimeEnabled() && (longEdge <= 0 || longEdge >= std::max(z->width, z->height))) {
+    auto device = engine::gpu::canonicalDeviceSource(*z);
+    if (device) {
+      auto session = std::make_unique<DappleSession>();
+      session->source = z->meta;
+      session->cameraOwned = dapple::effectiveCamera(cameras(), session->source.meta);
+      session->camera = &session->cameraOwned;
+      session->lazy = std::make_unique<LazyFull>(std::move(*z));
+      session->lazyOpen = true;
+      session->fullRawPath = p;
+      session->store = std::move(*device);
+      session->store->attachHostBacking(session->sourceOwned);
+      session->deviceSourceBacked = true;
+      session->sourceTransfers = session->store->transfers();
+      stageLog("session_open %s quality=full device source %dx%d (canonical GPU RGB; no full host materialization)",
+               pathToUtf8(p.filename()).c_str(), session->lazy->width, session->lazy->height);
+      return session.release();
+    }
+    stageLog("device source fallback %s: %s", pathToUtf8(p.filename()).c_str(), device.error().message.c_str());
+  }
+#endif
   // the budget is what is available NOW, after dropping what the export can do without (other photos' mosaics, film workspaces, idle AI models)
   const std::size_t foot0 = mem::footprint();
   std::size_t trimmed = xstream::trimForExport(z->mosaic->key);
@@ -29,8 +54,6 @@ static DappleSession* openLazySession(const fs::path& p, const DecodeOptions& op
   std::string policy;
   // the edit when the app announced it (dapple_export_intent on this thread): a film export decides here instead of decoding the whole picture
   // first and giving it back at the export (demoteToStream)
-  const bool film = tlExportFilm == 1;
-  tlExportFilm = -1;
   std::size_t gpuExtra = 0;
   bool gpuFits = true;
 #ifdef DAPPLE_HAVE_GPU
@@ -74,6 +97,10 @@ DappleSession* dapple_session_open(const char* path, int32_t quality, int32_t lo
 #endif
   return guarded(
       [&]() -> DappleSession* {
+        // The intent belongs to this FULL attempt, including early device
+        // success or decode failure. Preview opens leave the next-FULL hint.
+        const bool film = quality == DAPPLE_QUALITY_FULL && tlExportFilm == 1;
+        if (quality == DAPPLE_QUALITY_FULL) tlExportFilm = -1;
         const fs::path p = toPath(path);
         const ImageDecoder* decoder = decoders().find(p);
         if (!decoder) {
@@ -93,7 +120,7 @@ DappleSession* dapple_session_open(const char* path, int32_t quality, int32_t lo
         // streaming export (section 42): a FULL open of a large mosaic RAW keeps the mosaic, not the float picture
         bool mosaicPath = false;
         if (opts.quality == DecodeQuality::Full && std::strcmp(decoder->name(), "libraw") == 0 && xstream::envMode() != xstream::Mode::Off)
-          if (DappleSession* lazy = openLazySession(p, opts, long_edge, &mosaicPath)) return lazy;
+          if (DappleSession* lazy = openLazySession(p, opts, long_edge, &mosaicPath, film)) return lazy;
         const double decideMs = msSince(t0);  // the export decision of a FULL open (mosaic fetch, anchor, trim): 0 for a preview
         // a RAW the band path cannot read (linear / JPEG XL DNG, sRAW, an OpcodeList3 warp) decodes whole: refuse cleanly what cannot fit
         // (the LibRaw decode peaks near 30 B/px: a 48 MP linear DNG ~1.4 GB) instead of being killed by the OS (section 42.7)

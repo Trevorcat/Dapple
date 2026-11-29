@@ -13,14 +13,23 @@
 #include "engine/nodes/point/point.h"
 #include "engine/nodes/frame_blocks.h"
 #include "engine/nodes/frame_facts.h"
-#include "src/local_eval.h"  // core/src (the C layer includes this header too)
+#include "src/adjustments/local/local_eval.h"  // core/src (the C layer includes this header too)
 
 namespace dapple::engine::point {
 class CpuFrame final : public local::PixelSource {
  public:
+  // The engine's complete binding for this frame: the blocks it already resolved and the local adjustments bound to that same
+  // source. A null `local` means the frame has no local adjustments. The 4-argument constructor is the standalone path that
+  // resolves both from Params itself.
+  struct Resolved {
+    const engine::point::Blocks& blocks;
+    std::shared_ptr<const local::Frame> local;
+  };
   // lut != null: the baked variant (lattice + tone table, region + quality from `opt`);
   // lut == null: the exact variant (per-pixel PointOp::apply; `opt.spatial` = Off skips the neighbourhood stages).
   CpuFrame(const Params& r, const SourceImage& src, const BakedLut* lut, const FastOptions& opt);
+  // The engine path: consume the complete binding instead of resolving the frame again.
+  CpuFrame(const Params& r, const SourceImage& src, const BakedLut* lut, const FastOptions& opt, const Resolved& resolved);
   ~CpuFrame() override;
   CpuFrame(const CpuFrame&) = delete;
   CpuFrame& operator=(const CpuFrame&) = delete;

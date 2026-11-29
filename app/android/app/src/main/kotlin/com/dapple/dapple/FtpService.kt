@@ -9,6 +9,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
+import android.net.TetheringManager
+import android.net.TetheringInterface
+import androidx.annotation.RequiresApi
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -27,6 +30,7 @@ object FtpBus {
     @Volatile var clients = 0
     @Volatile var port = 0
     @Volatile var lastError: String? = null
+    @Volatile var hotspotInterfaces: Set<String>? = null
 
     fun emit(event: Map<String, Any?>) {
         val s = sink ?: return
@@ -34,17 +38,22 @@ object FtpBus {
     }
 
     /** Non-loopback IPv4 addresses with their interface names (wlan0, ap0, swlan0, ...). */
-    fun addresses(): List<Map<String, String>> {
-        val out = ArrayList<Map<String, String>>()
+    fun addresses(): List<Map<String, Any>> {
+        val out = ArrayList<Map<String, Any>>()
+        val hotspots = hotspotInterfaces
         try {
             for (ni in NetworkInterface.getNetworkInterfaces()) {
                 if (!ni.isUp || ni.isLoopback) continue
                 for (a in ni.inetAddresses) {
-                    if (a is Inet4Address && !a.isLoopbackAddress) out.add(mapOf("iface" to ni.name, "ip" to (a.hostAddress ?: "")))
+                    if (a is Inet4Address && !a.isLoopbackAddress) {
+                        out.add(mutableMapOf<String, Any>("iface" to ni.name, "ip" to (a.hostAddress ?: "")).apply {
+                            if (hotspots != null) put("hotspot", ni.name in hotspots)
+                        })
+                    }
                 }
             }
         } catch (_: Exception) {}
-        return out
+        return out.sortedWith(compareBy({ it["iface"].toString() }, { it["ip"].toString() }))
     }
 }
 
@@ -59,6 +68,30 @@ class FtpService : Service() {
     private var wifi: WifiManager.WifiLock? = null
     private var uploadingName: String? = null
     private var received = 0
+    private var hotspotObserver: AutoCloseable? = null
+    private val networkHandler = Handler(Looper.getMainLooper())
+    private var lastAddresses: List<Map<String, Any>> = emptyList()
+    private val refreshAddresses = object : Runnable {
+        override fun run() {
+            val current = FtpBus.addresses()
+            if (current != lastAddresses) {
+                lastAddresses = current
+                FtpBus.emit(mapOf("type" to "addresses"))
+            }
+            networkHandler.postDelayed(this, 3000)
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        FtpBus.hotspotInterfaces = null
+        if (Build.VERSION.SDK_INT >= 36) {
+            try { hotspotObserver = FtpHotspotObserver(this) } catch (e: Exception) {
+                android.util.Log.w("DappleFtp", "hotspot interface observer unavailable", e)
+            }
+        }
+        networkHandler.post(refreshAddresses)
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -71,8 +104,8 @@ class FtpService : Service() {
         val user = intent?.getStringExtra("user") ?: "dapple"
         val pass = intent?.getStringExtra("pass") ?: ""
         val root = File(intent?.getStringExtra("root") ?: File(filesDir, "ftp_inbox").path)
-        if (pass.isEmpty()) {
-            FtpBus.lastError = "password is empty"
+        if (pass.any { it == '\r' || it == '\n' || it == '\u0000' }) {
+            FtpBus.lastError = "密码不能包含换行或空字符"
             stopSelf()
             return START_NOT_STICKY
         }
@@ -93,10 +126,10 @@ class FtpService : Service() {
                 override fun onUploadProgress(name: String, bytes: Long) {
                     FtpBus.emit(mapOf("type" to "progress", "name" to name, "bytes" to bytes))
                 }
-                override fun onUploadDone(file: File) {
+                override fun onUploadDone(file: File, requestedName: String) {
                     uploadingName = null
                     received++
-                    FtpBus.emit(mapOf("type" to "done", "name" to file.name, "path" to file.path, "size" to file.length()))
+                    FtpBus.emit(mapOf("type" to "done", "name" to file.name, "sourceName" to requestedName, "path" to file.path, "size" to file.length(), "modifiedMs" to file.lastModified()))
                     update()
                 }
                 override fun onUploadFailed(name: String) {
@@ -124,6 +157,10 @@ class FtpService : Service() {
     }
 
     override fun onDestroy() {
+        networkHandler.removeCallbacks(refreshAddresses)
+        try { hotspotObserver?.close() } catch (_: Exception) {}
+        hotspotObserver = null
+        FtpBus.hotspotInterfaces = null
         server?.stop()
         server = null
         releaseLocks()
@@ -199,4 +236,18 @@ class FtpService : Service() {
         const val PASSIVE_FIRST = 2122
         const val PASSIVE_LAST = 2150
     }
+}
+
+/** Android 16+ reports the actual hotspot name, including OPPO's wlan2; never guess it from wlan numbering. */
+@RequiresApi(36)
+private class FtpHotspotObserver(context: Context) : AutoCloseable {
+    private val manager = context.getSystemService(TetheringManager::class.java)
+    private val callback = object : TetheringManager.TetheringEventCallback {
+        override fun onTetheredInterfacesChanged(interfaces: Set<TetheringInterface>) {
+            FtpBus.hotspotInterfaces = interfaces.filter { it.type == TetheringManager.TETHERING_WIFI }.map { it.getInterface() }.toSet()
+            FtpBus.emit(mapOf("type" to "addresses"))
+        }
+    }
+    init { manager.registerTetheringEventCallback(context.mainExecutor, callback) }
+    override fun close() { manager.unregisterTetheringEventCallback(callback) }
 }

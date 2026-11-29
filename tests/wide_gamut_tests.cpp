@@ -10,8 +10,8 @@
 #include <set>
 #include <string>
 
-#include "color.h"
-#include "colour_space.h"
+#include "src/color/color.h"
+#include "src/color/colour_space.h"
 #include "render_f.h"
 #include "test_tmp.h"
 #include "dapple/camera.h"

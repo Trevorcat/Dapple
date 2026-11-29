@@ -4,7 +4,7 @@
 
 #include "engine/exec/cpu_executor.h"
 #include "engine/graph/param_groups.h"
-#include "spatial.h"
+#include "src/image/spatial.h"
 
 namespace dapple::engine::grain {
 

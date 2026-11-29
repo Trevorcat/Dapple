@@ -31,6 +31,7 @@ class PerfProbe {
           'ui': t.buildDuration.inMicroseconds / 1000.0,
           'raster': t.rasterDuration.inMicroseconds / 1000.0,
           'total': t.totalSpan.inMicroseconds / 1000.0,
+          'finishWallUs': t.timestampInMicroseconds(ui.FramePhase.rasterFinishWallTime),
           'drag': dragging,
         });
       }

@@ -368,11 +368,13 @@ int testSelect() {
   engine::MemorySourceStore store(src);
   engine::EngineSession es;
   std::string exec;
+  bool sinkFrame=false;int sinkCalls=0;
   auto call = [&]() -> bool {
     engine::FrameJob job{p, r, src, nullptr, cams.resolve("", ""), nullptr, {}, {}, {}};
     job.request.bakeSize = 33;
     job.fastOptions = fo;
     job.store = &store;
+    if(sinkFrame)job.outputTarget.sink=[&](int,int,int,int,const std::uint8_t*,std::size_t){++sinkCalls;return true;};
     engine::FrameResult res;
     const bool ok = es.renderFrame(job, res);
     exec = res.executor;
@@ -390,17 +392,27 @@ int testSelect() {
     const auto k = j.find("\"frames\"");
     std::printf("  %-12s -> CPU for this frame; %s\n", what, k == std::string::npos ? j.c_str() : j.c_str() + k);
   };
+  auto expectFailure=[&](engine::GpuFailure failure,int count,const char* what){
+    sinkFrame=true;sinkCalls=0;
+    es.injectGpuFailure(failure,count);
+    CHECK(!call(),"%s must fail the current frame",what);
+    CHECK(exec.empty(),"%s must not select a CPU re-render",what);
+    CHECK(sinkCalls==0,"%s must not emit a CPU replacement to the external sink",what);
+    sinkFrame=false;
+  };
   expectCpu(engine::GpuFailure::Unsupported, 1, "unsupported");
   CHECK(call() && exec != "cpu", "GPU still used after an unsupported plan (ran on '%s')", exec.c_str());
-  // a transient failure is retried once on the GPU (device copies released first): one failure is invisible, two go to the CPU
+  // a transient failure is retried once on the GPU (device copies released first): one failure is invisible, two fail the current frame
   es.injectGpuFailure(engine::GpuFailure::Transient, 1);
   CHECK(call() && exec != "cpu", "one transient failure: the retry runs on the GPU (ran on '%s')", exec.c_str());
-  expectCpu(engine::GpuFailure::Transient, 2, "transient x2");
+  expectFailure(engine::GpuFailure::Transient, 1, "transient sink");
+  es.injectGpuFailure(engine::GpuFailure::Transient,2);
+  CHECK(!call()&&exec.empty(),"two whole-frame GPU failures terminate without CPU replay");
   CHECK(call() && exec != "cpu", "GPU still used after a transient error (ran on '%s')", exec.c_str());
-  expectCpu(engine::GpuFailure::DeviceLost, 1, "device lost");
+  expectFailure(engine::GpuFailure::DeviceLost, 1, "device lost");
   CHECK(json().find("\"rebuilds\":1") != std::string::npos, "device rebuilt once: %s", json().c_str());
   CHECK(call() && exec != "cpu", "GPU in use again after the rebuild (resident data re-uploaded; ran on '%s')", exec.c_str());
-  expectCpu(engine::GpuFailure::DeviceLost, 1, "second loss");
+  expectFailure(engine::GpuFailure::DeviceLost, 1, "second loss");
   // second loss: this API is given up. With another backend available (GLES 3.1 behind Vulkan) it takes over, else the process
   // stays on the CPU.
   const bool another = call() && exec != "cpu";

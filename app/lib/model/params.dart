@@ -1,11 +1,18 @@
 // Edit parameter contract (docs/design/requirements.md chapter 6).
 // Keys here are exactly the JSON keys sent to the engine through
-// dapple_session_render; the engine ignores keys it does not know yet.
+// dapple_session_render_frame; the engine ignores keys it does not know yet.
 import 'dart:ui' show Offset;
 
 import 'local_adjust.dart';
 import 'reshape.dart';
 import 'pad_model.dart' show migratePalette;
+
+/// Automatic correction is tonal/color only. Geometry and structured user edits never enter its base.
+Map<String, dynamic> autoCorrectionParams(Map<String, dynamic>? correction) {
+  const keys = {'exposure', 'contrast', 'highlights', 'shadows', 'whites', 'blacks', 'vibrance', 'temperature', 'tint'};
+  return {for (final e in (correction ?? const <String, dynamic>{}).entries)
+    if (keys.contains(e.key) && e.value is num && (e.value as num).isFinite) e.key: e.value};
+}
 
 enum EGroup { style, light, color, curve, effects, detail, grade, crop, local }
 
@@ -268,11 +275,11 @@ class EditState {
     this.pads = const {},
     this.local = LocalList.empty,
     this.reshape = Reshape.empty,
-    this.auto = true,
+    this.auto = false,
     this.filmSkin = true,
   });
 
-  /// 自动 (top bar, per photo): the engine's automatic correction is the base of the render. Default on; an old edit without it is on.
+  /// Per-photo automatic tonal correction. New edits default off; legacy JSON may inherit its historical arrival preference.
   final bool auto;
 
   /// 肤色保护 (film window): with a film stock the film's chroma gain is capped inside the AI skin planes. Default on.
@@ -384,7 +391,7 @@ class EditState {
   }
 
   bool get isAdjusted =>
-      styleAdjusted || toneAdjusted || !auto || values.isNotEmpty || crop != 'orig' || rot != 0 || flip || !local.isEmpty || reshape.active;
+      styleAdjusted || toneAdjusted || auto || values.isNotEmpty || crop != 'orig' || rot != 0 || flip || !local.isEmpty || reshape.active;
 
   bool sameAs(EditState o) =>
       look == o.look &&
@@ -522,7 +529,7 @@ class EditState {
         if (film != null) 'film': film,
         if (filmPaper != null) 'filmPaper': filmPaper,
         if (!filmSkin) 'filmSkin': false,
-        if (!auto) 'auto': false,
+        'auto': auto,
         'values': values,
         'crop': crop,
         'rot': rot,
@@ -532,7 +539,7 @@ class EditState {
         if (!reshape.isEmpty) 'reshape': reshape.toAppJson(),
       };
 
-  factory EditState.fromJson(Map<String, dynamic> j) {
+  factory EditState.fromJson(Map<String, dynamic> j, {bool legacyAuto = true}) {
     final pal = j['palette'];
     final schema = (j['v'] as num?)?.toInt() ?? 1;
     final e = EditState(
@@ -552,7 +559,7 @@ class EditState {
       pads: _padsFromJson(j['pads']),
       local: LocalList.fromJson(j['local']),
       reshape: Reshape.fromJson(j['reshape']),
-      auto: (j['auto'] as bool?) ?? true,
+      auto: (j['auto'] as bool?) ?? legacyAuto,
       filmSkin: (j['filmSkin'] as bool?) ?? true,
     );
     final m = e.palette == null ? e : migratePalette(e);

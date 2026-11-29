@@ -260,6 +260,7 @@ class Device {
   virtual bool nativeImage(const ImageH& im, void** vkImage) const { (void)im; (void)vkImage; return false; }
   virtual std::vector<std::uint8_t> pipelineCacheBlob() const = 0;
   virtual void trim() = 0;  // release descriptor caches etc.
+  virtual std::uint64_t descriptorTrimCount() const { return 0; }
   virtual double splitGroups() const = 0;
   virtual std::size_t poolBudget() const = 0;
   // What the driver says this process may still allocate on the device-local heaps (Vulkan VK_EXT_memory_budget: the sum of
