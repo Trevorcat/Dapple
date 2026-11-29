@@ -98,10 +98,18 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "[Aa][Mm][Dd]64|x86_64|x64|X86" AND NOT MSVC)
   set(DAPPLE_FILM_AVX2 ON CACHE INTERNAL "")
 endif()
 
+# The public contract is core/include only. Engine internals (core/, core/src/) are a separate
+# interface target that the CLI, the GPU backend and the tests consume PRIVATE, so a public
+# consumer of Dapple::core cannot include an engine header by accident.
 target_include_directories(dapple_core
   PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include
-          ${CMAKE_CURRENT_SOURCE_DIR}
-  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src)
+add_library(dapple_core_internal INTERFACE)
+add_library(Dapple::internal ALIAS dapple_core_internal)
+target_link_libraries(dapple_core_internal INTERFACE dapple_core)
+target_include_directories(dapple_core_internal INTERFACE
+  ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(dapple_core PRIVATE dapple_libraw dapple_stb)
 if(APPLE)
   target_sources(dapple_core PRIVATE src/support/omp_apple.cpp)

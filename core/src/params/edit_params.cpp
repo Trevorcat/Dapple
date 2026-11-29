@@ -50,8 +50,14 @@ const std::vector<ParamField>& paramFields() {
   static const std::vector<ParamField> table = [] {
     std::vector<ParamField> t;
     static const EditParams d;  // defaults, and the base for offsets
-    auto add = [&](std::string key, const float& member, float lo, float hi, const char* group, float scale = 1.f,
-                   bool additive = true) {
+    auto add = [&]<typename T>(std::string key, T&& member, float lo, float hi, const char* group, float scale = 1.f,
+                               bool additive = true) {
+      // Reject implicit conversions / temporaries: their address is not inside `d` and would
+      // register a byte offset into an unrelated stack slot.
+      static_assert(std::is_same_v<std::remove_cvref_t<T>, float>,
+                    "EditParams param registration accepts float members only");
+      static_assert(std::is_lvalue_reference_v<T&&>,
+                    "EditParams param registration needs an lvalue member, not a temporary");
       t.push_back({std::move(key),
                    std::size_t(reinterpret_cast<const char*>(&member) - reinterpret_cast<const char*>(&d)), member, lo,
                    hi, scale, group, additive});

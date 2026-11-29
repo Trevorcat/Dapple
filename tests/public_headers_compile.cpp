@@ -1,0 +1,31 @@
+// A1 guard: a consumer that links only Dapple::core must be able to include every public header
+// with no engine-internal include path. Kept as an ordinary target so a leak of core/ or core/src/
+// into dapple_core's PUBLIC include surface shows up as a compile failure.
+#include "dapple/auto_adjust.h"
+#include "dapple/camera.h"
+#include "dapple/dapple_c.h"
+#include "dapple/dapple_view.h"
+#include "dapple/decoder.h"
+#include "dapple/developer.h"
+#include "dapple/edit_params.h"
+#include "dapple/encode.h"
+#include "dapple/film.h"
+#include "dapple/film_match.h"
+#include "dapple/illuminant.h"
+#include "dapple/image.h"
+#include "dapple/ingest.h"
+#include "dapple/local_adjust.h"
+#include "dapple/look.h"
+#include "dapple/lut.h"
+#include "dapple/merge.h"
+#include "dapple/metadata.h"
+#include "dapple/modern.h"
+#include "dapple/mosaic.h"
+#include "dapple/motion_photo.h"
+#include "dapple/reshape.h"
+#include "dapple/result.h"
+#include "dapple/tone.h"
+#include "dapple/ultrahdr.h"
+#include "dapple/xmp_preset.h"
+
+int main() { return sizeof(dapple::EditParams) > 0 ? 0 : 1; }

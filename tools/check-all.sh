@@ -85,7 +85,13 @@ asan_check() {
 }
 
 flutter_analyze() { cd "$R/app" && flutter analyze --no-pub; }
-flutter_test() { cd "$R/app" && flutter test --no-pub; }
+# The UI wire contract runs against the schema of the just-built native core, never a checked-in
+# copy: dapple_params_schema_dump links dapple_core and prints dapple_params_schema_json().
+flutter_test() {
+  local schema="$BD/params-schema.json"
+  "$BD/bin/dapple_params_schema_dump" > "$schema" || return 1
+  cd "$R/app" && DAPPLE_PARAMS_SCHEMA="$schema" flutter test --no-pub
+}
 jvm_tests() { unset MSYS_NO_PATHCONV; cd "$(cygpath -u "$R/app/android")" && ./gradlew --no-daemon -q :app:testDebugUnitTest; }
 video_host() { bash "$HERE/ffmpeg/test-host.sh"; }
 

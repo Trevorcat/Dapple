@@ -159,8 +159,8 @@ if(TARGET dapple_hal_gles)
   target_link_libraries(dapple_gpu PUBLIC dapple_hal_gles)
 endif()
 target_include_directories(dapple_gpu
-  PRIVATE "${_hdr}/include" "${_volk}" "${_gen}" "${PROJECT_SOURCE_DIR}/cli" "${PROJECT_SOURCE_DIR}/core" "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_include_directories(dapple_gpu PRIVATE "${PROJECT_SOURCE_DIR}/core/src")  # film nodes read the film tables
+  PRIVATE "${_hdr}/include" "${_volk}" "${_gen}" "${PROJECT_SOURCE_DIR}/cli" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(dapple_gpu PRIVATE dapple_core_internal)  # engine internals; the public include stays on dapple_core
 target_compile_definitions(dapple_gpu PUBLIC DAPPLE_HAVE_GPU=1 PRIVATE VK_NO_PROTOTYPES)
 target_sources(dapple_gpu PRIVATE "${_volk}/volk.c")
 set_source_files_properties("${_volk}/volk.c" PROPERTIES LANGUAGE C)

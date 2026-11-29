@@ -4,11 +4,18 @@
 
 #include <cstddef>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "dapple/edit_params.h"
 
 namespace dapple {
+
+// The byte-offset registry below addresses float members through an object-relative offset, not
+// offsetof. Only the slot alignment/size assumptions are asserted; EditParams keeps its strings
+// and vectors and is deliberately not required to be standard-layout.
+static_assert(alignof(EditParams) >= alignof(float), "EditParams must hold aligned float slots");
+static_assert(sizeof(EditParams) % alignof(float) == 0, "EditParams size must be a whole number of float slots");
 
 struct ParamField {
   std::string key;
