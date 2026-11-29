@@ -16,6 +16,7 @@
 #include <iostream>
 #include <map>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -139,6 +140,14 @@ int main(int argc, char** argv) {
 
   try {
     const auto words = readSpv(spv);
+    bool requiresPrecise = false;
+    for (std::size_t i = 5; i < words.size();) {
+      const std::size_t count = words[i] >> 16;
+      if (!count || count > words.size() - i) throw std::runtime_error("malformed SPIR-V instruction");
+      if ((words[i] & 0xffffu) == spv::OpDecorate && count >= 3 &&
+          words[i + 2] == spv::DecorationNoContraction) requiresPrecise = true;
+      i += count;
+    }
     struct PeekGLSL : CompilerGLSL {
       using CompilerGLSL::CompilerGLSL;
       ParsedIR& get_ir() { return ir; }
@@ -225,19 +234,30 @@ int main(int argc, char** argv) {
 
     CompilerGLSL::Options o;
     o.es = true;
-    o.version = 310;
+    // SPIRV-Cross only preserves NoContraction/precise with its ES320
+    // language model. Emit that model, then express its precise requirement
+    // using the equivalent gpu_shader5 extension for the ES310 baseline.
+    o.version = requiresPrecise ? 320 : 310;
     o.vulkan_semantics = false;
     o.enable_420pack_extension = false;
     o.fragment.default_float_precision = CompilerGLSL::Options::Highp;
     o.fragment.default_int_precision = CompilerGLSL::Options::Highp;
     gl.set_common_options(o);
     gl.build_combined_image_samplers();
-    const std::string essl = gl.compile();
+    std::string essl = gl.compile();
+    if (requiresPrecise) {
+      const auto version = essl.find("#version 320 es");
+      if (version == std::string::npos || essl.find("precise ") == std::string::npos)
+        throw std::runtime_error("NoContraction was not preserved in generated ESSL");
+      essl.replace(version, std::strlen("#version 320 es"),
+        "#version 310 es\n#extension GL_EXT_gpu_shader5 : require\n// DAPPLE_PRECISE_REQUIRED");
+    }
 
     std::ostringstream m;
     m << "{\n  \"name\": \"" << name << "\",\n  \"workgroup\": [" << lsz[0] << ", " << lsz[1] << ", " << lsz[2] << "],\n  \"workgroupSpecIds\": ["
       << (wsc[0].id ? (int)wsc[0].constant_id : -1) << ", " << (wsc[1].id ? (int)wsc[1].constant_id : -1) << ", "
       << (wsc[2].id ? (int)wsc[2].constant_id : -1) << "],\n  \"sharedBytes\": " << sharedBytes << ",\n";
+    m << "  \"requiresPrecise\": " << (requiresPrecise ? "true" : "false") << ",\n";
     m << "  \"specConstants\": [";
     for (size_t i = 0; i < scs.size(); i++)
       m << (i ? ", " : "") << "{\"id\": " << scs[i].cid << ", \"name\": \"" << esc(scs[i].name) << "\", \"type\": \"" << scs[i].type

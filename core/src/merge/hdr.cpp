@@ -215,7 +215,7 @@ double nccScore(const cv::Mat& a32, const cv::Mat& b32, const cv::Mat& validA, c
 }
 
 bool eccRefine(const RegImage& base, const RegImage& frame, const cv::Mat& maskIn, cv::Mat& H, bool coarseLevels,
-               double& cc) {
+               double& cc, HdrPixels* pixels) {
   const cv::Mat tmpl = base.gray32, input = frame.gray32;
   std::vector<double> scales = coarseLevels ? std::vector<double>{0.25, 0.5, 1.0} : std::vector<double>{1.0};
   cv::Mat Hcur = H.clone();
@@ -239,11 +239,15 @@ bool eccRefine(const RegImage& base, const RegImage& frame, const cv::Mat& maskI
     cv::Mat(Hl).convertTo(Hf, CV_32F);
     try {
       const cv::TermCriteria crit(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, s < 1.0 ? 60 : 40, 1e-5);
-      if (std::getenv("DAPPLE_ECC_AFFINE")) {
-        cv::Mat A = Hf(cv::Rect(0, 0, 3, 2)).clone();
-        cc = cv::findTransformECC(t, f, A, cv::MOTION_AFFINE, crit, m, 5);
-        Hf = cv::Mat::eye(3, 3, CV_32F);
-        A.copyTo(Hf(cv::Rect(0, 0, 3, 2)));
+      if (pixels) {
+        CV_Assert(t.isContinuous() && f.isContinuous() && m.isContinuous() && Hf.isContinuous());
+        std::array<float,9> warp;
+        std::copy_n(Hf.ptr<float>(),warp.size(),warp.begin());
+        auto score=pixels->ecc(t.cols,t.rows,{t.ptr<float>(),t.total()},{f.ptr<float>(),f.total()},
+                               {m.ptr<uchar>(),m.total()},warp,false,crit.maxCount,crit.epsilon);
+        if (!score) return false;
+        cc=*score;
+        std::copy(warp.begin(),warp.end(),Hf.ptr<float>());
       } else {
         cc = cv::findTransformECC(t, f, Hf, cv::MOTION_HOMOGRAPHY, crit, m, 5);
       }
@@ -271,7 +275,7 @@ struct BaseReg {
 };
 
 template <class Guide>
-AlignOut alignFrame(int width, int height, double kRel, BaseReg& cache, Guide&& guide) {
+AlignOut alignFrame(int width, int height, double kRel, BaseReg& cache, HdrPixels* pixels, Guide&& guide) {
   AlignOut out;
   constexpr int featLong = 1600, eccLong = 3000;
   if (!cache.ready) {
@@ -350,14 +354,15 @@ AlignOut alignFrame(int width, int height, double kRel, BaseReg& cache, Guide&& 
   cv::Mat Hecc = H0.clone();
   double cc = 0;
   bool eccOk = false;
-  if (cv::countNonZero(mask) > 0.05 * ew * eh) eccOk = eccRefine(eb, ef, mask, Hecc, !haveFeat, cc);
+  if (cv::countNonZero(mask) > 0.05 * ew * eh) eccOk = eccRefine(eb, ef, mask, Hecc, !haveFeat, cc, pixels);
   if (eccOk && !sane(cv::Matx33d(Hecc), ew, eh)) eccOk = false;
 
   cv::Mat Hbest;
   double scoreFeat = 0, scoreEcc = 0;
   if (haveFeat) scoreFeat = nccScore(eb.gray32, ef.gray32, eb.valid8, ef.valid8, H0, ew, eh);
   if (eccOk) scoreEcc = nccScore(eb.gray32, ef.gray32, eb.valid8, ef.valid8, Hecc, ew, eh);
-  if (eccOk && (!haveFeat || scoreEcc >= scoreFeat - 0.005)) {
+  // Refinement must improve measured overlap, rather than displace a better feature fit.
+  if (eccOk && (!haveFeat || scoreEcc >= scoreFeat)) {
     Hbest = Hecc;
     out.method = haveFeat ? 3 : 1;
     out.score = scoreEcc;
@@ -613,7 +618,7 @@ Result<EngineResult> mergeEngine(int count, int baseIdx, const std::vector<std::
   };
 #ifdef DAPPLE_HAVE_OPENCV
   auto align = [&](const ImageF& baseHost, const Input& other, double gain, BaseReg& reg) {
-    return alignFrame(W, H, gain, reg, [&](bool isBase, int edge, double k) {
+    return alignFrame(W, H, gain, reg, pixels, [&](bool isBase, int edge, double k) {
       if (!pixels)
         return makeReg(isBase ? baseHost : other.host.linear, edge, k);
       const double scale = std::min(1., double(edge) / std::max(W, H));
@@ -1191,6 +1196,33 @@ Result<SourceResult<HdrReport>> mergeHdrSource(const std::vector<std::filesystem
   } catch (const std::exception& error) {
     return fail(error.what());
   }
+}
+Result<SourceResult<HdrReport>> mergeHdrSources(const std::vector<Source>& sources,const HdrOptions& options,
+                                               const MergeControl& control) {
+  try {
+    const int count=int(sources.size());
+    if(count<2||count>9)return fail("HDR merge needs 2 to 9 frames");
+    std::vector<ExifExposure> exposures(count);std::vector<std::string> names(count);
+    for(int i=0;i<count;++i) {
+      if(!sources[i].pixels)return fail("HDR input has no canonical store");
+      exposures[i]=exifExposure(sources[i].metadata);names[i]="frame"+std::to_string(i);
+    }
+    const int base=pickBase(exposures,options.baseIndex,count);
+    auto factory=hdrFactory.load(std::memory_order_acquire);
+    auto pixels=factory?factory(control):nullptr;
+    FrameLoader loader=[&](int i)->Result<SourceImage>{
+      auto image=sources[i].pixels->materializeHost();if(!image)return std::unexpected(image.error());
+      return **image;
+    };
+    auto result=pixels?mergeEngine(count,base,names,{},options,control,pixels.get(),
+        [&](int i)->Result<Source>{return sources[i];}):mergeEngine(count,base,names,loader,options,control);
+    if(!result)return std::unexpected(result.error());
+    if(!pixels) {
+      auto host=std::make_shared<SourceImage>(std::move(result->image));
+      result->device={std::make_shared<engine::MemorySourceStore>(host),host->meta,host->sceneReferred,host};
+    }
+    return SourceResult<HdrReport>{std::move(result->device),std::move(result->report)};
+  }catch(const std::exception& error){return fail(error.what());}
 }
 }  // namespace mergeutil
 

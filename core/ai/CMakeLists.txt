@@ -51,7 +51,7 @@ if(APPLE)
 endif()
 
 add_library(dapple_ai STATIC src/ai.cpp src/imageops.cpp src/tasks.cpp src/backend_litert.cpp src/backend_ort.cpp)
-target_include_directories(dapple_ai PUBLIC include PRIVATE src ${CMAKE_CURRENT_LIST_DIR}/../src)  # ../src: sysperf.h (header only, not modified)
+target_include_directories(dapple_ai PUBLIC include PRIVATE src ${CMAKE_CURRENT_LIST_DIR}/../src ${CMAKE_CURRENT_LIST_DIR}/..)  # ../src: sysperf.h; ..: src/support/sysperf.h
 target_compile_features(dapple_ai PUBLIC cxx_std_20)
 
 if(DAPPLE_AI_LITERT)

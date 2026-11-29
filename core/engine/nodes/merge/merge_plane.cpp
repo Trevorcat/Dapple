@@ -32,23 +32,8 @@ std::shared_ptr<SourceTransfers> Plane::transfers()const{return impl_->transfers
 namespace {
 bool inside(Window r,int w,int h){return r.x>=0&&r.y>=0&&r.width>0&&r.height>0&&r.width<=w-r.x&&r.height<=h-r.y;}
 Result<void> uploadPacked(const Image& target,const std::vector<float>& pixels,int w,int h,const Checkpoint& check){
-  if(check)check();
-  DeviceTurn turn(target->context->gate(),DeviceGate::Prio::Background,"temporary packed plane upload");
-  if(target->epoch!=target->context->epoch())return fail("packed plane generation changed");
-  auto& core=target->context->core();auto& dev=core.dev();core.collect();
-  hal::BufferH buffer;
-  const std::uint64_t bytes=std::uint64_t(w)*h*16;
-  auto status=dev.createBuffer({bytes,hal::MemKind::Upload,false},&buffer);
-  if(status!=hal::Status::Ok)return fail(dev.lastError());
-  struct Retire{Core& core;hal::BufferH buffer;~Retire(){core.retire(buffer);}}retire{core,buffer};
-  std::memcpy(buffer.mapped,pixels.data(),bytes);dev.flush(buffer,0,bytes);
-  auto command=dev.begin();if(!command)return fail(dev.lastError());
-  command->copyBufferToImage(buffer,target->image,w,h,1,0);
-  hal::FenceH fence;status=dev.submit(*command,&fence);
-  if(status==hal::Status::Ok)status=dev.wait(fence,30000000000ull);
-  if(status!=hal::Status::Ok)return fail(dev.lastError());
-  core.submitted(fence);core.collect();target->completed->store(true,std::memory_order_release);
-  return {};
+  if(!target||target->width!=w||target->height!=h)return fail("packed upload logical extent mismatch");
+  return uploadDeviceFloats(target,pixels,check);
 }
 }
 Result<std::shared_ptr<Plane>> Plane::create(std::shared_ptr<Context> context,int w,int h,bool scene,
@@ -187,11 +172,16 @@ class PlaneSource final:public SourceStore{
   }
   Result<Image> deviceWindowInto(int x,int y,int w,int h,const Image& target,const Checkpoint& check={})override{
     // File-backed planes already hold their pixels in the packed RGBA32F
-    // layout the device target uses. Reuse Plane::load so the window goes
+    // layout the device target uses. Read packed pixels directly so it goes
     // packed -> staging -> shared HAL upload, never packed -> RGB floats ->
     // temporary SourceImage -> repacked upload.
-    Image reusable=target;
-    return plane_->load({x,y,w,h},reusable,check);
+    if(check)check();
+    if(!target||target->width!=w||target->height!=h)return fail("packed source target extent mismatch");
+    auto pixels=plane_->readPacked({x,y,w,h});
+    if(!pixels)return std::unexpected(pixels.error());
+    auto uploaded=uploadDeviceFloats(target,*pixels,check);
+    if(!uploaded)return std::unexpected(uploaded.error());
+    return target;
   }
   bool attachHostBacking(const std::shared_ptr<SourceImage>& backing)override{std::lock_guard lock(mutex_);if(ready_)return host_==backing;host_=backing;return bool(backing);}
   std::shared_ptr<const SourceImage> hostBacking()const override{std::lock_guard lock(mutex_);return ready_?host_:nullptr;}

@@ -7,6 +7,9 @@
 #include "capi/session.h"
 #include "engine/exec/gpu_executor.h"
 #include "engine/nodes/merge/merge_gpu.h"
+#include "engine/nodes/merge/hdr_gpu.h"
+#include "engine/nodes/merge/source_gpu.h"
+#include "engine/exec/gpu_runtime.h"
 #include "src/support/json_lite.h"
 #include "parity.h"
 
@@ -134,7 +137,7 @@ void consumer(const fs::path& dir, const char* label, const char* kind, const ch
   CHECK(counts->hostMaterializations == 1 && store->deviceImage() == lease);
   const auto& actual = session->source.linear;
   if (actual.empty()) return;
-  compareLinear(actual, cpu->image.linear, !scene);
+  compareLinear(actual, cpu->image.linear, !scene && !jsonlite::boolean(options,"align",true));
   quality(actual, cpu->report, report);
   Session reference(new DappleSession, dapple_session_close);
   reference->source = std::move(cpu->image);
@@ -144,6 +147,84 @@ void consumer(const fs::path& dir, const char* label, const char* kind, const ch
   if (render(reference.get(), expected)) compareFrames(initial, expected);
 }
 
+// Prepare fixed geometry once, then feed identical RGB into both complete
+// fusion implementations. Registration/warping have separate quality gates.
+void fixedGeometryFusion(const std::vector<fs::path>& files) {
+  namespace m=engine::gpu::merge;
+  auto registry=DecoderRegistry::withBuiltins();
+  std::vector<std::shared_ptr<SourceImage>> decoded;
+  for(const auto& file:files) {
+    auto codec=registry.find(file); CHECK(codec); if(!codec)return;
+    auto result=codec->decode(file,DecodeOptions{DecodeQuality::Full});
+    CHECK(result.has_value());if(!result)return;
+    decoded.push_back(std::make_shared<SourceImage>(std::move(*result)));
+  }
+  const int w=decoded[1]->linear.width,h=decoded[1]->linear.height;
+  std::vector<mergeutil::HdrFrame> frames;
+  std::vector<SourceImage> prewarped;
+  for(std::size_t i=0;i<decoded.size();++i) {
+    mergeutil::Source source;
+    source.host=decoded[i];source.metadata=decoded[i]->meta;source.sceneReferred=false;
+    source.pixels=engine::gpu::hostWindowSource(decoded[i]);
+    mergeutil::HdrFrame frame{source,w,h,{}};
+    auto image=*decoded[i]; image.sceneReferred=false;
+    if(i!=1) {
+      const double sign=i==0?1.:-1.;
+      frame.warp=mergeutil::HdrHomography{1.0002,.00031,sign*3.981,-.00017,.99991,sign*-1.953,
+                                          sign*.0000013,sign*-.0000071,1.};
+      cv::Mat linear(h,w,CV_32FC3,decoded[i]->linear.data.data()),warped,mask;
+      cv::Mat H(3,3,CV_64F,frame.warp->data());
+      cv::warpPerspective(linear,warped,H,{w,h},cv::INTER_LANCZOS4|cv::WARP_INVERSE_MAP,cv::BORDER_CONSTANT);
+      cv::max(warped,0,warped);
+      cv::Mat ones(h,w,CV_8U,cv::Scalar(255));
+      cv::warpPerspective(ones,mask,H,{w,h},cv::INTER_LINEAR|cv::WARP_INVERSE_MAP,cv::BORDER_CONSTANT);
+      cv::erode(mask,mask,cv::Mat(),cv::Point(-1,-1),2);
+      cv::Mat base(h,w,CV_32FC3,decoded[1]->linear.data.data());
+      base.copyTo(warped,mask!=255);
+      std::copy_n(warped.ptr<float>(),image.linear.data.size(),image.linear.data.begin());
+    }
+    // Geometry is prepared once and shared verbatim by both fusion executors.
+    // Independent GPU warping/registration is covered by the end-to-end gates.
+    auto aligned=std::make_shared<SourceImage>(image);
+    source.host=aligned;source.metadata=aligned->meta;
+    source.pixels=engine::gpu::hostWindowSource(aligned);
+    frames.push_back({std::move(source),w,h,{}});prewarped.push_back(std::move(image));
+  }
+  HdrOptions options;options.align=false;options.baseIndex=1;options.deghost=Deghost::Off;
+  auto cpu=mergeHdrImages(prewarped,options);CHECK(cpu.has_value());if(!cpu)return;
+  auto pixels=m::makeHdrPixels({});CHECK(bool(pixels));if(!pixels)return;
+  bool fused=false;
+#if defined(__aarch64__) || defined(_M_ARM64)
+  fused=true;
+#elif defined(CV_CPU_AVX2) && defined(CV_CPU_FMA3)
+  fused=cv::checkHardwareSupport(CV_CPU_AVX2)&&cv::checkHardwareSupport(CV_CPU_FMA3);
+#endif
+  pixels->begin(frames[1],1,false,true,fused);
+  for(const auto& frame:frames)pixels->mertens(frame,true);
+  for(const auto& frame:frames)pixels->mertens(frame,false);
+  double maximum=0;auto result=pixels->finish(maximum);
+  auto actual=result.pixels->materializeHost();CHECK(actual.has_value());if(!actual)return;
+  std::puts("FIXED_GEOMETRY_FUSION");
+  compareLinear((*actual)->linear,cpu->image.linear,true);
+}
+void registrationQuality(const fs::path&) {
+  auto inputs=makeHdrCase(proceduralScene(640,480),false,19);
+  std::vector<mergeutil::Source> sources;
+  for(auto& frame:inputs.frames) {
+    frame.sceneReferred=false;frame.meta.iso=0;frame.meta.aperture=0;frame.meta.shutterSeconds=0;
+    auto host=std::make_shared<SourceImage>(frame);
+    sources.push_back({engine::gpu::hostWindowSource(host),host->meta,false,host});
+  }
+  HdrOptions options;options.baseIndex=1;options.align=true;
+  engine::gpu::merge::installHdrBackend();
+  auto result=mergeutil::mergeHdrSources(sources,options,{});CHECK(result.has_value());if(!result)return;
+  CHECK(bool(result->source.pixels->deviceImage()));
+  for(int i:{0,2}) {
+    const auto& frame=result->report.frames[i];const auto truth=expectedShift(inputs.M[i],640,480);
+    std::printf("REGISTRATION frame=%d score=%.12g shift=%.12g truth=%.12g\n",i,frame.alignScore,frame.shiftPx,truth);
+    CHECK(frame.aligned);CHECK(frame.alignScore>=.3);CHECK(std::abs(frame.shiftPx-truth)<.5);
+  }
+}
 void hdrConsumers(const fs::path& dir) {
   HdrCase inputs = makeHdrCase(proceduralScene(960, 720), true, 11);
   for (bool fusion : {false, true}) {
@@ -156,6 +237,7 @@ void hdrConsumers(const fs::path& dir) {
         CHECK(writeLinearDng(inputs.frames[i], p, 1.f).has_value());
       files.push_back(p);
     }
+    if(fusion) fixedGeometryFusion(files);
     HdrOptions options;
     options.baseIndex = 1;
     options.align = true;
@@ -314,6 +396,8 @@ int main(int argc, char** argv) {
   fs::create_directories(dir);
   CHECK(dapple_gpu_set_enabled(1) == 1);
   try {
+    registrationQuality(dir);
+    if(argc>2&&std::string(argv[2])=="--registration"){dapple_memory_trim(2);std::printf("REGISTRATION %d checks %d failures\n",g_checks,g_failures);return g_failures?1:0;}
     hdrConsumers(dir);
     panoConsumer(dir);
   } catch (const std::exception& e) {

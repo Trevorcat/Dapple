@@ -1,5 +1,6 @@
 #include "hdr_gpu.h"
 #include "src/merge/hdr_source.h"
+#include "registration_gpu.h"
 #include "source_gpu.h"
 #include "merge_plane.h"
 #include <cstdio>
@@ -131,6 +132,20 @@ View run(GpuRecorder& rec, Op mode, Window box, View a, View b, View c, View d, 
       {GpuGraph::R(a.handle), GpuGraph::R(b.handle), GpuGraph::R(c.handle), GpuGraph::R(d.handle), GpuGraph::W(output)},
       rec.gx(box.width), rec.gy(box.height), &u, sizeof u);
   return {output, box.width, box.height, format, box.x, box.y, u.full[0], u.full[1]};
+}
+View hdrWarp(GpuRecorder& rec, View f, Window request, Spatial size, const HdrHomography& matrix, U u) {
+  for (int i = 0; i < 9; ++i) {
+    const float high = float(matrix[i]);
+    u.matrix[i / 3][i % 3] = high;
+    u.low[i / 3][i % 3] = float(matrix[i] - double(high));
+  }
+#ifdef DAPPLE_HAVE_KLEIDICV_WARP
+  u.extra[3]=size.w>=8?1.f:0.f;
+#endif
+  u.matrix[0][3] = float(std::min(1024 / std::min(16, size.h), size.w));
+  auto mask = run(rec, Coverage, pad(request, 2, size), f, {}, {}, {}, u, hal::Format::R32F);
+  f = recordWarp(rec, f, request, matrix, Interpolation::Lanczos4);
+  return run(rec, Validity, request, f, mask, {}, {}, u);
 }
 struct Input {
   Image image;
@@ -305,6 +320,22 @@ class HdrGpu final : public HdrPixels {
     }
     return out;
   }
+  Result<double> ecc(int width,int height,std::span<const float> base,std::span<const float> frame,
+                     std::span<const unsigned char> mask,std::array<float,9>& h,bool affine,
+                     int iterations,double epsilon) override {
+    auto guide=[&](std::span<const float> data)->Result<Image>{
+      auto image=allocateDeviceImage(ctx_,width,height,hal::Format::R32F,false,transfers_);
+      if(!image)return std::unexpected(image.error());
+      auto uploaded=uploadDeviceFloats(*image,data,checkpoint());
+      if(!uploaded)return std::unexpected(uploaded.error());
+      return *image;
+    };
+    auto a=guide(base);if(!a)return std::unexpected(a.error());
+    auto b=guide(frame);if(!b)return std::unexpected(b.error());
+    std::vector<float> valid(mask.begin(),mask.end());
+    auto m=guide(valid);if(!m)return std::unexpected(m.error());
+    return transformECC(*a,*b,*m,h,affine?EccMotion::Affine:EccMotion::Homography,iterations,epsilon,checkpoint());
+  }
   double median(const HdrFrame& frame) override {
     auto values = samples(frame, false);
     return values.empty() ? 0. : middle(values);
@@ -440,6 +471,9 @@ class HdrGpu final : public HdrPixels {
   U uniform() const { return uniform(size_); }
   U uniform(Spatial s) const {
     U u;
+#if defined(__ANDROID__) && defined(__aarch64__)
+    u.extra[2]=1.f;
+#endif
     u.full[0] = s.w;
     u.full[1] = s.h;
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -487,15 +521,7 @@ class HdrGpu final : public HdrPixels {
     if (in.frame->warp) {
       const auto& matrix = *in.frame->warp;
       U u = uniform();
-      for (int i = 0; i < 9; ++i) {
-        const float high = float(matrix[i]);
-        u.matrix[i / 3][i % 3] = high;
-        u.low[i / 3][i % 3] = float(matrix[i] - double(high));
-      }
-      u.matrix[0][3] = float(std::min(1024 / std::min(16, size_.h), size_.w));
-      auto mask = run(rec, Coverage, pad(in.request, 2, size_), f, {}, {}, {}, u, hal::Format::R32F);
-      f = recordWarp(rec, f, in.request, matrix, Interpolation::Lanczos4);
-      f = run(rec, Validity, in.request, f, mask, {}, {}, u);
+      f = hdrWarp(rec, f, in.request, size_, matrix, u);
     }
     return f;
   }
@@ -716,7 +742,8 @@ Source HdrGpu::finish(double& maximum) {
     out.pixels = std::make_shared<DeviceSourceStore>(result.image, out.metadata, DeviceSourceStore::Materialize{}, range);
   return out;
 }
-std::unique_ptr<HdrPixels> makeHdr(const MergeControl& control) {
+}  // namespace
+std::unique_ptr<mergeutil::HdrPixels> makeHdrPixels(const MergeControl& control) {
   if (!runtimeEnabled())
     return {};
   std::string error;
@@ -725,6 +752,5 @@ std::unique_ptr<HdrPixels> makeHdr(const MergeControl& control) {
     return {};
   return std::make_unique<HdrGpu>(std::move(context), control);
 }
-}  // namespace
-void installHdrBackend() { mergeutil::installHdrFactory(&makeHdr); }
+void installHdrBackend() { mergeutil::installHdrFactory(&makeHdrPixels); }
 }  // namespace dapple::engine::gpu::merge

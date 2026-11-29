@@ -5,6 +5,7 @@
 #include "engine/nodes/gpu_common.h"
 #include <array>
 #include <functional>
+#include <span>
 #include <utility>
 
 namespace dapple::engine::gpu { class Core; }
@@ -80,6 +81,9 @@ Result<void> execute(const std::shared_ptr<Context>& context, std::uint64_t epoc
 
 Result<Image> upload(const std::shared_ptr<Context>& context, const ImageF& source, bool sceneReferred,
                      std::shared_ptr<SourceTransfers> transfers = {}, const Checkpoint& check = {});
+// Bounded private scalar/RGBA producer staging shared by guides and packed
+// planes. No implicit full-RGB accounting; caller owns purpose-specific stats.
+Result<void> uploadDeviceFloats(const Image& target,std::span<const float> pixels,const Checkpoint& check = {});
 // Explicit oracle/CPU-consumer boundary. Scalar images return one float/pixel,
 // RGB images packed three; no metadata or other operator implicitly downloads.
 Result<std::vector<float>> download(const Image& source, bool includeAlpha = false, Readback reason = Readback::Source);

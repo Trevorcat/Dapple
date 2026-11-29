@@ -338,6 +338,34 @@ Result<Image> upload(const std::shared_ptr<Context>& context, const ImageF& sour
   turn.release(); if (check) check(); return *output;
 }
 
+Result<void> uploadDeviceFloats(const Image& target,std::span<const float> pixels,const Checkpoint& check){
+  if(check)check();
+  if(!target||!target->context||!target->lifetime||!target->completed||target->width<=0||target->height<=0||
+      (target->image.fmt!=hal::Format::R32F&&target->image.fmt!=hal::Format::RGBA32F))
+    return fail("invalid float upload target");
+  const std::uint64_t components=target->image.fmt==hal::Format::R32F?1:4;
+  const std::uint64_t values=std::uint64_t(target->width)*target->height*components;
+  if(values!=pixels.size()||target->image.w<std::uint32_t(target->width)||target->image.h<std::uint32_t(target->height))
+    return fail("float upload storage/extent mismatch");
+  if(target->lifetime.use_count()!=1||(target->completed->load()&&target.use_count()!=1))
+    return fail("float upload target remains borrowed");
+  DeviceTurn turn(target->context->gate(),DeviceGate::Prio::Background,"bounded float producer upload");
+  if(target->epoch!=target->context->epoch())return fail("float upload generation changed");
+  auto& core=target->context->core();auto& dev=core.dev();core.collect();target->completed->store(false,std::memory_order_release);
+  hal::BufferH buffer;const std::uint64_t bytes=values*sizeof(float);
+  auto status=dev.createBuffer({bytes,hal::MemKind::Upload,false},&buffer);
+  if(status!=hal::Status::Ok)return fail(dev.lastError());
+  struct Retire{Core& core;hal::BufferH buffer;~Retire(){core.retire(buffer);}}retire{core,buffer};
+  std::memcpy(buffer.mapped,pixels.data(),std::size_t(bytes));dev.flush(buffer,0,bytes);
+  auto command=dev.begin();if(!command)return fail(dev.lastError());
+  command->copyBufferToImage(buffer,target->image,target->width,target->height,1,0);
+  hal::FenceH fence;status=dev.submit(*command,&fence);
+  if(status==hal::Status::Ok)status=dev.wait(fence,waitNs);
+  if(status!=hal::Status::Ok)return fail(dev.lastError());
+  core.submitted(fence);core.collect();target->completed->store(true,std::memory_order_release);
+  command.reset();turn.release();if(check)check();return {};
+}
+
 Result<std::vector<float>> download(const Image& source, bool includeAlpha, Readback reason) {
   if (!valid(source)) return fail("invalid merge readback source");
   const auto turnStart=Clock::now();

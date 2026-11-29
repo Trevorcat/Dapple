@@ -39,7 +39,14 @@ Result<void> reuseTarget(Image& target,const std::shared_ptr<Context>& context,i
   if(target){
     if(target.use_count()!=1||target->lifetime.use_count()!=1)return fail("previous device window is still borrowed");
     if(target->context==context&&target->epoch==context->epoch()&&target->image.fmt==format){
-      if(target->image.w>=std::uint32_t(width)&&target->image.h>=std::uint32_t(height))return {};
+      if(target->image.w>=std::uint32_t(width)&&target->image.h>=std::uint32_t(height)){
+        // A consumed private window may carry a completed logical view. Rearm
+        // that view only after every borrower released it; keep the allocation
+        // and original generation owner, with this request's logical extent.
+        auto view=std::make_shared<DeviceImageLease>(*target);
+        view->width=width;view->height=height;view->completed=std::make_shared<std::atomic<bool>>(false);
+        target=std::move(view);return {};
+      }
       width=std::max(width,int(target->image.w));height=std::max(height,int(target->image.h));
     }
   }

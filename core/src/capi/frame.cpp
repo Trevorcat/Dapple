@@ -360,6 +360,7 @@ int32_t dapple_session_render_frame(DappleSession* session, const char* params_j
         }
         const bool timed = (rq.flags & DAPPLE_FRAME_INTERACTIVE) != 0;
         const bool hintFrame = tlHintFrame;  // the touch hint's keep-warm frames are never shown: not in the trace
+        std::string renderError;
         const std::function<void()> job = [&] {
           const auto t0 = std::chrono::steady_clock::now();
           if (!hintFrame && dapple::ftrace::on()) dapple::ftrace::beginFrame();
@@ -374,6 +375,7 @@ int32_t dapple_session_render_frame(DappleSession* session, const char* params_j
             setError(e.what());
             ok = false;
           }
+          if (!ok) renderError = dapple_last_error();
           if (timed)
             sys::adpf().reportDuration(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
           if (!hintFrame)
@@ -381,6 +383,7 @@ int32_t dapple_session_render_frame(DappleSession* session, const char* params_j
                                    timed ? 1 : 0, ok);
         };
         RenderThread::instance().run(job);
+        if (!ok && !renderError.empty()) setError(renderError);
         return ok ? DAPPLE_OK : DAPPLE_ERROR;
       },
       DAPPLE_ERROR);

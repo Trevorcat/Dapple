@@ -351,6 +351,8 @@ class GlesDev final : public Device {
   EGLContext ctx_ = EGL_NO_CONTEXT;
   EGLSurface surf_ = EGL_NO_SURFACE;
   DeviceCaps caps_;
+  enum class PreciseLanguage { None, Ext, Oes, Core320 };
+  PreciseLanguage preciseLanguage_ = PreciseLanguage::None;
   DeviceOptions opt_;
   std::string lastErr_;
   std::atomic<bool> lost_{false};
@@ -563,6 +565,9 @@ void GlesDev::queryCaps() {
   GLint ne = 0;
   gl_.glGetIntegerv(GL_NUM_EXTENSIONS, &ne);
   for (GLint i = 0; i < ne; i++) exts += std::string(reinterpret_cast<const char*>(gl_.glGetStringi(GL_EXTENSIONS, GLuint(i)))) + " ";
+  if (maj > 3 || (maj == 3 && min >= 2)) preciseLanguage_ = PreciseLanguage::Core320;
+  else if (exts.find("GL_EXT_gpu_shader5 ") != std::string::npos) preciseLanguage_ = PreciseLanguage::Ext;
+  else if (exts.find("GL_OES_gpu_shader5 ") != std::string::npos) preciseLanguage_ = PreciseLanguage::Oes;
   c.linearFilterRgba32f = exts.find("GL_OES_texture_float_linear") != std::string::npos;
   c.fp16Arithmetic = false;
   c.storage16 = false;
@@ -803,6 +808,9 @@ Status GlesDev::createPipeline(const PipelineDesc& pd, PipelineH* out) {
   for (std::size_t i = 0; i < kShaderCount; i++)
     if (pd.shader == kShaders[i].name) bin = &kShaders[i];
   if (!bin) return fail("unknown shader " + pd.shader, Status::Unsupported), Status::Unsupported;
+  const bool requiresPrecise = std::strstr(bin->essl, "DAPPLE_PRECISE_REQUIRED") != nullptr;
+  if (requiresPrecise && preciseLanguage_ == PreciseLanguage::None)
+    return fail(pd.shader + ": requires precise arithmetic (GLES3.2 or EXT/OES_gpu_shader5)", Status::Unsupported), Status::Unsupported;
   const std::size_t sigLen = std::strlen(bin->sig);
   bool alias = false;
   if (sigLen >= 2 && bin->sig[sigLen - 1] == 'S' && std::strchr(bin->sig, 'I') && bin->pingpong) alias = true;
@@ -835,6 +843,16 @@ Status GlesDev::createPipeline(const PipelineDesc& pd, PipelineH* out) {
   th_.run([&] {
     // splice the specialisation #defines after the #version line
     std::string src = bin->essl;
+    if (requiresPrecise) {
+      const std::string extension = "#extension GL_EXT_gpu_shader5 : require\n";
+      const auto where = src.find(extension);
+      if (preciseLanguage_ == PreciseLanguage::Core320) {
+        if (where != std::string::npos) src.erase(where, extension.size());
+        src.replace(src.find("#version 310 es"), std::strlen("#version 310 es"), "#version 320 es");
+      } else if (preciseLanguage_ == PreciseLanguage::Oes && where != std::string::npos) {
+        src.replace(where, extension.size(), "#extension GL_OES_gpu_shader5 : require\n");
+      }
+    }
     const std::size_t nl = src.find('\n');
     std::string defs;
     for (auto& s : sp) {
