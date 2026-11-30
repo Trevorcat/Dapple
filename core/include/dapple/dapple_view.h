@@ -64,9 +64,12 @@ DAPPLE_API void dapple_view_bind_session(DappleView* view, DappleSession* sessio
  * DAPPLE_FRAME_ANALYSIS in request->flags stores the analysis JSON for dapple_view_take_analysis. */
 DAPPLE_API int64_t dapple_view_submit(DappleView* view, const char* params_json, const char* lut_path, const DappleFrameRequest* request);
 
+/* NULL unregisters. From another thread, waits for any callback in flight before replacing fn/user, so the old user
+ * can be released after return. A callback may unregister or replace itself without waiting; its user must remain
+ * valid until that invocation returns. Concurrent setters are serialized. */
 DAPPLE_API void dapple_view_set_callback(DappleView* view, DappleViewFrameFn fn, void* user);
 
-/* Quality / power policy: 0 = full rate; 1 = every second vsync (30 fps cap); higher = more. Applied by the loop. */
+/* Quality / power policy: 0 or 1 = every vsync; N > 1 = every N-th vsync (2 = 30 fps at 60 Hz). Applied by the loop. */
 DAPPLE_API void dapple_view_set_rate_divisor(DappleView* view, int32_t divisor);
 /* Stops / resumes rendering (the latest snapshot is kept while paused). */
 DAPPLE_API void dapple_view_set_paused(DappleView* view, int32_t paused);

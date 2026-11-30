@@ -1,4 +1,5 @@
 #include "session.h"
+#include "frame_request_internal.h"
 #include "../image/resize_rows.h"
 #ifdef DAPPLE_HAVE_GPU
 #include "engine/exec/device_source.h"
@@ -30,11 +31,13 @@ class RenderThread {
   void run(const std::function<void()>& fn) {
     std::lock_guard<std::mutex> serial(serial_);
     std::unique_lock<std::mutex> lock(m_);
-    job_ = &fn;
+    submission_.error = nullptr;
+    submission_.job = &fn;
     done_ = false;
     cv_.notify_all();
     cv_.wait(lock, [&] { return done_; });
-    job_ = nullptr;
+    submission_.job = nullptr;
+    submission_.rethrow();
   }
   int tid() const { return tid_.load(); }
 
@@ -49,9 +52,9 @@ class RenderThread {
     sys::g_class = 1;
     std::unique_lock<std::mutex> lock(m_);
     for (;;) {
-      cv_.wait(lock, [&] { return job_ && !done_; });
+      cv_.wait(lock, [&] { return submission_.job && !done_; });
       lock.unlock();
-      (*job_)();
+      submission_.execute();
       lock.lock();
       done_ = true;
       cv_.notify_all();
@@ -59,7 +62,7 @@ class RenderThread {
   }
   std::mutex serial_, m_;
   std::condition_variable cv_;
-  const std::function<void()>* job_ = nullptr;
+  FrameSubmission submission_;
   bool done_ = true;
   std::atomic<int> tid_{0};
 };
@@ -86,15 +89,15 @@ static std::string withTiming(std::string json, const dapple::engine::FrameResul
   return json;
 }
 
-// `quiet` (base swatches): `paramsIn` replaces the JSON, the frame leaves the session's "last frame" memory (noise decision, kept LUT) alone and skips
-// noise reduction, so a background swatch never changes what the editor's next frame does.
-static void configureFrameRequest(DappleSession* s, const EditParams& params, const DappleFrameRequest& rq,
-                                   bool quiet, int own, int srcLong, bool hasRegion,
-                                   bool analysis, engine::FrameJob& job) {
+// `quiet` (base swatches): `paramsIn` replaces the JSON, the frame leaves the session's "last frame" memory (noise
+// decision, kept LUT) alone and skips noise reduction, so a background swatch never changes what the editor's next
+// frame does.
+static void configureFrameRequest(DappleSession* s, const EditParams& params, const DappleFrameRequest& rq, bool quiet,
+                                  int own, int srcLong, bool hasRegion, bool analysis, engine::FrameJob& job) {
   const bool interactive = (rq.flags & DAPPLE_FRAME_INTERACTIVE) != 0;
   const std::string active = rq.active_param ? rq.active_param : "";
   job.request.longEdge = rq.long_edge;
-  job.request.exact=(rq.flags&DAPPLE_FRAME_EXACT)!=0;
+  job.request.exact = (rq.flags & DAPPLE_FRAME_EXACT) != 0;
   job.request.interactive = interactive;
   job.request.activeParam = rq.active_param ? rq.active_param : "";
   job.request.wantAnalysis = analysis;
@@ -105,86 +108,134 @@ static void configureFrameRequest(DappleSession* s, const EditParams& params, co
   job.fastOptions.spatial = interactive ? SpatialQuality::Interactive : SpatialQuality::Full;
   job.fastOptions.noise = job.request.noise;
   job.fastOptions.keepGrain = interactive && (active == "grain" || active == "film_grain");
-  job.fastOptions.coarseFilm = interactive && !active.empty() && active != "grain" && active != "film_grain" && active != "film_strength" &&
-                               active != "film_halation" && !std::getenv("DAPPLE_FILM_COARSE_OFF");
+  job.fastOptions.coarseFilm = interactive && !active.empty() && active != "grain" && active != "film_grain" &&
+                               active != "film_strength" && active != "film_halation" &&
+                               !std::getenv("DAPPLE_FILM_COARSE_OFF");
   job.fastOptions.fullLongEdge = (!hasRegion && srcLong < own && !std::getenv("DAPPLE_GRAIN_SCALE_OFF")) ? own : 0;
 }
-static bool renderFrame(DappleSession* s,const char* paramsJson,const char* lutPath,const DappleFrameRequest& rq,
-                        DappleImage* out,char** analysisOut,const EditParams* supplied=nullptr,
-                        bool explicitOutput=false,float toneReach=1.f,const engine::GpuTarget* outputTarget=nullptr,
-                        const std::function<void(int,int)>& onSize={}) {
-  if(!s){setError("null session");return false;}
+static bool renderFrame(DappleSession* s, const char* paramsJson, const char* lutPath, const DappleFrameRequest& rq,
+                        DappleImage* out, char** analysisOut, const EditParams* supplied = nullptr,
+                        bool explicitOutput = false, float toneReach = 1.f,
+                        const engine::GpuTarget* outputTarget = nullptr,
+                        const std::function<void(int, int)>& onSize = {}) {
+  if (!s) {
+    setError("null session");
+    return false;
+  }
   EditParams params;
-  if(supplied)params=*supplied;else if(!parseParams(paramsJson,params))return false;
-  const bool quiet=supplied&&!explicitOutput;
-  if(!quiet&&paramsJson&&!(rq.flags&DAPPLE_FRAME_INTERACTIVE)&&!tlHintFrame)recreateLocalRastersSoft(s,params);
+  if (supplied) {
+    params = *supplied;
+  } else if (!parseParams(paramsJson, params)) {
+    return false;
+  }
+  const bool quiet = supplied && !explicitOutput;
+  if (!quiet && paramsJson && !(rq.flags & DAPPLE_FRAME_INTERACTIVE) && !tlHintFrame) {
+    recreateLocalRastersSoft(s, params);
+  }
 #ifdef DAPPLE_HAVE_GPU
   engine::gpu::installProvider();
 #endif
   std::unique_lock<std::mutex> sessionLock(s->mtx);
   std::lock_guard<std::recursive_mutex> sourceLock(s->lazyMtx);
-  auto store=sourceStoreShared(s);
-  if(!store){setError("session has no prepared canonical source");return false;}
-  const auto matchStart=std::chrono::steady_clock::now();
-  params=withFilmKey(s,params,lutPath,(rq.flags&DAPPLE_FRAME_INTERACTIVE)&&!quiet);
-  const double matchMs=std::chrono::duration<double>(std::chrono::steady_clock::now()-matchStart).count();
-  if(quiet)tlSwatchMatchMs+=matchMs;
-  const std::string file=lutPath&&*lutPath?lutPath:params.lutPath;
-  auto lut=file.empty()?std::shared_ptr<const Lut3D>{}:loadLut(file);
-  if(!file.empty()&&!lut)return false;
-  const int own=std::max(store->width(),store->height());
-  RenderRegion region;
-  const bool hasRegion=rq.region[2]>rq.region[0]&&rq.region[3]>rq.region[1];
-  int srcLong=rq.long_edge>0?std::min(rq.long_edge,own):own;
-  if(hasRegion){
-    region.x0=rq.region[0];region.y0=rq.region[1];region.x1=rq.region[2];region.y1=rq.region[3];
-    region.outLongEdge=std::max(1,rq.region_long_edge);
-    const float fraction=std::max(region.x1-region.x0,region.y1-region.y0);
-    const int need=int(std::ceil(float(region.outLongEdge)/std::max(fraction,1e-3f)*1.15f));
-    srcLong=std::min(own,(need+31)/32*32);
+  auto store = sourceStoreShared(s);
+  if (!store) {
+    setError("session has no prepared canonical source");
+    return false;
   }
-  const auto specification=resize::geom(store->width(),store->height(),srcLong);
+  const auto matchStart = std::chrono::steady_clock::now();
+  params = withFilmKey(s, params, lutPath, (rq.flags & DAPPLE_FRAME_INTERACTIVE) && !quiet);
+  const double matchMs = std::chrono::duration<double>(std::chrono::steady_clock::now() - matchStart).count();
+  if (quiet) {
+    tlSwatchMatchMs += matchMs;
+  }
+  const std::string file = lutPath && *lutPath ? lutPath : params.lutPath;
+  auto lut = file.empty() ? std::shared_ptr<const Lut3D>{} : loadLut(file);
+  if (!file.empty() && !lut) {
+    return false;
+  }
+  const int own = std::max(store->width(), store->height());
+  const auto regionRequest = frameRegionRequest(rq, own);
+  const RenderRegion& region = regionRequest.region;
+  const bool hasRegion = regionRequest.hasRegion;
+  const int srcLong = regionRequest.sourceLongEdge;
+  const auto specification = resize::geom(store->width(), store->height(), srcLong);
   // The C layer supplies only the bounded analysis guide/proxy and a guide
   // callback. The engine owns complete-working preparation (exact/local/
   // reshape/HDR) from the store and the explicit spec below; no effect flag
   // materializes a full host image here.
-  auto guide=sourceGuide(s,1024),proxy=sourceGuide(s,256);
-  if(!guide||!proxy){setError(!guide?guide.error().message:proxy.error().message);return false;}
-  const auto started=std::chrono::steady_clock::now();
-  auto point=engine::point::resolve(params,*s->camera,lut.get());point.toneReach=toneReach;
-  engine::point::setToneProxy(point,proxy->get());
-  const double rendererMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
-  engine::FrameJob job{params,point,*s->camera,lut.get()};
-  job.hostWorking=nullptr;job.tableGuide=guide->get();job.proxy=proxy->get();job.store=store.get();
+  auto guide = sourceGuide(s, 1024), proxy = sourceGuide(s, 256);
+  if (!guide || !proxy) {
+    setError(!guide ? guide.error().message : proxy.error().message);
+    return false;
+  }
+  const auto started = std::chrono::steady_clock::now();
+  auto point = engine::point::resolve(params, *s->camera, lut.get());
+  point.toneReach = toneReach;
+  engine::point::setToneProxy(point, proxy->get());
+  const double rendererMs =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+  engine::FrameJob job{params, point, *s->camera, lut.get()};
+  job.hostWorking = nullptr;
+  job.tableGuide = guide->get();
+  job.proxy = proxy->get();
+  job.store = store.get();
   // One structured source contract for both executors: canonical identity and
   // scene, explicit working extent (with the region's parent geometry), and
   // the analysis guide's own extent. `completeWorking` is false: the engine
   // prepares real working pixels from the store when they are required.
-  job.source=engine::frameSourceSpec(*store,specification.dw,specification.dh,region,false,1024);
-  job.guideProvider=[s](int edge){return capi::sourceGuide(s,edge);};
-  job.matchMs=matchMs;job.rendererMs=rendererMs;
-  if(explicitOutput)job.resizeSharpen=.2f;
-  if(outputTarget)job.outputTarget=*outputTarget;job.onOutputSize=onSize;
-  configureFrameRequest(s,params,rq,quiet,own,srcLong,hasRegion,analysisOut&&(rq.flags&DAPPLE_FRAME_ANALYSIS),job);
-  job.fastOptions.region=region;
+  job.source = engine::frameSourceSpec(*store, specification.dw, specification.dh, region, false, 1024);
+  job.guideProvider = [s](int edge) { return capi::sourceGuide(s, edge); };
+  job.matchMs = matchMs;
+  job.rendererMs = rendererMs;
+  if (explicitOutput) {
+    job.resizeSharpen = .2f;
+  }
+  if (outputTarget) {
+    job.outputTarget = *outputTarget;
+  }
+  job.onOutputSize = onSize;
+  configureFrameRequest(s, params, rq, quiet, own, srcLong, hasRegion,
+                        analysisOut && (rq.flags & DAPPLE_FRAME_ANALYSIS), job);
+  job.fastOptions.region = region;
   hal::ExternalImage external;
-  if(rq.external&&rq.external->image){
-    external.handle=rq.external->image;external.fmt=hal::Format::RGBA8;
-    external.w=rq.external->width;external.h=rq.external->height;
-    external.layoutIn=rq.external->layout_in;external.layoutOut=rq.external->layout_out;
-    external.waitSemaphore=rq.external->wait_semaphore;external.signalSemaphore=rq.external->signal_semaphore;
-    job.gpuTarget=&external;
+  if (rq.external && rq.external->image) {
+    external.handle = rq.external->image;
+    external.fmt = hal::Format::RGBA8;
+    external.w = rq.external->width;
+    external.h = rq.external->height;
+    external.layoutIn = rq.external->layout_in;
+    external.layoutOut = rq.external->layout_out;
+    external.waitSemaphore = rq.external->wait_semaphore;
+    external.signalSemaphore = rq.external->signal_semaphore;
+    job.gpuTarget = &external;
   }
   engine::FrameResult result;
-  if(!s->engine.renderFrame(job,result)){setError(result.error.empty()?"shared frame failed":result.error);return false;}
-  if(quiet){tlSwatchTablesMs+=result.cpu.tablesMs;tlSwatchExecMs+=result.cpu.execMs;tlSwatchGpu+=result.executor!="cpu";}
-  else if(!explicitOutput){s->lutKeep=lut;s->lastParams=params;s->haveLast=true;}
-  out->width=result.w;out->height=result.h;out->rgba=result.rgba;
-  if(analysisOut&&(rq.flags&DAPPLE_FRAME_ANALYSIS)){
-    auto analysis=result.analysis;
-    if(engine::point::filmActive(point.p)&&result.rgba)applyFrameHistogram(analysis,result.rgba,result.w,result.h);
-    *analysisOut=dupString(withTiming(toneJson(analysis),result));
+  if (!s->engine.renderFrame(job, result)) {
+    setError(result.error.empty() ? "shared frame failed" : result.error);
+    return false;
   }
+  // Analysis and session bookkeeping can still throw. Transfer the allocation
+  // to the C caller only once the entire result is ready.
+  std::unique_ptr<std::uint8_t, decltype(&std::free)> pixels(result.rgba, &std::free);
+  if (quiet) {
+    tlSwatchTablesMs += result.cpu.tablesMs;
+    tlSwatchExecMs += result.cpu.execMs;
+    tlSwatchGpu += result.executor != "cpu";
+  } else if (!explicitOutput) {
+    s->lutKeep = lut;
+    s->lastParams = params;
+    s->haveLast = true;
+  }
+  if (analysisOut && (rq.flags & DAPPLE_FRAME_ANALYSIS)) {
+    auto analysis = result.analysis;
+    if (engine::point::filmActive(point.p) && result.rgba) {
+      applyFrameHistogram(analysis, result.rgba, result.w, result.h);
+    }
+    *analysisOut = dupString(withTiming(toneJson(analysis), result));
+  }
+  out->width = result.w;
+  out->height = result.h;
+  out->rgba = pixels.release();
   return true;
 }
 
@@ -367,23 +418,33 @@ int32_t dapple_session_render_frame(DappleSession* session, const char* params_j
         const std::function<void()> job = [&] {
           const auto t0 = std::chrono::steady_clock::now();
           if (!hintFrame && dapple::ftrace::on()) dapple::ftrace::beginFrame();
-          if (timed) {
-            std::vector<std::int32_t> tids = ThreadPool::instance().workerTids();
-            tids.push_back(RenderThread::instance().tid());
-            sys::adpf().ensure(tids);
-          }
+          const auto finish = [&]() noexcept {
+            // Diagnostics must not replace the frame result or its original exception.
+            try {
+              if (timed)
+                sys::adpf().reportDuration(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+            } catch (...) {
+            }
+            try {
+              if (!hintFrame)
+                dapple::ftrace::endFrame(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), rq.long_edge, out->width, out->height,
+                                       timed ? 1 : 0, ok);
+            } catch (...) {
+            }
+          };
           try {
+            if (timed) {
+              std::vector<std::int32_t> tids = ThreadPool::instance().workerTids();
+              tids.push_back(RenderThread::instance().tid());
+              sys::adpf().ensure(tids);
+            }
             ok = renderFrame(session, params_json, lut_path, rq, out, analysis_json);
-          } catch (const std::exception& e) {
-            setError(e.what());
-            ok = false;
+            if (!ok) renderError = dapple_last_error();
+          } catch (...) {
+            finish();
+            throw;
           }
-          if (!ok) renderError = dapple_last_error();
-          if (timed)
-            sys::adpf().reportDuration(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
-          if (!hintFrame)
-            dapple::ftrace::endFrame(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), rq.long_edge, out->width, out->height,
-                                   timed ? 1 : 0, ok);
+          finish();
         };
         RenderThread::instance().run(job);
         if (!ok && !renderError.empty()) setError(renderError);

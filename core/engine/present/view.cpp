@@ -1,6 +1,7 @@
 // dapple_view_* (core/include/dapple/dapple_view.h): the composition of RenderLoop + Presenter + the C API session.
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -9,6 +10,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -41,8 +43,10 @@ struct DappleView {
   bool lastPending = false;
 
   std::mutex cbMu;
+  std::condition_variable cbIdle;
   DappleViewFrameFn cb = nullptr;
   void* cbUser = nullptr;
+  std::thread::id cbThread{};  // cbMu: the one loop-thread invocation in flight, or empty
 
   std::mutex anMu;
   std::string analysis;
@@ -66,8 +70,26 @@ struct DappleView {
   std::unique_ptr<RenderLoop> loop;  // last member: destroyed first
 
   void fire(std::int64_t seq, int status, int w, int h, double r, double p, double lat) {
-    std::lock_guard<std::mutex> l(cbMu);
-    if (cb) cb(cbUser, seq, status, w, h, r, p, lat);
+    DappleViewFrameFn fn = nullptr;
+    void* user = nullptr;
+    {
+      std::lock_guard<std::mutex> l(cbMu);
+      if (!cb) return;
+      fn = cb;
+      user = cbUser;
+      cbThread = std::this_thread::get_id();
+    }
+    struct Completion {
+      DappleView& view;
+      ~Completion() {
+        {
+          std::lock_guard<std::mutex> l(view.cbMu);
+          view.cbThread = std::thread::id{};
+        }
+        view.cbIdle.notify_all();
+      }
+    } completion{*this};
+    fn(user, seq, status, w, h, r, p, lat);
   }
 
   void polThermal(std::int64_t now) {
@@ -77,11 +99,11 @@ struct DappleView {
     const float h = dapple::sys::adpf().headroom(10);
     headroom.store(h);
     if (h >= 1.0f) loop->setDivisor(2);  // at the throttle threshold: cap at 30 fps
-    else if (h >= 0.f && h < 0.8f && divisorFromThermal) loop->setDivisor(userDivisor);
+    else if (h >= 0.f && h < 0.8f && divisorFromThermal) loop->setDivisor(userDivisor.load(std::memory_order_relaxed));
     divisorFromThermal = h >= 1.0f;
   }
   bool divisorFromThermal = false;
-  int userDivisor = 1;
+  std::atomic<int> userDivisor{1};
 
   void renderFrame(Snapshot&& s, std::int64_t) {
     int status = DAPPLE_VIEW_NO_TARGET, w = 0, h = 0;
@@ -355,15 +377,18 @@ int64_t dapple_view_submit(DappleView* v, const char* params, const char* lut, c
 
 void dapple_view_set_callback(DappleView* v, DappleViewFrameFn fn, void* user) {
   if (!v) return;
-  std::lock_guard<std::mutex> l(v->cbMu);
+  std::unique_lock<std::mutex> l(v->cbMu);
+  const auto caller = std::this_thread::get_id();
+  v->cbIdle.wait(l, [&] { return v->cbThread == std::thread::id{} || v->cbThread == caller; });
   v->cb = fn;
   v->cbUser = user;
 }
 
 void dapple_view_set_rate_divisor(DappleView* v, int32_t d) {
   if (!v) return;
-  v->userDivisor = d < 1 ? 1 : d;
-  v->loop->setDivisor(v->userDivisor);
+  const int divisor = d < 1 ? 1 : d;
+  v->userDivisor.store(divisor, std::memory_order_relaxed);
+  v->loop->setDivisor(divisor);
 }
 
 void dapple_view_set_paused(DappleView* v, int32_t p) {
@@ -412,6 +437,7 @@ char* dapple_view_info_json(DappleView* v) {
   for (char& c : activeCopy)
     if (c == '"' || c == '\\' || c < 32) c = ' ';
   if (activeCopy.size() > 40) activeCopy.resize(40);
+  const int divisor = v->userDivisor.load(std::memory_order_relaxed);
   char buf[1500];
   std::snprintf(buf, sizeof buf,
                 "{\"presenter\":%s,\"loop\":{\"submits\":%llu,\"renders\":%llu,\"dropped\":%llu,\"wakeups\":%llu,\"vsyncs\":%llu,"
@@ -424,7 +450,7 @@ char* dapple_view_info_json(DappleView* v) {
                 (unsigned long long)v->shown.load(), (unsigned long long)v->failedRender.load(),
                 (unsigned long long)v->failedPresent.load(), (unsigned long long)v->noTarget.load(), v->lastRenderMs.load(),
                 v->lastPresentMs.load(), v->lastLatencyMs.load(), v->emaRenderMs.load(), v->emaPresentMs.load(), double(v->headroom.load()),
-                v->userDivisor, dapple::sys::adpf().hintAvailable() ? "true" : "false", (unsigned long long)v->extFrames.load(),
+                divisor, dapple::sys::adpf().hintAvailable() ? "true" : "false", (unsigned long long)v->extFrames.load(),
                 (unsigned long long)v->hostFrames.load(), (unsigned long long)v->hostBytes.load(), (unsigned long long)v->extTooSmall.load(),
                 (unsigned long long)v->extRefused.load(), v->emaFenceMs.load(), errCopy.c_str(), activeCopy.c_str());
   std::string js(buf);

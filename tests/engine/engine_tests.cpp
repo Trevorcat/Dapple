@@ -437,6 +437,7 @@ void testSnapshots() {
     std::istringstream is(t);
     std::string line;
     while (std::getline(is, line)) {
+      if (!line.empty() && line.back() == '\r') line.pop_back();
       if (line.rfind("== ", 0) == 0) {
         if (!name.empty()) m[name] = cur;
         name = line.substr(3);

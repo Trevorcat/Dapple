@@ -196,7 +196,7 @@ endif()
 # references it, so the linker would drop it from libdapple.
 add_library(dapple SHARED ${DAPPLE_CAPI_SOURCES} src/film/film_swatch.cpp engine/video/video_c_api.cpp engine/video/video_jni.cpp)
 target_include_directories(dapple PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(dapple PRIVATE dapple_core)
+target_link_libraries(dapple PRIVATE dapple_core_internal)
 target_compile_definitions(dapple PRIVATE DAPPLE_VERSION_STRING="${PROJECT_VERSION}")
 set_target_properties(dapple PROPERTIES
   CXX_VISIBILITY_PRESET hidden

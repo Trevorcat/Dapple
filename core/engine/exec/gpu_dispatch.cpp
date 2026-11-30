@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 #include "engine/exec/engine_session_internal.h"
 #include "src/adjustments/local/local_eval.h"
@@ -214,6 +215,10 @@ int EngineSession::renderGpu(FrameJob& job, const ParamSet& ps, const BakedLut& 
   }
   run.interactive = job.request.interactive || job.gpuTarget != nullptr;  // a drag frame, or a frame into the presenter's image
   GpuOut go;
+  struct PixelGuard {
+    GpuOut& output;
+    ~PixelGuard() { std::free(output.rgba); }
+  } pixels{go};
   const auto t1 = Clock::now();
   const int r = runOnGpu(run, go);
   if (r == 0) {
@@ -222,10 +227,10 @@ int EngineSession::renderGpu(FrameJob& job, const ParamSet& ps, const BakedLut& 
     const double ms = msSince(t1);
     stats_.execMs += ms;
     totals().execUs.fetch_add(std::uint64_t(ms * 1000.0), std::memory_order_relaxed);
-    out.rgba = go.rgba;
+    out.rgba = std::exchange(go.rgba, nullptr);
     out.w = go.w;
     out.h = go.h;
-    out.external = job.gpuTarget != nullptr && go.rgba == nullptr;
+    out.external = job.gpuTarget != nullptr && out.rgba == nullptr;
     out.gpu = go.stats;
     out.executor = gpuLastApi_ == hal::Api::Gles31 ? "gles31" : gpuLastApi_ == hal::Api::Metal ? "metal" : "vulkan";
     return 0;

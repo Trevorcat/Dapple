@@ -2,7 +2,7 @@
 // Stage (d): the per-view render loop. One thread, a one-slot mailbox (latest wins), vsync-aligned frame starts,
 // zero work when idle (the thread blocks; no timers, no polling).
 //
-//   submit(snapshot)   any thread, wait-free for the caller: overwrites the mailbox (the overwritten snapshot counts as dropped)
+//   submit(snapshot)   any thread, briefly locks the mailbox; does not wait for rendering (overwritten snapshots count as dropped)
 //   the loop thread    wakes on the first submit, waits for the next vsync (AChoreographer on Android; a fixed-rate
 //                      grid elsewhere), takes the mailbox, calls the render function once, and re-arms only when the
 //                      mailbox filled up again during the frame.

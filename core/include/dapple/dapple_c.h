@@ -415,12 +415,24 @@ typedef int32_t (*DappleProgressFn)(float fraction, const char* stage, void* use
  * blocked in the call): pass `dapple_progress_to_cell` as the DappleProgressFn and a pointer to a DappleProgressCell
  * as `user`; the library stores the latest fraction and a stage code, and another thread / isolate polls the cell.
  * stage codes: 0 none, 1 load, 2 align, 3 deghost, 4 merge, 5 features, 6 match, 7 estimate, 8 warp, 9 seams,
- * 10 blend, 11 crop, 12 detect, 13 done, 14 other. Never requests cancellation (use cancel_flag). */
+ * 10 blend, 11 crop, 12 detect, 13 done, 14 other. Never requests cancellation (use cancel_flag).
+ *
+ * The caller owns the cell and cancel flag. Use naturally aligned storage (not packed), initialize it before
+ * sharing, and keep it alive until the merge / detection call returns and all polling has stopped. While shared,
+ * ALL reads and writes must use the functions below, including updates from other languages. The retained volatile
+ * qualifiers preserve source compatibility; they do not synchronize direct field accesses. The accessors use
+ * lock-free relaxed atomics: fraction and stage are independent samples, not a snapshot or publication barrier. */
 typedef struct DappleProgressCell {
   volatile float fraction;
   volatile int32_t stage;
 } DappleProgressCell;
 DAPPLE_API int32_t dapple_progress_to_cell(float fraction, const char* stage, void* user);
+/* NULL reads return zero; NULL writes do nothing. set_fraction preserves the current stage. */
+DAPPLE_API float dapple_progress_cell_fraction(const DappleProgressCell* cell);
+DAPPLE_API int32_t dapple_progress_cell_stage(const DappleProgressCell* cell);
+DAPPLE_API void dapple_progress_cell_set_fraction(DappleProgressCell* cell, float fraction);
+DAPPLE_API int32_t dapple_cancel_flag_load(const volatile int32_t* flag);
+DAPPLE_API void dapple_cancel_flag_store(volatile int32_t* flag, int32_t value);
 
 /* 1 if this build can align HDR frames and stitch panoramas (OpenCV linked), else 0. When 0,
  * kind "hdr" still merges (without alignment) and kind "pano" fails with an explanatory error. */
@@ -437,7 +449,8 @@ DAPPLE_API int32_t dapple_merge_available(void);
  *    crop is false); base = frame at the projection centre (-1 automatic)
  *  common: "quality":"preview"|"full" (RAW decode quality), "longEdge" N>0 reduces the work to N px
  *    (HDR: every frame; pano: the output) for fast previews. Run again without it for the export.
- * progress / cancel_flag may be NULL. cancel_flag points to an int that another thread may set to non-zero.
+ * progress / cancel_flag may be NULL. Another thread may request cancellation with dapple_cancel_flag_store(flag, 1).
+ * The flag follows the alignment, lifetime and accessor-only rules above. Do not reset it while the call runs.
  * report_json_out (may be NULL) receives a JSON report (free with dapple_free_string):
  *  hdr:  {"kind":"hdr","base":1,"fusion":false,"maxValue":3.2,"seconds":{"load":..,"align":..,"merge":..},
  *         "frames":[{"path","evExif","evUsed","evFromData","aligned","alignMethod","alignScore","shiftPx","ghostFraction"}],
@@ -463,7 +476,8 @@ DAPPLE_API int32_t dapple_session_save_linear(DappleSession* session, const char
  *               "groups":[{"kind":"bracket"|"panorama","confidence":0..1,"reason":"...","start":ts,"end":ts,
  *                          "frames":[{"index","path","evStep"}]}],
  *               "unreadable":[indices]}
- * index refers to the position in `paths`. NULL only on bad arguments. */
+ * index refers to the position in `paths`. Returns NULL on bad arguments or cancellation. progress / cancel_flag
+ * use the same accessor-only synchronization and lifetime rules as dapple_session_open_merged. */
 DAPPLE_API char* dapple_detect_sequences_json(const char* const* paths, int32_t count, const char* options_json,
                                               DappleProgressFn progress, void* user, const volatile int32_t* cancel_flag);
 

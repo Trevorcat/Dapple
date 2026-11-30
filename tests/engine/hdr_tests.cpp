@@ -17,6 +17,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <random>
 #include <string>
@@ -655,6 +657,62 @@ void testBench() {
 }
 #endif
 
+void writeQualityEvidence(const char* directory) {
+  const auto source = makeScene(613, 421);
+  const std::filesystem::path output(directory);
+  std::filesystem::create_directories(output);
+  struct Case {
+    const char* name;
+    EditParams params;
+  };
+  std::vector<Case> cases{{"neutral", {}}, {"hdr", {}}, {"modern", {}}};
+  cases[1].params.hdr = 100.f;
+  cases[2].params.filmStock = "modern_clean";
+  cases[2].params.filmStrength = 100.f;
+  for (const auto& c : cases) {
+    for (const auto mode : {ExecMode::Whole, ExecMode::TiledExport}) {
+      EngineSession session;
+      Image8 image;
+      if (!exactRender(session, c.params, source, mode, 256, image)) {
+        CHECK(false);
+        return;
+      }
+      const std::string name = std::string(c.name) + (mode == ExecMode::Whole ? "_whole" : "_tiled");
+      std::ofstream pixels(output / (name + ".rgb"), std::ios::binary);
+      pixels.write(reinterpret_cast<const char*>(image.data.data()), static_cast<std::streamsize>(image.data.size()));
+      pixels.close();
+      CHECK(bool(pixels));
+      std::ofstream dimensions(output / (name + ".txt"));
+      dimensions << image.width << ' ' << image.height << ' ' << image.data.size() << '\n';
+      dimensions.close();
+      CHECK(bool(dimensions));
+      std::printf("  %s: %dx%d, %zu RGB bytes\n", name.c_str(), image.width, image.height, image.data.size());
+    }
+  }
+}
+
+void profileCpuFrame() {
+  const auto source = makeScene(1920, 1280);
+  for (const float strength : {0.f, 100.f}) {
+    EditParams params;
+    params.hdr = strength;
+    auto resolved = point::resolve(params, cam(), nullptr);
+    FrameJob job{params, resolved, source, nullptr, cam(), nullptr};
+    job.request.exact = true;
+    job.cpuOnly = true;
+    EngineSession session;
+    for (int pass = 0; pass < 3; ++pass) {
+      FrameResult result;
+      const bool ok = session.renderFrame(job, result);
+      std::free(result.rgba);
+      CHECK(ok && result.w == 1920 && result.h == 1280);
+      if (!ok) return;
+      std::printf("  CPU profile hdr %.0f pass %d: graph %.3f ms, tables %.3f ms, exec %.3f ms, total %.3f ms\n",
+                  strength, pass, result.cpu.graphMs, result.cpu.tablesMs, result.cpu.execMs, result.cpu.totalMs);
+    }
+  }
+}
+
 void testCpuBench() {
   const SourceImage src = [] {
     SourceImage s = makeScene(1920, 1280);
@@ -677,11 +735,16 @@ void testCpuBench() {
     for (int i = 0; i < 7; ++i) {
       Image8 o;
       const auto t0 = Clock::now();
-      exactRender(es, *p, src, ExecMode::Whole, 0, o);
-      v.push_back(msSince(t0));
+      const bool ok = exactRender(es, *p, src, ExecMode::Whole, 0, o);
+      const double elapsed = msSince(t0);
+      CHECK(ok && o.width == src.linear.width && o.height == src.linear.height &&
+            o.data.size() == std::size_t(o.width) * o.height * 3);
+      if (!ok || o.data.empty()) return;
+      v.push_back(elapsed);
     }
     std::sort(v.begin(), v.end());
-    std::printf("  CPU exact render 1920x1280, hdr %s: median %.1f ms\n", p == &on ? "100" : "0", v[v.size() / 2]);
+    std::printf("  CPU exact render 1920x1280, hdr %s: median %.1f ms, range %.1f..%.1f ms, %zu successful renders\n",
+                p == &on ? "100" : "0", v[v.size() / 2], v.front(), v.back(), v.size());
   }
 }
 
@@ -691,6 +754,14 @@ int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   const std::string id = argc >= 2 ? argv[1] : "";
   if (id == "rank") return rankFiles(argc, argv);
+  if (id == "cpuprofile") {
+    profileCpuFrame();
+    return g_failures ? 1 : 0;
+  }
+  if (id == "quality" && argc == 3) {
+    writeQualityEvidence(argv[2]);
+    return g_failures ? 1 : 0;
+  }
   if (id == "synthsheet" && argc > 2) {
     testSynthSheet(argv[2]);
     return g_failures ? 1 : 0;

@@ -210,8 +210,8 @@ Plan Planner::plan(const Graph& g, const PlanRequest& rq, const ResultCache* cac
     while (p.grid.tile + 2 * haloMax > rq.maxSide && p.grid.tile > 64) p.grid.tile = std::max(64, (p.grid.tile / 2) / kAlign * kAlign);
     if (p.grid.tile + 2 * haloMax > rq.maxSide) return fail("image limit too small for the halo");
   }
-  p.grid.nx = (rq.frameW + p.grid.tile - 1) / p.grid.tile;
-  p.grid.ny = (rq.frameH + p.grid.tile - 1) / p.grid.tile;
+  p.grid.nx = 1 + (rq.frameW - 1) / p.grid.tile;
+  p.grid.ny = 1 + (rq.frameH - 1) / p.grid.tile;
   const bool singleTile = p.grid.nx == 1 && p.grid.ny == 1;
 
   // source window of a work rect: through the head's Resample nodes, last to first, up to a grid-scaling one

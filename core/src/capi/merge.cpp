@@ -15,6 +15,40 @@ namespace fs = std::filesystem;
 
 namespace {
 
+static_assert(sizeof(DappleProgressCell) == 8 && alignof(DappleProgressCell) == 4);
+static_assert(offsetof(DappleProgressCell, fraction) == 0 && offsetof(DappleProgressCell, stage) == 4);
+#if defined(_MSC_VER) && !defined(__clang__)
+static_assert(std::atomic_ref<volatile float>::is_always_lock_free);
+static_assert(std::atomic_ref<volatile int32_t>::is_always_lock_free);
+static_assert(std::atomic_ref<volatile float>::required_alignment <= alignof(float));
+static_assert(std::atomic_ref<volatile int32_t>::required_alignment <= alignof(int32_t));
+#else
+static_assert(__atomic_always_lock_free(sizeof(float), nullptr));
+static_assert(__atomic_always_lock_free(sizeof(int32_t), nullptr));
+static_assert(alignof(float) >= sizeof(float) && alignof(int32_t) >= sizeof(int32_t));
+#endif
+
+// NDK 28's libc++ has no atomic_ref. Both branches retain the C storage and its cv qualifiers.
+template <class T>
+T atomicLoad(const volatile T& value) noexcept {
+#if defined(_MSC_VER) && !defined(__clang__)
+  return std::atomic_ref<const volatile T>(value).load(std::memory_order_relaxed);
+#else
+  T result;
+  __atomic_load(&value, &result, __ATOMIC_RELAXED);
+  return result;
+#endif
+}
+
+template <class T>
+void atomicStore(volatile T& value, T desired) noexcept {
+#if defined(_MSC_VER) && !defined(__clang__)
+  std::atomic_ref<volatile T>(value).store(desired, std::memory_order_relaxed);
+#else
+  __atomic_store(&value, &desired, __ATOMIC_RELAXED);
+#endif
+}
+
 Result<std::unique_ptr<DappleSession>> adoptMergeSource(mergeutil::Source source) {
   auto session=std::make_unique<DappleSession>(source.host);
   if (!source.pixels) return fail("merged result has no canonical source store");
@@ -39,7 +73,7 @@ MergeControl makeControl(DappleProgressFn progress, void* user, const volatile i
     c.progress = [progress, user, cancelled](float f, const char* stage) {
       if (progress(f, stage, user) != 0) cancelled->store(true);
     };
-  c.shouldCancel = [cancelFlag, cancelled]() { return cancelled->load() || (cancelFlag && *cancelFlag != 0); };
+  c.shouldCancel = [cancelFlag, cancelled]() { return cancelled->load() || dapple_cancel_flag_load(cancelFlag) != 0; };
   return c;
 }
 
@@ -117,9 +151,29 @@ int32_t dapple_progress_to_cell(float fraction, const char* stage, void* user) {
   if (stage)
     for (int32_t i = 1; i < 14; ++i)
       if (std::strcmp(stage, kStages[i]) == 0) code = i;
-  cell->stage = code;
-  cell->fraction = fraction;
+  atomicStore(cell->stage, code);
+  atomicStore(cell->fraction, fraction);
   return 0;
+}
+
+float dapple_progress_cell_fraction(const DappleProgressCell* cell) {
+  return cell ? atomicLoad(cell->fraction) : 0.f;
+}
+
+int32_t dapple_progress_cell_stage(const DappleProgressCell* cell) {
+  return cell ? atomicLoad(cell->stage) : 0;
+}
+
+void dapple_progress_cell_set_fraction(DappleProgressCell* cell, float fraction) {
+  if (cell) atomicStore(cell->fraction, fraction);
+}
+
+int32_t dapple_cancel_flag_load(const volatile int32_t* flag) {
+  return flag ? atomicLoad(*flag) : 0;
+}
+
+void dapple_cancel_flag_store(volatile int32_t* flag, int32_t value) {
+  if (flag) atomicStore(*flag, value);
 }
 
 int32_t dapple_merge_available(void) { return guarded([&]() -> int32_t { return mergeAvailable() ? 1 : 0; }, 0); }

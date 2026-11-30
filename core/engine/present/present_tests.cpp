@@ -5,7 +5,10 @@
 #include <cstddef>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <string>
@@ -156,6 +159,117 @@ static void onFrame(void* u, int64_t seq, int32_t st, int32_t w, int32_t h, doub
 static int count(Events& e, int st) {
   std::lock_guard<std::mutex> l(e.m);
   return int(std::count(e.status.begin(), e.status.end(), st));
+}
+
+static bool viewRenderedAtLeast(DappleView* v, unsigned long long frames) {
+  char* info = dapple_view_info_json(v);
+  const char* field = info ? std::strstr(info, "\"renders\":") : nullptr;
+  unsigned long long rendered = 0;
+  const bool ready = field && std::sscanf(field, "\"renders\":%llu", &rendered) == 1 && rendered >= frames;
+  dapple_free_string(info);
+  return ready;
+}
+
+// A deadlocked callback cannot be joined or destroyed safely. Fail the process instead of hanging the suite.
+static void requireCallbackProgress(bool ready, const char* operation) {
+  if (ready) return;
+  std::printf("FAIL callback timeout: %s\n", operation);
+  std::fflush(stdout);
+  std::_Exit(1);
+}
+
+struct SelfChangingCallback {
+  DappleView* view = nullptr;
+  bool replace = false;
+  std::atomic<int> originalCalls{0}, replacementCalls{0};
+  std::atomic<bool> returned{false};
+};
+static void onReplacementFrame(void* u, int64_t, int32_t, int32_t, int32_t, double, double, double) {
+  ++static_cast<SelfChangingCallback*>(u)->replacementCalls;
+}
+static void onSelfChangingFrame(void* u, int64_t, int32_t, int32_t, int32_t, double, double, double) {
+  auto* state = static_cast<SelfChangingCallback*>(u);
+  ++state->originalCalls;
+  dapple_view_set_callback(state->view, state->replace ? onReplacementFrame : nullptr, state->replace ? u : nullptr);
+  state->returned = true;
+}
+static void testCallbackSelfChange(bool replace) {
+  DappleViewOptions o{int32_t(sizeof o), DAPPLE_VIEW_TIMER_LOOP | DAPPLE_VIEW_NULL_PRESENTER};
+  DappleView* v = dapple_view_create(&o);
+  CHECK(v != nullptr);
+  if (!v) return;
+  SelfChangingCallback state;
+  state.view = v;
+  state.replace = replace;
+  dapple_view_set_callback(v, onSelfChangingFrame, &state);
+  dapple_view_submit(v, "{}", nullptr, nullptr);
+  requireCallbackProgress(waitFor([&] { return state.returned.load(); }, 2000),
+                          replace ? "self replacement" : "self unregistration");
+  dapple_view_submit(v, "{}", nullptr, nullptr);
+  CHECK(waitFor([&] { return viewRenderedAtLeast(v, 2); }, 2000));
+  dapple_view_destroy(v);
+  CHECK(state.originalCalls == 1);
+  CHECK(state.replacementCalls == (replace ? 1 : 0));
+  std::printf("  callback self %s: returned, original %d replacement %d\n", replace ? "replacement" : "unregistration",
+              state.originalCalls.load(), state.replacementCalls.load());
+}
+
+struct BlockingCallback {
+  std::mutex m;
+  std::condition_variable cv;
+  bool entered = false, release = false, finished = false;
+  int calls = 0;
+};
+static void onBlockingFrame(void* u, int64_t, int32_t, int32_t, int32_t, double, double, double) {
+  auto* state = static_cast<BlockingCallback*>(u);
+  std::unique_lock<std::mutex> l(state->m);
+  ++state->calls;
+  state->entered = true;
+  state->cv.notify_all();
+  state->cv.wait(l, [&] { return state->release; });
+  state->finished = true;
+}
+static void testCallbackUnregisterWaits(int setterCount = 1) {
+  DappleViewOptions o{int32_t(sizeof o), DAPPLE_VIEW_TIMER_LOOP | DAPPLE_VIEW_NULL_PRESENTER};
+  DappleView* v = dapple_view_create(&o);
+  CHECK(v != nullptr);
+  if (!v) return;
+  BlockingCallback state;
+  dapple_view_set_callback(v, onBlockingFrame, &state);
+  dapple_view_submit(v, "{}", nullptr, nullptr);
+  {
+    std::unique_lock<std::mutex> l(state.m);
+    requireCallbackProgress(state.cv.wait_for(l, 2s, [&] { return state.entered; }), "blocking callback entry");
+  }
+  std::atomic<int> started{0}, returned{0};
+  std::atomic<bool> returnedBeforeFinish{false};
+  std::vector<std::thread> setters;
+  for (int i = 0; i < setterCount; ++i) {
+    setters.emplace_back([&] {
+      ++started;
+      dapple_view_set_callback(v, nullptr, nullptr);
+      {
+        std::lock_guard<std::mutex> l(state.m);
+        if (!state.finished) returnedBeforeFinish = true;
+      }
+      ++returned;
+    });
+  }
+  requireCallbackProgress(waitFor([&] { return started == setterCount; }, 2000), "unregister thread start");
+  CHECK(!waitFor([&] { return returned > 0; }, 100));
+  {
+    std::lock_guard<std::mutex> l(state.m);
+    state.release = true;
+  }
+  state.cv.notify_all();
+  requireCallbackProgress(waitFor([&] { return returned == setterCount; }, 2000), "cross-thread unregistration");
+  for (auto& setter : setters) setter.join();
+  CHECK(!returnedBeforeFinish);
+  dapple_view_submit(v, "{}", nullptr, nullptr);
+  CHECK(waitFor([&] { return viewRenderedAtLeast(v, 2); }, 2000));
+  dapple_view_destroy(v);
+  CHECK(state.calls == 1);
+  std::printf("  callback cross-thread unregistration: %d setters waited, old callback calls %d\n", setterCount, state.calls);
 }
 
 static std::string makeJpeg() {
@@ -350,7 +464,20 @@ static void testExternalFallback() {
   std::filesystem::remove(jpg);
 }
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc == 2 && std::strcmp(argv[1], "--callback-regressions") == 0) {
+    testCallbackUnregisterWaits();
+    testCallbackUnregisterWaits(2);
+    testCallbackSelfChange(false);
+    testCallbackSelfChange(true);
+    std::printf(g_fail ? "FAILED (%d)\n" : "OK\n", g_fail);
+    return g_fail ? 1 : 0;
+  }
+  std::printf("callback regressions\n");
+  testCallbackUnregisterWaits();
+  testCallbackUnregisterWaits(2);
+  testCallbackSelfChange(false);
+  testCallbackSelfChange(true);
   std::printf("render loop\n");
   testLatestWins();
   testIdleAndGrid();

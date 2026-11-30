@@ -457,7 +457,7 @@ Geometry resolveGeometry(const EditParams& p, int w, int h, const RenderRegion& 
   g.fullW = float(pw);
   g.fullH = float(ph);
   const float fx0 = std::clamp(R.x0, 0.f, 1.f), fy0 = std::clamp(R.y0, 0.f, 1.f);
-  const float fx1 = std::clamp(R.x1, fx0 + 1e-4f, 1.f), fy1 = std::clamp(R.y1, fy0 + 1e-4f, 1.f);
+  const float fx1 = std::clamp(R.x1, std::min(1.f, fx0 + 1e-4f), 1.f), fy1 = std::clamp(R.y1, std::min(1.f, fy0 + 1e-4f), 1.f);
   g.region = R.active();
   if (!g.region) {
     g.outW = pw;

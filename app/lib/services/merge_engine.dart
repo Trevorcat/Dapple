@@ -6,40 +6,78 @@ import 'package:ffi/ffi.dart';
 
 import '../native/dapple_bindings.dart';
 import '../native/dapple_session.dart';
+import '../native/merge_atomics.dart';
+import '../native/merge_atomics.g.dart' as atomic;
 import '../model/params.dart' show autoCorrectionParams;
 
-/// Progress / cancel memory shared with the native merge: the library writes the fraction into [cell]
-/// from its worker thread while the isolate is blocked in the call, and polls [cancel].
+/// Caller-owned, naturally aligned storage shared with the native merge worker.
+/// Shared values are accessed only through native atomics, never through Dart pointer loads.
 class MergeHandle {
-  MergeHandle()
-      : cell = calloc<DappleProgressCell>(),
+  MergeHandle() : this._(MergeAtomics.instance);
+
+  /// Pure Dart engines do not share these values with native workers.
+  MergeHandle.local() : this._(null);
+
+  MergeHandle._(this._atomics)
+      : cell = calloc<atomic.DappleProgressCell>(),
         cancel = calloc<ffi.Int32>();
-  final ffi.Pointer<DappleProgressCell> cell;
+  final ffi.Pointer<atomic.DappleProgressCell> cell;
   final ffi.Pointer<ffi.Int32> cancel;
+  final atomic.MergeAtomicBindings? _atomics;
+  double _localFraction = 0;
+  bool _localCancelled = false;
   bool _disposed = false;
+  int _nativeUsers = 0;
   DappleSession? _archiveSession;
 
-  double get fraction => _disposed ? 1 : cell.ref.fraction.clamp(0.0, 1.0).toDouble();
-  int get stage => _disposed ? 0 : cell.ref.stage;
-  bool get cancelled => !_disposed && cancel.value != 0;
+  double get fraction => _disposed
+      ? 1
+      : (_atomics?.dapple_progress_cell_fraction(cell) ?? _localFraction).clamp(0.0, 1.0).toDouble();
+  int get stage => _disposed ? 0 : (_atomics?.dapple_progress_cell_stage(cell) ?? 0);
+  bool get cancelled => !_disposed && (_atomics == null ? _localCancelled : _atomics.dapple_cancel_flag_load(cancel) != 0);
   bool get disposed => _disposed;
 
   /// Writes progress from Dart (fake engines, non-native stages).
   void report(double f) {
-    if (!_disposed) cell.ref.fraction = f;
+    if (_disposed) return;
+    if (_atomics case final bindings?) {
+      bindings.dapple_progress_cell_set_fraction(cell, f);
+    } else {
+      _localFraction = f;
+    }
   }
 
   void requestCancel() {
     if (_disposed) return;
-    cancel.value = 1;
+    if (_atomics case final bindings?) {
+      bindings.dapple_cancel_flag_store(cancel, 1);
+    } else {
+      _localCancelled = true;
+    }
     _archiveSession?.cancel();
   }
 
+  bool _retainNative() {
+    if (_disposed || _atomics == null) return false;
+    ++_nativeUsers;
+    return true;
+  }
+
+  void _releaseNative() {
+    --_nativeUsers;
+    if (_disposed && _nativeUsers == 0) _free();
+  }
+
+  void _free() {
+    calloc.free(cell);
+    calloc.free(cancel);
+  }
+
+  /// Stops Dart access immediately; an in-flight native call retains the storage until it returns.
   void dispose() {
     if (_disposed) return;
     _disposed = true;
-    calloc.free(cell);
-    calloc.free(cancel);
+    if (_nativeUsers == 0) _free();
   }
 }
 
@@ -188,17 +226,22 @@ class NativeMergeEngine implements MergeEngine {
   @override
   bool get available {
     final b = DappleBindings.instanceOrNull;
-    return b != null && b.sessionOpenMerged != null && (b.mergeAvailable?.call() ?? 0) != 0;
+    return b != null && MergeAtomics.instance != null && b.sessionOpenMerged != null && (b.mergeAvailable?.call() ?? 0) != 0;
   }
 
   @override
   Future<MergeOutcome> merge(MergeRequest r) async {
-    final reply = await _mergeStatic(r.kind, r.paths, jsonEncode(r.options),
-        r.handle.cell.address, r.handle.cancel.address, r.previewJpeg,
-        r.previewEdge, r.autoPreview, r.autoStrength, r.keepSession || r.dngOut != null);
-    if (reply.address == 0) return reply.outcome;
-    final session = DappleSession.adoptMerged(reply.address);
-    return r.finishOwned(session, reply.outcome.report);
+    if (!r.handle._retainNative()) return MergeOutcome.fail('原生合成进度不可用或句柄已释放');
+    try {
+      final reply = await _mergeStatic(r.kind, r.paths, jsonEncode(r.options),
+          r.handle.cell.address, r.handle.cancel.address, r.previewJpeg,
+          r.previewEdge, r.autoPreview, r.autoStrength, r.keepSession || r.dngOut != null);
+      if (reply.address == 0) return reply.outcome;
+      final session = DappleSession.adoptMerged(reply.address);
+      return await r.finishOwned(session, reply.outcome.report);
+    } finally {
+      r.handle._releaseNative();
+    }
   }
 
   static Future<({MergeOutcome outcome, int address})> _mergeStatic(String kind, List<String> paths, String options, int cellAddr,
@@ -263,8 +306,14 @@ class NativeMergeEngine implements MergeEngine {
 
   @override
   Future<Map<String, dynamic>?> detect(List<String> paths, MergeHandle handle,
-          {Map<String, dynamic> options = const {}}) =>
-      _detectStatic(paths, jsonEncode(options), handle.cell.address, handle.cancel.address);
+          {Map<String, dynamic> options = const {}}) async {
+    if (!handle._retainNative()) return null;
+    try {
+      return await _detectStatic(paths, jsonEncode(options), handle.cell.address, handle.cancel.address);
+    } finally {
+      handle._releaseNative();
+    }
+  }
 
   static Future<Map<String, dynamic>?> _detectStatic(List<String> paths, String options, int cellAddr, int cancelAddr) =>
       Isolate.run(() {

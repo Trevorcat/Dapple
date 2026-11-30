@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -488,9 +489,10 @@ int EngineSession::renderFull(FrameJob& job,const ParamSet& ps,const BakedLut& b
   if(plan.unsupported){out.error="same frame graph is unsupported by the CPU backend";return -1;}
   const int width=frame.width(),height=frame.height();
   std::vector<std::uint8_t> band;
-  auto* rgba=(!sink&&!job.outFloat)?static_cast<std::uint8_t*>(std::malloc(std::size_t(width)*height*4)):nullptr;
+  std::unique_ptr<std::uint8_t,decltype(&std::free)> rgba(
+      (!sink&&!job.outFloat)?static_cast<std::uint8_t*>(std::malloc(std::size_t(width)*height*4)):nullptr,&std::free);
   if(!sink&&!job.outFloat&&!rgba){out.error="out of memory";return -1;}
-  ExecEnv env{frame,graph_,cache,CancelToken{&latest_,ticket},rgba,4,job.outFloat};
+  ExecEnv env{frame,graph_,cache,CancelToken{&latest_,ticket},rgba.get(),4,job.outFloat};
   if(sink){
     const int rows=plan.grid.nx*plan.grid.ny==1?height:std::min(height,plan.grid.tile);
     band.resize(std::size_t(width)*rows*4);env.out=band.data();
@@ -538,8 +540,9 @@ int EngineSession::renderFull(FrameJob& job,const ParamSet& ps,const BakedLut& b
   ExecStats stats;const auto result=CpuExecutor::run(plan,env,&stats);session::addStats(stats_,stats);
   if(job.executionStats)*job.executionStats=stats;
   if(job.sourceWindow){frame.setSourceWindow(nullptr,0,0);frame.setSourceProvider(nullptr);}
-  if(result!=Status::Ok){if(result==Status::Cancelled){++stats_.cancelled;totals().cancelled.fetch_add(1,std::memory_order_relaxed);}std::free(rgba);out.error=result==Status::Cancelled?"cancelled":result==Status::OutOfMemory?"out of memory":"CPU backend could not execute the frame graph";return -1;}
-  out.rgba=rgba;out.w=width;out.h=height;out.executor="cpu";out.floatOut=job.outFloat!=nullptr;out.sinkOutput=sink;
+  if(result!=Status::Ok){if(result==Status::Cancelled){++stats_.cancelled;totals().cancelled.fetch_add(1,std::memory_order_relaxed);}out.error=result==Status::Cancelled?"cancelled":result==Status::OutOfMemory?"out of memory":"CPU backend could not execute the frame graph";return -1;}
+  out.w=width;out.h=height;out.executor="cpu";out.floatOut=job.outFloat!=nullptr;out.sinkOutput=sink;
+  out.rgba=rgba.release();
   return 0;
 }
 
@@ -575,15 +578,16 @@ bool EngineSession::renderExact(const EditParams& params,const engine::point::Pa
   }
   FrameResult result;
   if(!renderFrame(job,result)){if(err)*err=result.error;return false;}
+  std::unique_ptr<std::uint8_t,decltype(&std::free)> pixels(result.rgba,&std::free);
   if(!opt.outFloat&&!opt.rows){
     out.width=result.w;out.height=result.h;out.data.resize(std::size_t(result.w)*result.h*3);
     for(std::size_t i=0;i<std::size_t(result.w)*result.h;++i)std::copy_n(result.rgba+i*4,3,out.data.data()+i*3);
   }
-  std::free(result.rgba);
   return true;
 }
 
 bool EngineSession::renderFrame(FrameJob& job, FrameResult& out) {
+  out.rgba = nullptr;  // Only this invocation's output is owned below; the caller frees earlier frames.
   const auto t0 = Clock::now();
   if (!job.tableGuide && !job.hostWorking) {
     out.error="frame requires an explicit table input";
@@ -719,7 +723,16 @@ bool EngineSession::renderFrame(FrameJob& job, FrameResult& out) {
   // ---- the frame: GPU executor where it supports the plan, else the CpuExecutor on the same graph ---------------------------------
   const auto tExec = Clock::now();
   if(job.onOutputSize)job.onOutputSize(draft.point.geo.outW,draft.point.geo.outH);
-  const int r = renderFull(job, ps, *bake, draft, out);
+  int r = 0;
+  try {
+    r = renderFull(job, ps, *bake, draft, out);
+  } catch (...) {
+    std::free(out.rgba);
+    out.rgba = nullptr;
+    throw;
+  }
+  const auto freePixels = [&out](std::uint8_t* pixels) { std::free(pixels); out.rgba = nullptr; };
+  std::unique_ptr<std::uint8_t,decltype(freePixels)> pixels(out.rgba,freePixels);
   out.cpu.execMs = msSince(tExec);
   out.cpu.matchMs = job.matchMs;
   out.cpu.rendererMs = job.rendererMs;
@@ -747,6 +760,7 @@ bool EngineSession::renderFrame(FrameJob& job, FrameResult& out) {
     case FrameResult::Bake::LatticeReuse: ++stats_.latticeReuse; totals().latticeReuse.fetch_add(1, std::memory_order_relaxed); break;
     case FrameResult::Bake::LatticeBake: ++stats_.latticeBake; totals().latticeBake.fetch_add(1, std::memory_order_relaxed); break;
   }
+  pixels.release();
   return true;
 }
 
