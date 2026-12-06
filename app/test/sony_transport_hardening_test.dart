@@ -8,6 +8,69 @@ import 'package:dapple/services/sony/sony_liveview.dart';
 import 'package:dapple/services/local_ftp_backend.dart';
 
 void main() {
+  test(
+    'concurrent same-name FTP uploads preserve every completed photo',
+    () async {
+      final root = await Directory.systemTemp.createTemp('sony-duplicates');
+      final ftp = LocalFtpBackend(root: root);
+      await ftp.start(port: 0, user: 'u', pass: 'p');
+      final port = (await ftp.status()).port;
+      final ready = Completer<void>();
+      var arrivals = 0;
+      Future<void> upload(int value) async {
+        final control = await Socket.connect('127.0.0.1', port);
+        final replies = StreamIterator(
+          control
+              .cast<List<int>>()
+              .transform(utf8.decoder)
+              .transform(const LineSplitter()),
+        );
+        Future<String> next() async {
+          await replies.moveNext();
+          return replies.current;
+        }
+
+        Future<String> command(String text) async {
+          control.write('$text\r\n');
+          return next();
+        }
+
+        try {
+          await next();
+          await command('USER u');
+          await command('PASS p');
+          final epsv = await command('EPSV');
+          final data = await Socket.connect(
+            '127.0.0.1',
+            int.parse(RegExp(r'\|\|\|(\d+)\|').firstMatch(epsv)!.group(1)!),
+          );
+          await command('STOR DSC.JPG');
+          if (++arrivals == 4) ready.complete();
+          await ready.future;
+          data.add(List.filled(10000, value));
+          await data.flush();
+          await data.close();
+          expect(await next(), startsWith('226'));
+        } finally {
+          control.destroy();
+          await replies.cancel();
+        }
+      }
+
+      try {
+        await Future.wait(List.generate(4, upload));
+        final files = await ftp.listInbox();
+        expect(files.length, 4);
+        final contents = await Future.wait(
+          files.map((f) => File(f.path!).readAsBytes()),
+        );
+        expect(contents.map((b) => b.first).toSet(), {0, 1, 2, 3});
+      } finally {
+        await ftp.stop();
+        await root.delete(recursive: true);
+      }
+    },
+  );
   test('unicast SSDP all-search validates camera DD before choosing a candidate', () async {
     final camera = await LoopbackCamera.open();
     final udp = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);

@@ -25,6 +25,30 @@ class LocalFtpBackend implements FtpBackend {
   ServerSocket? _server;
   String _user = '', _pass = '';
   Future<void> _lifecycle = Future<void>.value();
+  Future<void> _publishBarrier = Future<void>.value();
+  Future<File> _publish(
+    _Client client,
+    File partial,
+    String name,
+    String token,
+  ) {
+    final result = _publishBarrier.then((_) async {
+      if (client._closed) throw StateError('Receiver stopped');
+      var target = p.join(root.path, name);
+      var index = 0;
+      while (await File(target).exists()) {
+        target = p.join(
+          root.path,
+          '${p.basenameWithoutExtension(name)}_${token}_${index++}${p.extension(name)}',
+        );
+      }
+      if (client._closed) throw StateError('Receiver stopped');
+      return partial.rename(target);
+    });
+    _publishBarrier = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
   Future<void> _serialize(Future<void> Function() action) {
     final next = _lifecycle.then((_) => action());
     _lifecycle = next.then<void>((_) {}, onError: (Object _) {});
@@ -296,14 +320,8 @@ class _Client {
             await output.close();
           }
           if (_closed) throw StateError('Receiver stopped');
-          var target = p.join(owner.root.path, arg);
-          if (await File(target).exists()) {
-            target = p.join(
-              owner.root.path,
-              '${p.basenameWithoutExtension(arg)}_$token${p.extension(arg)}',
-            );
-          }
-          final complete = await _partial!.rename(target);
+          final complete = await owner._publish(this, _partial!, arg, token);
+          final target = complete.path;
           _partial = null;
           final stat = await complete.stat();
           owner._emit(
