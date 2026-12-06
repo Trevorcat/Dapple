@@ -37,3 +37,8 @@ __pycache__/
 # Android release signing (keystore + passwords): never commit
 /app/android/key.properties
 /app/android/build/
+
+# local REA skill and Sony Creators' App reverse-engineering materials
+/.agents/skills/reverse-engineer-anything/
+/tools/rea/
+/tools/creators-app/

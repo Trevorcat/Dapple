@@ -27,3 +27,14 @@
 - [x] Document exact physical α7R V Android/iPhone pairing/FTP/live-view test steps and unresolved behavior. Keep reverse-engineering material ignored. Integrate branch into the user workspace only after checks.
 
 Physical acceptance is still open: fresh-phone pairing, authenticated photo upload/import, and real live-view frames. Post-fix CC0B reconnect, user-approved slot9 configuration, actual hotspot join and FTP login have passed on Android. See docs/testing/sony-alpha7rv.md; a successful build or fake peer is not physical acceptance.
+
+## Chunk 4: Physical-debugging corrections and camera AP direct viewfinder
+
+- [x] Verify real ARW import and focus-bracket grouping (33/50 shown); separate that acceptance from incomplete camera batch counting the user chose to stop.
+- [x] Diagnose repeated random phone AP creation and camera AP registry limit; use fixed encrypted identity on public Android 36.1 APIs, detect ROM overrides and stop retrying unsupported builds.
+- [x] Add Android CAMERA_AP network requests with lease ownership, route restore and cancellation; validate native tests.
+- [x] Match built-in and advertised Sony control descriptors; add a failing parser case before correction. Real 11744-byte dataset still needs capture/verification.
+- [x] Complete shared BLE CAMERA_AP launch/read/cancel and page/state integration, including FTP mutual exclusion and actionable safe errors.
+- [ ] Add matching iOS temporary Wi-Fi join and entitlements; verify compile/tests on Mac when available (host remains unresolved; user permitted deferral).
+- [x] Run updated focused regressions/analyze/native checks and build Android package without requiring camera standby: 240 Dart tests, 126 Android native tests, 21 analyze targets; default GPU/AI APK and signature verification passed.
+- [ ] Conduct one bounded physical session after owner is ready: join camera AP, capture actual property failure if any, decode the real first frame, then stop/reopen. No live-view acceptance without a decoded frame.
