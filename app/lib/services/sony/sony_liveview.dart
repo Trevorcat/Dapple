@@ -1,0 +1,659 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
+
+class SonyPtpPacket {
+  SonyPtpPacket(this.type, this.payload);
+  final int type;
+  final Uint8List payload;
+  Uint8List encode() {
+    final b = ByteData(8)
+      ..setUint32(0, 8 + payload.length, Endian.little)
+      ..setUint32(4, type, Endian.little);
+    return Uint8List.fromList([...b.buffer.asUint8List(), ...payload]);
+  }
+}
+
+/// Bounded reader with close propagation, independent of socket fragmentation.
+class SonyByteReader {
+  SonyByteReader(
+    Stream<List<int>> stream, {
+    this.timeout = const Duration(seconds: 10),
+    this.maxBytes = 8 * 1024 * 1024,
+  }) {
+    _sub = stream.listen(
+      (b) {
+        if (_buffer.length + b.length > maxBytes) {
+          _error = const FormatException('Receive buffer limit');
+          unawaited(_sub.cancel());
+        } else {
+          _buffer.addAll(b);
+        }
+        _wake();
+      },
+      onError: (Object e) {
+        _error = e;
+        _wake();
+      },
+      onDone: () {
+        _ended = true;
+        _wake();
+        if (!closed.isCompleted) closed.complete();
+      },
+    );
+  }
+  final Duration timeout;
+  final int maxBytes;
+  late final StreamSubscription<List<int>> _sub;
+  final List<int> _buffer = [];
+  Completer<void>? _waiting;
+  bool _ended = false;
+  Object? _error;
+  final closed = Completer<void>();
+  void _wake() {
+    final w = _waiting;
+    _waiting = null;
+    if (w != null && !w.isCompleted) w.complete();
+  }
+
+  Future<Uint8List?> read(int n, {bool cleanEof = false}) async {
+    if (n < 0 || n > maxBytes) {
+      throw const FormatException('Invalid read length');
+    }
+    final end = DateTime.now().add(timeout);
+    while (_buffer.length < n) {
+      if (_error != null) throw _error!;
+      if (_ended) {
+        if (cleanEof && _buffer.isEmpty) return null;
+        throw const FormatException('Truncated stream');
+      }
+      final remaining = end.difference(DateTime.now());
+      if (remaining <= Duration.zero) {
+        throw TimeoutException('Camera read timed out');
+      }
+      _waiting = Completer<void>();
+      await _waiting!.future.timeout(remaining);
+    }
+    final b = Uint8List.fromList(_buffer.sublist(0, n));
+    _buffer.removeRange(0, n);
+    return b;
+  }
+
+  Future<SonyPtpPacket> packet() async {
+    final h = ByteData.sublistView((await read(8))!);
+    final n = h.getUint32(0, Endian.little);
+    if (n < 8 || n > maxBytes) {
+      throw const FormatException('Invalid PTP/IP packet size');
+    }
+    return SonyPtpPacket(h.getUint32(4, Endian.little), (await read(n - 8))!);
+  }
+
+  Future<void> close() async {
+    _ended = true;
+    _wake();
+    await _sub.cancel();
+    if (!closed.isCompleted) closed.complete();
+  }
+}
+
+class SonyPtpSession {
+  SonyPtpSession({this.timeout = const Duration(seconds: 10)});
+  final Duration timeout;
+  Socket? _command, _event;
+  SonyByteReader? _reader, _eventReader;
+  int _tx = 0;
+  bool _closing = false;
+  final _closed = StreamController<void>.broadcast();
+  Stream<void> get disconnected => _closed.stream;
+  Future<void> connect(String host, {int port = 15740}) async {
+    try {
+      _closing = false;
+      final command = await Socket.connect(host, port, timeout: timeout);
+      if (_closing) {
+        command.destroy();
+        throw StateError('Live view cancelled');
+      }
+      _command = command;
+      _reader = SonyByteReader(_command!, timeout: timeout);
+      final random = Random.secure();
+      final name = [
+        for (final c in 'Dapple'.codeUnits) ...[c, 0],
+        0,
+        0,
+      ];
+      _command!.add(
+        SonyPtpPacket(
+          1,
+          Uint8List.fromList([
+            ...List.generate(16, (_) => random.nextInt(256)),
+            ...name,
+            0,
+            0,
+            1,
+            0,
+          ]),
+        ).encode(),
+      );
+      final ack = await _reader!.packet();
+      if (ack.type != 2 || ack.payload.length < 24) {
+        throw const FormatException('PTP command initialization rejected');
+      }
+      final connection = ack.payload.sublist(0, 4);
+      final event = await Socket.connect(host, port, timeout: timeout);
+      if (_closing) {
+        event.destroy();
+        throw StateError('Live view cancelled');
+      }
+      _event = event;
+      _eventReader = SonyByteReader(_event!, timeout: timeout);
+      _event!.add(SonyPtpPacket(3, Uint8List.fromList(connection)).encode());
+      if ((await _eventReader!.packet()).type != 4) {
+        throw const FormatException('PTP event initialization rejected');
+      }
+      unawaited(_events());
+      final info = await operation(0x1001, []);
+      final supported = _operations(info);
+      await operation(
+        supported.contains(0x9210) ? 0x9210 : 0x1002,
+        supported.contains(0x9210) ? [1, 0] : [1],
+      );
+      await operation(0x9201, [1, 0, 0]);
+      await operation(0x9201, [2, 0, 0]);
+      final ext = await operation(0x9202, [300]);
+      if (ext.isEmpty) {
+        throw const FormatException('Missing Sony extended device information');
+      }
+      validateExtendedInfo(ext);
+      await operation(0x9201, [3, 0, 0]);
+      unawaited(
+        _reader!.closed.future.then((_) {
+          if (!_closing) unawaited(close());
+        }),
+      );
+    } catch (_) {
+      await close();
+      rethrow;
+    }
+  }
+
+  Set<int> _operations(Uint8List info) {
+    if (info.length < 11) {
+      throw const FormatException('Missing PTP device information');
+    }
+    final data = ByteData.sublistView(info);
+    final off = 8 + 1 + info[8] * 2 + 2;
+    if (off + 4 > info.length) {
+      throw const FormatException('Truncated PTP device information');
+    }
+    final count = data.getUint32(off, Endian.little);
+    if (count > 4096 || off + 4 + count * 2 > info.length) {
+      throw const FormatException('Invalid supported operations');
+    }
+    return {
+      for (var i = 0; i < count; i++)
+        data.getUint16(off + 4 + i * 2, Endian.little),
+    };
+  }
+
+  static Set<int> validateExtendedInfo(Uint8List bytes) {
+    if (bytes.length < 10) {
+      throw const FormatException('Truncated Sony extended information');
+    }
+    final d = ByteData.sublistView(bytes);
+    final count = d.getUint32(2, Endian.little);
+    if (count > 4096 || 6 + count * 2 + 4 > bytes.length) {
+      throw const FormatException('Invalid Sony property count');
+    }
+    final off = 6 + count * 2,
+        controls = d.getUint32(6 + count * 2, Endian.little);
+    if (controls > 4096 || off + 4 + controls * 2 != bytes.length) {
+      throw const FormatException('Invalid Sony control count');
+    }
+    return {
+      for (var i = 0; i < count; i++) d.getUint16(6 + i * 2, Endian.little),
+    };
+  }
+
+  Future<Uint8List> operation(int code, List<int> parameters) async {
+    final tx = ++_tx,
+        b = ByteData(10 + parameters.length * 4)
+          ..setUint32(0, 1, Endian.little)
+          ..setUint16(4, code, Endian.little)
+          ..setUint32(6, tx, Endian.little);
+    for (var i = 0; i < parameters.length; i++) {
+      b.setUint32(10 + i * 4, parameters[i], Endian.little);
+    }
+    _command!.add(SonyPtpPacket(6, b.buffer.asUint8List()).encode());
+    final output = BytesBuilder(copy: false);
+    int? expected;
+    final deadline = DateTime.now().add(timeout);
+    while (true) {
+      final remaining = deadline.difference(DateTime.now());
+      if (remaining <= Duration.zero) {
+        throw TimeoutException('PTP operation timed out');
+      }
+      final p = await _reader!.packet().timeout(remaining),
+          d = ByteData.sublistView(p.payload);
+      if (p.type == 7) {
+        if (p.payload.length < 6 ||
+            d.getUint32(2, Endian.little) != tx ||
+            d.getUint16(0, Endian.little) != 0x2001) {
+          throw StateError(
+            'Camera rejected PTP operation 0x${code.toRadixString(16)}',
+          );
+        }
+        if (expected != null && output.length != expected) {
+          throw const FormatException('Incomplete PTP data');
+        }
+        return output.takeBytes();
+      }
+      if (p.type != 9 && p.type != 10 && p.type != 12) {
+        throw const FormatException('Unexpected PTP packet');
+      }
+      if (p.payload.length < 4 || d.getUint32(0, Endian.little) != tx) {
+        throw const FormatException('PTP transaction mismatch');
+      }
+      if (p.type == 9) {
+        if (p.payload.length != 12 || expected != null) {
+          throw const FormatException('Invalid PTP data start');
+        }
+        expected = d.getUint64(4, Endian.little);
+        if (expected > 8 * 1024 * 1024) {
+          throw const FormatException('PTP data limit');
+        }
+      } else {
+        if (expected == null ||
+            output.length + p.payload.length - 4 > expected) {
+          throw const FormatException('Invalid PTP data size');
+        }
+        output.add(p.payload.sublist(4));
+      }
+    }
+  }
+
+  Future<void> _events() async {
+    try {
+      while (!_closing) {
+        SonyPtpPacket p;
+        try {
+          p = await _eventReader!.packet();
+        } on TimeoutException {
+          _event!.add(SonyPtpPacket(13, Uint8List(0)).encode());
+          p = await _eventReader!.packet();
+          if (p.type != 14) {
+            throw const FormatException('Camera keepalive failed');
+          }
+        }
+        if (p.type == 13) {
+          _event!.add(SonyPtpPacket(14, Uint8List(0)).encode());
+        } else if (p.type != 8 && p.type != 14) {
+          throw const FormatException('Invalid PTP event');
+        }
+      }
+    } catch (_) {
+      if (!_closing) await close();
+    }
+  }
+
+  Future<void> close() async {
+    if (_closing) return;
+    _closing = true;
+    _command?.destroy();
+    _event?.destroy();
+    await _reader?.close();
+    await _eventReader?.close();
+    _closed.add(null);
+  }
+}
+
+class SonyDescription {
+  SonyDescription({required this.liveView, required this.did});
+  final Uri liveView;
+  final Uri? did;
+  static void validateDid(String xml, {bool secure = false}) {
+    if (!secure && tag(xml, 'X_SSH_Support') == 'Enable') {
+      throw UnsupportedError(
+        'Camera advertises Sony SSH transport. Secure Wi-Fi session authentication is not implemented for this firmware.',
+      );
+    }
+    if (!secure && tag(xml, 'X_PTP_PairingNecessity') == 'Necessary') {
+      throw UnsupportedError(
+        'Camera requires Wi-Fi PTP pairing. This authentication protocol is not implemented for this firmware.',
+      );
+    }
+    if (tag(xml, 'X_PTP_RemoteControlSupport') == 'Disable') {
+      throw UnsupportedError('Camera reports wireless remote control disabled');
+    }
+  }
+
+  static Uri localUrl(Uri base, String value) {
+    final u = base.resolve(value.trim()),
+        ip = InternetAddress.tryParse(base.host);
+    if (ip == null ||
+        ip.type != InternetAddressType.IPv4 ||
+        !(ip.isLoopback ||
+            ip.rawAddress[0] == 10 ||
+            (ip.rawAddress[0] == 192 && ip.rawAddress[1] == 168) ||
+            (ip.rawAddress[0] == 172 &&
+                ip.rawAddress[1] >= 16 &&
+                ip.rawAddress[1] <= 31)) ||
+        u.host != base.host ||
+        u.scheme != 'http' ||
+        u.userInfo.isNotEmpty ||
+        u.hasFragment) {
+      throw const FormatException(
+        'Camera URL must target the same local IPv4 device',
+      );
+    }
+    return u;
+  }
+
+  static String? tag(String xml, String name) {
+    final m = RegExp(
+      '<(?:[A-Za-z0-9_]+:)?$name(?:\\s[^>]*)?>([^<]*)</(?:[A-Za-z0-9_]+:)?$name\\s*>',
+    ).firstMatch(xml);
+    return m
+        ?.group(1)
+        ?.replaceAll('&amp;', '&')
+        .replaceAll('&lt;', '<')
+        .replaceAll('&gt;', '>');
+  }
+
+  static SonyDescription parse(Uri base, String xml) {
+    final live = tag(xml, 'X_ScalarWebAPI_LiveView_URL');
+    if (live == null) {
+      throw const FormatException('Camera does not advertise a live-view URL');
+    }
+    String? did;
+    for (final service in RegExp(
+      r'<(?:[A-Za-z0-9_]+:)?service(?:\s[^>]*)?>([\s\S]*?)</(?:[A-Za-z0-9_]+:)?service\s*>',
+    ).allMatches(xml)) {
+      final body = service.group(1)!;
+      if (tag(body, 'serviceType') ==
+          'urn:schemas-sony-com:service:DigitalImaging:1') {
+        did = tag(body, 'SCPDURL');
+        break;
+      }
+    }
+    if (did == null) {
+      throw const FormatException(
+        'Camera does not advertise a DigitalImaging description',
+      );
+    }
+    return SonyDescription(
+      liveView: localUrl(base, live),
+      did: localUrl(base, did),
+    );
+  }
+}
+
+class SonyFrameStream {
+  SonyFrameStream({this.timeout = const Duration(seconds: 10)});
+  final Duration timeout;
+  HttpClient? _client;
+  SonyByteReader? _reader;
+  static int frameLength(Uint8List header) {
+    final d = ByteData.sublistView(header);
+    final image = d.getUint32(0, Endian.little),
+        size = d.getUint32(4, Endian.little),
+        focus = d.getUint32(8, Endian.little),
+        focusSize = d.getUint32(12, Endian.little);
+    if (image < 16 ||
+        size == 0 ||
+        size > 8 * 1024 * 1024 ||
+        image + size > 8 * 1024 * 1024 ||
+        focusSize > 1024 * 1024 ||
+        (focusSize > 0 &&
+            (focus < 16 ||
+                focus + focusSize > 8 * 1024 * 1024 ||
+                (focus < image + size && image < focus + focusSize)))) {
+      throw const FormatException('Invalid live-view frame offsets');
+    }
+    return max(image + size, focusSize == 0 ? 0 : focus + focusSize);
+  }
+
+  Stream<Uint8List> read(Uri url) async* {
+    SonyDescription.localUrl(url, url.toString());
+    _client = HttpClient()..connectionTimeout = timeout;
+    try {
+      final request = await _client!.getUrl(url).timeout(timeout);
+      request.followRedirects = false;
+      final response = await request.close().timeout(timeout);
+      if (response.statusCode != 200) {
+        throw HttpException('Live-view HTTP ${response.statusCode}');
+      }
+      _reader = SonyByteReader(
+        response,
+        timeout: timeout,
+        maxBytes: 16 * 1024 * 1024,
+      );
+      while (true) {
+        final header = await _reader!.read(16, cleanEof: true);
+        if (header == null) return;
+        final length = frameLength(header);
+        final rest = (await _reader!.read(length - 16))!;
+        final d = ByteData.sublistView(header),
+            offset = d.getUint32(0, Endian.little) - 16,
+            size = d.getUint32(4, Endian.little);
+        yield Uint8List.fromList(rest.sublist(offset, offset + size));
+      }
+    } finally {
+      await close();
+    }
+  }
+
+  Future<void> close() async {
+    _client?.close(force: true);
+    await _reader?.close();
+  }
+}
+
+class SonyTransportRoute {
+  SonyTransportRoute({
+    required this.host,
+    required this.ptpPort,
+    required this.forwardedPorts,
+    required this.close,
+  });
+  final String host;
+  final int ptpPort;
+  final Map<int, int> forwardedPorts;
+  final Future<void> Function() close;
+  Uri mapUrl(Uri cameraUrl) {
+    final port = forwardedPorts[cameraUrl.port];
+    final ip = InternetAddress.tryParse(host);
+    if (ip == null ||
+        !ip.isLoopback ||
+        port == null ||
+        port < 1 ||
+        port > 65535) {
+      throw UnsupportedError(
+        'Secure route does not forward the advertised camera port',
+      );
+    }
+    return cameraUrl.replace(host: host, port: port);
+  }
+}
+
+class SonyLiveView {
+  SonyLiveView({
+    this.timeout = const Duration(seconds: 10),
+    this.secureTransport,
+  });
+  final Duration timeout;
+  final Future<SonyTransportRoute> Function(String cameraHost)? secureTransport;
+  SonyTransportRoute? _route;
+  SonyPtpSession? _session;
+  SonyFrameStream? _stream;
+  StreamSubscription<void>? _sessionClosed;
+  StreamSubscription<Uint8List>? _framesSub;
+  HttpClient? _discovery;
+  int _generation = 0;
+  final _frames = StreamController<Uint8List>.broadcast();
+  Stream<Uint8List> get frames => _frames.stream;
+  Future<void> start(Uri descriptionUrl) async {
+    await stop();
+    final generation = _generation;
+    void checkCancelled() {
+      if (generation != _generation) {
+        throw StateError('Live view cancelled');
+      }
+    }
+
+    SonyDescription.localUrl(descriptionUrl, descriptionUrl.toString());
+    try {
+      _discovery = HttpClient()..connectionTimeout = timeout;
+      Future<String> fetch(Uri url) async {
+        final r = await _discovery!.getUrl(url).timeout(timeout);
+        r.followRedirects = false;
+        final response = await r.close().timeout(timeout);
+        if (response.statusCode != 200) {
+          throw HttpException('Camera description unavailable');
+        }
+        final bytes = BytesBuilder();
+        await for (final b in response.timeout(timeout)) {
+          if (bytes.length + b.length > 1024 * 1024) {
+            throw const FormatException('Description too large');
+          }
+          bytes.add(b);
+        }
+        return utf8.decode(bytes.takeBytes());
+      }
+
+      final description = SonyDescription.parse(
+        descriptionUrl,
+        await fetch(descriptionUrl),
+      );
+      checkCancelled();
+      if (description.did != null) {
+        final did = await fetch(description.did!);
+        checkCancelled();
+        if (SonyDescription.tag(did, 'X_SSH_Support') == 'Enable' &&
+            secureTransport != null) {
+          final route = await secureTransport!(descriptionUrl.host)
+              .then((route) async {
+                if (generation != _generation) {
+                  await route.close();
+                  throw StateError('Live view cancelled');
+                }
+                return route;
+              })
+              .timeout(timeout);
+          if (generation != _generation) {
+            await route.close();
+            checkCancelled();
+          }
+          _route = route;
+        }
+        SonyDescription.validateDid(did, secure: _route != null);
+      }
+      checkCancelled();
+      _session = SonyPtpSession(timeout: timeout);
+      await _session!.connect(
+        _route?.host ?? descriptionUrl.host,
+        port: _route?.ptpPort ?? 15740,
+      );
+      checkCancelled();
+      _sessionClosed = _session!.disconnected.listen((_) {
+        _frames.addError(StateError('Camera control session closed'));
+        unawaited(stop());
+      });
+      _stream = SonyFrameStream(timeout: timeout);
+      _framesSub = _stream!
+          .read(_route?.mapUrl(description.liveView) ?? description.liveView)
+          .listen(
+            _frames.add,
+            onError: (Object e) {
+              _frames.addError(e);
+              unawaited(stop());
+            },
+            onDone: () {
+              unawaited(stop());
+            },
+          );
+    } catch (_) {
+      await stop();
+      rethrow;
+    } finally {
+      _discovery?.close(force: true);
+      _discovery = null;
+    }
+  }
+
+  Future<void> stop() async {
+    _generation++;
+    final sessionClosed = _sessionClosed,
+        stream = _stream,
+        framesSub = _framesSub,
+        session = _session,
+        route = _route,
+        discovery = _discovery;
+    _sessionClosed = null;
+    _stream = null;
+    _framesSub = null;
+    _session = null;
+    _route = null;
+    _discovery = null;
+    discovery?.close(force: true);
+    await sessionClosed?.cancel();
+    await stream?.close();
+    await framesSub?.cancel();
+    await session?.close();
+    await route?.close();
+  }
+
+  Future<void> dispose() async {
+    await stop();
+    await _frames.close();
+  }
+}
+
+class SonyDiscovery {
+  SonyDiscovery({this.timeout = const Duration(seconds: 5)});
+  final Duration timeout;
+  Future<Uri> find({String? cameraHost}) async {
+    if (cameraHost != null) {
+      SonyDescription.localUrl(Uri.parse('http://$cameraHost/'), '');
+    }
+    final socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+    final found = Completer<Uri>();
+    final sub = socket.listen((event) {
+      if (event != RawSocketEvent.read) return;
+      final d = socket.receive();
+      if (d == null) return;
+      if (cameraHost != null && d.address.address != cameraHost) return;
+      try {
+        final text = utf8.decode(d.data);
+        final m = RegExp(
+          r'^location:\s*(\S+)\s*$',
+          caseSensitive: false,
+          multiLine: true,
+        ).firstMatch(text);
+        if (m == null) return;
+        final uri = Uri.parse(m.group(1)!);
+        SonyDescription.localUrl(
+          Uri.parse('http://${d.address.address}/'),
+          uri.toString(),
+        );
+        if (!found.isCompleted) found.complete(uri);
+      } catch (_) {}
+    });
+    try {
+      final host = cameraHost ?? '239.255.255.250';
+      final message =
+          'M-SEARCH * HTTP/1.1\r\nHOST: $host:1900\r\nMAN: "ssdp:discover"\r\nMX: 2\r\nST: urn:schemas-sony-com:service:DigitalImaging:1\r\n\r\n';
+      socket.send(utf8.encode(message), InternetAddress(host), 1900);
+      return await found.future.timeout(
+        timeout,
+        onTimeout: () => throw TimeoutException(
+          'Camera discovery timed out; enter the camera description URL or check the shared Wi-Fi network',
+        ),
+      );
+    } finally {
+      await sub.cancel();
+      socket.close();
+    }
+  }
+}

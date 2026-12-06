@@ -1,0 +1,300 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
+
+import '../../platform/sony_camera.dart';
+import 'sony_protocol.dart';
+export '../../platform/sony_camera.dart';
+
+enum SonyPhase {
+  disconnected,
+  connecting,
+  pairing,
+  paired,
+  configuringAccessPoint,
+  accessPointApplied,
+  configuringFtp,
+  configured,
+  failed,
+}
+
+class SonyFtpSettings {
+  const SonyFtpSettings({
+    required this.slot,
+    required this.host,
+    required this.port,
+    required this.user,
+    required this.password,
+    this.name = 'Dapple',
+    this.autoTransfer = true,
+  });
+  final int slot, port;
+  final String host, user, password, name;
+  final bool autoTransfer;
+}
+
+class SonyController {
+  SonyController(this.platform, {this.timeout = const Duration(seconds: 30)}) {
+    _subscription = platform.events.listen(
+      _event,
+      onError: (Object e) {
+        _cancel('Bluetooth event error');
+      },
+    );
+  }
+  final SonyGatt platform;
+  final Duration timeout;
+  final _changes = StreamController<SonyPhase>.broadcast();
+  late final StreamSubscription<Map<dynamic, dynamic>> _subscription;
+  final Map<String, Completer<Uint8List>> _pending = {};
+  Stream<SonyPhase> get changes => _changes.stream;
+  SonyPhase phase = SonyPhase.disconnected;
+  String? error, peerDeviceModel;
+  bool get paired => _paired;
+  bool get supportsAutoTransfer => _chars.contains(SonyProtocol.uuid('cc2d'));
+  bool _paired = false, _busy = false;
+  int _generation = 0, _maxWrite = 20;
+  Set<String> _chars = {};
+  List<String> slots = [];
+  void _phase(SonyPhase p) {
+    phase = p;
+    _changes.add(p);
+  }
+
+  void _cancel(String reason) {
+    _generation++;
+    _paired = false;
+    for (final c in _pending.values) {
+      if (!c.isCompleted) c.completeError(StateError(reason));
+    }
+    _pending.clear();
+    error = reason;
+    _phase(SonyPhase.disconnected);
+  }
+
+  void _event(Map<dynamic, dynamic> e) {
+    if (e['type'] == 'disconnected') {
+      _cancel('Camera disconnected');
+      return;
+    }
+    if (e['type'] == 'notification') {
+      final c = _pending[(e['uuid'] as String).toLowerCase()];
+      final b = Uint8List.fromList((e['value'] as List).cast<int>());
+      if (c != null && !c.isCompleted) {
+        // Pairing state updates precede the terminal result.
+        if ((e['uuid'] as String).toLowerCase() == SonyProtocol.uuid('ee03') &&
+            b.length >= 4 &&
+            b[3] != 2) {
+          return;
+        }
+        c.complete(b);
+      }
+    }
+  }
+
+  Future<List<SonyDevice>> scan() => platform.scan().timeout(timeout);
+  void _require(Iterable<String> ids) {
+    for (final id in ids) {
+      if (!_chars.contains(SonyProtocol.uuid(id))) {
+        throw UnsupportedError(
+          'Camera lacks $id; this firmware/provisioning protocol is unsupported',
+        );
+      }
+    }
+  }
+
+  Future<T> _run<T>(Future<T> Function(int generation) body) async {
+    if (_busy) throw StateError('A camera operation is already running');
+    _busy = true;
+    final g = _generation;
+    error = null;
+    try {
+      return await body(g);
+    } catch (e) {
+      error = e is TimeoutException
+          ? 'Camera operation timed out'
+          : e.toString();
+      _phase(SonyPhase.failed);
+      rethrow;
+    } finally {
+      _busy = false;
+    }
+  }
+
+  Future<T> _step<T>(Future<T> action, int g) async {
+    if (g != _generation) throw StateError('Camera operation cancelled');
+    final r = await action.timeout(timeout);
+    if (g != _generation) throw StateError('Camera operation cancelled');
+    return r;
+  }
+
+  Future<void> _write(String id, Uint8List b, int g) async {
+    if (g != _generation) {
+      throw StateError('Camera operation cancelled');
+    }
+    if (b.length > _maxWrite) {
+      throw StateError(
+        'Camera BLE write limit $_maxWrite bytes; value requires ${b.length}. Reconnect with a larger MTU.',
+      );
+    }
+    await _step(platform.write(SonyProtocol.uuid(id), b), g);
+  }
+
+  Future<void> _result(
+    String id,
+    int g,
+    Future<void> Function() send,
+    void Function(Uint8List) check,
+  ) async {
+    final uuid = SonyProtocol.uuid(id), c = Completer<Uint8List>();
+    _pending[uuid] = c;
+    // Attach the error handler before native calls can disconnect.
+    final response = c.future.timeout(timeout);
+    unawaited(response.then<void>((_) {}, onError: (Object _) {}));
+    try {
+      await _step(platform.notify(uuid, true), g);
+      await send();
+      check(await _step(response, g));
+    } finally {
+      _pending.remove(uuid);
+      try {
+        await platform.notify(uuid, false).timeout(timeout);
+      } catch (_) {}
+    }
+  }
+
+  Future<void> connect(
+    SonyDevice device, {
+    bool previouslyPaired = false,
+  }) => _run((g) async {
+    _phase(SonyPhase.connecting);
+    _maxWrite = await _step(platform.connect(device.id), g);
+    _chars = (await _step(
+      platform.characteristics(),
+      g,
+    )).map((e) => e.toLowerCase()).toSet();
+    _require(['ee01', 'ee03', 'ee04', 'cc40']);
+    _phase(SonyPhase.pairing);
+    final info = await _step(platform.read(SonyProtocol.uuid('ee04')), g);
+    peerDeviceModel = SonyProtocol.cameraModel(info);
+    if (peerDeviceModel != 'ILCE-7RM5') {
+      throw UnsupportedError(
+        'This setup supports ILCE-7RM5; camera reported $peerDeviceModel',
+      );
+    }
+    if (!previouslyPaired) {
+      await _result(
+        'ee03',
+        g,
+        () async {
+          final handled = await _step(platform.beginPairing(), g);
+          if (!handled) {
+            await _write('ee01', Uint8List.fromList([6, 8, 1, 0, 0, 0, 0]), g);
+          }
+        },
+        (b) {
+          if (b.length < 8 ||
+              b[0] != 7 ||
+              b[1] != 0 ||
+              b[2] != 0 ||
+              b[3] != 2) {
+            throw const FormatException('Invalid pairing result');
+          }
+          if (ByteData.sublistView(b).getUint32(4) != 1) {
+            throw StateError('Camera pairing was rejected');
+          }
+        },
+      );
+    }
+    final list = await _step(platform.read(SonyProtocol.uuid('cc40')), g);
+    if (list.length < 3) throw const FormatException('Invalid FTP slot list');
+    slots = utf8.decode(list.sublist(3)).split('\n');
+    _paired = true;
+    _phase(SonyPhase.paired);
+  });
+  Future<void> configureAccessPoint({
+    required String ssid,
+    required String password,
+  }) => _run((g) async {
+    if (!_paired) throw StateError('Pair the camera first');
+    if (utf8.encode(ssid).isEmpty ||
+        utf8.encode(ssid).length > 32 ||
+        utf8.encode(password).length > 128) {
+      throw ArgumentError('Wi-Fi credentials exceed camera limits');
+    }
+    if ([
+      SonyProtocol.text(ssid),
+      SonyProtocol.text(password),
+    ].any((b) => b.length > _maxWrite)) {
+      throw StateError('Wi-Fi field exceeds negotiated BLE write limit');
+    }
+    _require(['cc71', 'cc72', 'cc73', 'cc74', 'cc75', 'cc76', 'cc77']);
+    _phase(SonyPhase.configuringAccessPoint);
+    await _result('cc71', g, () async {
+      await _write('cc72', Uint8List.fromList([3, 0, 0, 0]), g);
+      for (final e in {
+        'cc73': SonyProtocol.text(ssid),
+        'cc74': SonyProtocol.text(password),
+        'cc75': SonyProtocol.number(0),
+        'cc76': SonyProtocol.number(0),
+        'cc77': SonyProtocol.number(1),
+      }.entries) {
+        await _write(e.key, e.value, g);
+      }
+      await _write('cc72', Uint8List.fromList([3, 0, 0, 1]), g);
+    }, SonyProtocol.apResult);
+    _phase(SonyPhase.accessPointApplied);
+  });
+  Future<void> configureFtp(SonyFtpSettings s) => _run((g) async {
+    if (!_paired) throw StateError('Pair the camera first');
+    if (s.slot < 1 || s.slot > slots.length || s.slot > 255) {
+      throw ArgumentError('Select an existing FTP slot');
+    }
+    if (s.port < 1 || s.port > 65535) throw ArgumentError('Invalid FTP port');
+    final fields = {
+      'cc23': SonyProtocol.text(s.name),
+      'cc24': SonyProtocol.text(s.host),
+      'cc25': SonyProtocol.number(0),
+      'cc27': SonyProtocol.number(s.port),
+      'cc28': SonyProtocol.text(''),
+      'cc29': SonyProtocol.number(0),
+      'cc2a': SonyProtocol.number(0),
+      'cc2b': SonyProtocol.text(s.user),
+      'cc2c': SonyProtocol.text(s.password),
+    };
+    _require(['cc21', 'cc22', ...fields.keys]);
+    // Preflight the entire transaction before modifying camera state.
+    if (fields.values.any((b) => b.length > _maxWrite)) {
+      throw StateError('FTP field exceeds negotiated BLE write limit');
+    }
+    _phase(SonyPhase.configuringFtp);
+    await _result('cc21', g, () async {
+      await _write('cc22', Uint8List.fromList([4, 0, 0, s.slot, 0]), g);
+      if (_chars.contains(SonyProtocol.uuid('cc32'))) {
+        await _write('cc32', SonyProtocol.number(s.slot, width: 2), g);
+      }
+      if (supportsAutoTransfer) {
+        await _write('cc2d', SonyProtocol.number(s.autoTransfer ? 1 : 0), g);
+      }
+      for (final e in fields.entries) {
+        await _write(e.key, e.value, g);
+      }
+      if (_chars.contains(SonyProtocol.uuid('cc34'))) {
+        await _write('cc34', SonyProtocol.number(0), g);
+      }
+      await _write('cc22', Uint8List.fromList([4, 0, 0, 0, 1]), g);
+    }, SonyProtocol.ftpResult);
+    slots[s.slot - 1] = s.name;
+    _phase(SonyPhase.configured);
+  });
+  Future<void> disconnect() async {
+    _cancel('Disconnected');
+    await platform.disconnect().timeout(timeout);
+  }
+
+  Future<void> dispose() async {
+    await disconnect();
+    await _subscription.cancel();
+    await _changes.close();
+  }
+}

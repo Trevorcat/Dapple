@@ -1,0 +1,197 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:dapple/services/sony/sony_liveview.dart';
+
+void main() {
+  test('secure route only remaps announced forwarded ports', () {
+    final route = SonyTransportRoute(
+      host: '127.0.0.1',
+      ptpPort: 10001,
+      forwardedPorts: {8080: 10002},
+      close: () async {},
+    );
+    expect(
+      route.mapUrl(Uri.parse('http://192.168.1.2:8080/live?q=1')).toString(),
+      'http://127.0.0.1:10002/live?q=1',
+    );
+    expect(
+      () => route.mapUrl(Uri.parse('http://192.168.1.2:8000/live')),
+      throwsUnsupportedError,
+    );
+  });
+  test(
+    'reject truncated Sony capability dataset and required secure transports',
+    () {
+      expect(
+        () => SonyPtpSession.validateExtendedInfo(Uint8List.fromList([1])),
+        throwsFormatException,
+      );
+      expect(
+        () => SonyDescription.validateDid(
+          '<X_SSH_Support>Enable</X_SSH_Support>',
+        ),
+        throwsUnsupportedError,
+      );
+    },
+  );
+  test('closing pending fragmented read cancels immediately', () async {
+    final bus = StreamController<List<int>>();
+    final reader = SonyByteReader(bus.stream);
+    final pending = reader.read(16);
+    final check = expectLater(pending, throwsFormatException);
+    bus.add([1, 2]);
+    await reader.close();
+    await check;
+    await bus.close();
+  });
+  test('truncated frame errors rather than publishing partial image', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    server.listen((r) async {
+      final h = ByteData(16)
+        ..setUint32(0, 16, Endian.little)
+        ..setUint32(4, 9, Endian.little);
+      r.response.add([...h.buffer.asUint8List(), 1]);
+      await r.response.close();
+    });
+    await expectLater(
+      SonyFrameStream()
+          .read(Uri.parse('http://127.0.0.1:${server.port}/live'))
+          .toList(),
+      throwsFormatException,
+    );
+    await server.close(force: true);
+  });
+  test('fragmented HTTP frames obey little endian offsets', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final header = ByteData(16)
+      ..setUint32(0, 16, Endian.little)
+      ..setUint32(4, 3, Endian.little)
+      ..setUint32(8, 19, Endian.little)
+      ..setUint32(12, 0, Endian.little);
+    server.listen((r) async {
+      for (final b in [...header.buffer.asUint8List(), 1, 2, 3]) {
+        r.response.add([b]);
+        await r.response.flush();
+      }
+      await r.response.close();
+    });
+    final frames = await SonyFrameStream()
+        .read(Uri.parse('http://127.0.0.1:${server.port}/live'))
+        .toList();
+    expect(frames.single, [1, 2, 3]);
+    await server.close(force: true);
+  });
+  test('rejects malformed offsets and foreign advertised URLs', () async {
+    expect(
+      () => SonyDescription.localUrl(
+        Uri.parse('http://192.168.1.2/dd.xml'),
+        'http://example.com/live',
+      ),
+      throwsFormatException,
+    );
+    expect(
+      () => SonyFrameStream.frameLength(Uint8List(16)),
+      throwsFormatException,
+    );
+  });
+  test(
+    'PTP command/event init and Sony handshake use validated transaction IDs',
+    () async {
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final seen = <int>[];
+      int index = 0;
+      server.listen((s) {
+        final reader = SonyByteReader(s);
+        unawaited(() async {
+          try {
+            final init = await reader.packet();
+            if (index++ == 0) {
+              expect(init.type, 1);
+              s.add(
+                SonyPtpPacket(
+                  2,
+                  Uint8List.fromList([
+                    1,
+                    0,
+                    0,
+                    0,
+                    ...List.filled(16, 0),
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                  ]),
+                ).encode(),
+              );
+              while (true) {
+                final p = await reader.packet();
+                final b = ByteData.sublistView(p.payload);
+                final op = b.getUint16(4, Endian.little),
+                    tx = b.getUint32(6, Endian.little);
+                seen.add(op);
+                if (op == 0x1001 || op == 0x9202) {
+                  final payload = op == 0x1001
+                      ? [
+                          100,
+                          0,
+                          0,
+                          0,
+                          0,
+                          0,
+                          0,
+                          0,
+                          0,
+                          0,
+                          0,
+                          3,
+                          0,
+                          0,
+                          0,
+                          1,
+                          146,
+                          2,
+                          146,
+                          16,
+                          146,
+                        ]
+                      : [100, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                  final start = ByteData(12)
+                    ..setUint32(0, tx, Endian.little)
+                    ..setUint64(4, payload.length, Endian.little);
+                  s.add(SonyPtpPacket(9, start.buffer.asUint8List()).encode());
+                  final end = ByteData(4)..setUint32(0, tx, Endian.little);
+                  s.add(
+                    SonyPtpPacket(
+                      12,
+                      Uint8List.fromList([
+                        ...end.buffer.asUint8List(),
+                        ...payload,
+                      ]),
+                    ).encode(),
+                  );
+                }
+                final res = ByteData(6)
+                  ..setUint16(0, 0x2001, Endian.little)
+                  ..setUint32(2, tx, Endian.little);
+                s.add(SonyPtpPacket(7, res.buffer.asUint8List()).encode());
+              }
+            } else {
+              expect(init.type, 3);
+              s.add(SonyPtpPacket(4, Uint8List(0)).encode());
+            }
+          } catch (_) {}
+        }());
+      });
+      final session = SonyPtpSession();
+      await session.connect('127.0.0.1', port: server.port);
+      expect(seen, [0x1001, 0x9210, 0x9201, 0x9201, 0x9202, 0x9201]);
+      await session.close();
+      await server.close();
+    },
+  );
+}
