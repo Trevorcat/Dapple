@@ -122,6 +122,49 @@ class FakeGatt implements SonyGatt {
 }
 
 void main() {
+  for (final port in [21, 2121, 65535]) {
+    test(
+      'FTP port $port uses UTF8 text while numeric selectors keep digit bytes',
+      () async {
+        final f = FakeGatt();
+        final c = SonyController(f);
+        await c.connect(const SonyDevice('1', 'Sony'), previouslyPaired: true);
+        await c.configureFtp(
+          SonyFtpSettings(
+            slot: 2,
+            host: '192.168.1.2',
+            port: port,
+            user: 'u',
+            password: 'p',
+          ),
+        );
+        final payload = ascii.encode(port.toString());
+        expect(f.writeValues[f.writes.indexOf(SonyProtocol.uuid('cc27'))], [
+          0,
+          payload.length + 2,
+          0,
+          0,
+          ...payload,
+        ]);
+        expect(f.writeValues[f.writes.indexOf(SonyProtocol.uuid('cc32'))], [
+          0,
+          4,
+          0,
+          0,
+          0,
+          2,
+        ]);
+        expect(f.writeValues[f.writes.indexOf(SonyProtocol.uuid('cc2d'))], [
+          0,
+          3,
+          0,
+          0,
+          1,
+        ]);
+        await c.dispose();
+      },
+    );
+  }
   test('paired reconnect verifies CC0B without reading rejected EE04 or pairing again', () async {
     final f = FakeGatt()..rejectEe04 = true;
     final c = SonyController(f);

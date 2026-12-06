@@ -302,7 +302,8 @@ class SonyController {
       'cc23': SonyProtocol.text(s.name),
       'cc24': SonyProtocol.text(s.host),
       'cc25': SonyProtocol.number(0),
-      'cc27': SonyProtocol.number(s.port),
+      // The camera port uses the original String field, not a numeric selector.
+      'cc27': SonyProtocol.text(s.port.toString()),
       'cc28': SonyProtocol.text(''),
       'cc29': SonyProtocol.number(0),
       'cc2a': SonyProtocol.number(0),
