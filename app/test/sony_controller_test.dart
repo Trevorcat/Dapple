@@ -9,6 +9,11 @@ import 'package:dapple/services/sony/sony_protocol.dart';
 class FakeGatt implements SonyGatt {
   final bus = StreamController<Map<dynamic, dynamic>>.broadcast(sync: true);
   final writes = <String>[];
+  final reads = <String>[];
+  bool rejectEe04 = false;
+  bool includePairingCharacteristics = true;
+  String? connectionModel;
+  int pairingRequests = 0;
   bool respond = true;
   int limit = 155;
   bool connected = false;
@@ -30,9 +35,8 @@ class FakeGatt implements SonyGatt {
 
   @override
   Future<List<String>> characteristics() async => [
-    'ee01',
-    'ee03',
-    'ee04',
+    if (includePairingCharacteristics) ...['ee01', 'ee03', 'ee04'],
+    'cc0b',
     'cc40',
     'cc21',
     'cc22',
@@ -56,19 +60,29 @@ class FakeGatt implements SonyGatt {
     'cc77',
   ].map(SonyProtocol.uuid).toList();
   @override
-  Future<Uint8List> read(String uuid) async => Uint8List.fromList(
-    uuid == SonyProtocol.uuid('ee04')
-        ? [
-            20,
-            0,
-            0,
-            3,
-            ...ascii.encode('1.0'),
-            modelName.length,
-            ...ascii.encode(modelName),
-          ]
-        : [0, 0, 0, ...utf8.encode(slotText)],
-  );
+  Future<Uint8List> read(String uuid) async {
+    reads.add(uuid);
+    if (uuid == SonyProtocol.uuid('ee04') && rejectEe04) {
+      throw StateError('EE04 read status 157');
+    }
+    if (uuid == SonyProtocol.uuid('cc0b')) {
+      return Uint8List.fromList(ascii.encode(connectionModel ?? modelName));
+    }
+    return Uint8List.fromList(
+      uuid == SonyProtocol.uuid('ee04')
+          ? [
+              20,
+              0,
+              0,
+              3,
+              ...ascii.encode('1.0'),
+              modelName.length,
+              ...ascii.encode(modelName),
+            ]
+          : [0, 0, 0, ...utf8.encode(slotText)],
+    );
+  }
+
   @override
   Future<void> notify(String uuid, bool enabled) async {}
   @override
@@ -93,7 +107,11 @@ class FakeGatt implements SonyGatt {
   }
 
   @override
-  Future<bool> beginPairing() async => false;
+  Future<bool> beginPairing() async {
+    pairingRequests++;
+    return false;
+  }
+
   @override
   Future<void> disconnect() async {
     disconnects++;
@@ -104,6 +122,41 @@ class FakeGatt implements SonyGatt {
 }
 
 void main() {
+  test('paired reconnect verifies CC0B without reading rejected EE04 or pairing again', () async {
+    final f = FakeGatt()..rejectEe04 = true;
+    final c = SonyController(f);
+    await c.connect(const SonyDevice('1', 'Sony'), previouslyPaired: true);
+    expect(c.peerDeviceModel, 'ILCE-7RM5');
+    expect(c.paired, true);
+    expect(f.reads, [SonyProtocol.uuid('cc0b'), SonyProtocol.uuid('cc40')]);
+    expect(f.writes, isEmpty);
+    expect(f.pairingRequests, 0);
+    await c.dispose();
+  });
+  test(
+    'paired reconnect does not require pairing-only characteristics',
+    () async {
+      final f = FakeGatt()..includePairingCharacteristics = false;
+      final c = SonyController(f);
+      await c.connect(const SonyDevice('1', 'Sony'), previouslyPaired: true);
+      expect(c.paired, true);
+      expect(f.writes, isEmpty);
+      await c.dispose();
+    },
+  );
+  test('paired reconnect rejects mismatched CC0B model before reading slots or writing', () async {
+    final f = FakeGatt()..connectionModel = 'ILCE-1';
+    final c = SonyController(f);
+    await expectLater(
+      c.connect(const SonyDevice('1', 'ILCE-7RM5'), previouslyPaired: true),
+      throwsUnsupportedError,
+    );
+    expect(c.paired, false);
+    expect(f.reads, [SonyProtocol.uuid('cc0b')]);
+    expect(f.writes, isEmpty);
+    expect(f.disconnects, 1);
+    await c.dispose();
+  });
   test(
     'NUL slot is unavailable and later real slot keeps its physical number',
     () async {

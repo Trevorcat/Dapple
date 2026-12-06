@@ -210,10 +210,17 @@ class SonyController {
       platform.characteristics(),
       g,
     )).map((e) => e.toLowerCase()).toSet();
-    _require(['ee01', 'ee03', 'ee04', 'cc40']);
-    _phase(SonyPhase.pairing);
-    final info = await _step(platform.read(SonyProtocol.uuid('ee04')), g);
-    peerDeviceModel = SonyProtocol.cameraModel(info);
+    _require(
+      previouslyPaired ? ['cc0b', 'cc40'] : ['ee01', 'ee03', 'ee04', 'cc40'],
+    );
+    if (!previouslyPaired) _phase(SonyPhase.pairing);
+    final info = await _step(
+      platform.read(SonyProtocol.uuid(previouslyPaired ? 'cc0b' : 'ee04')),
+      g,
+    );
+    peerDeviceModel = previouslyPaired
+        ? ascii.decode(info)
+        : SonyProtocol.cameraModel(info);
     if (peerDeviceModel != 'ILCE-7RM5') {
       throw UnsupportedError(
         'This setup supports ILCE-7RM5; camera reported $peerDeviceModel',
