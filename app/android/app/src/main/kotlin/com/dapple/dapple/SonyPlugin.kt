@@ -50,6 +50,7 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
     private var scan: ScanCallback? = null
     private var permissionContinuation: (() -> Unit)? = null
     private var permissionResult: MethodChannel.Result? = null
+    private var cameraWifiPermissionResult: MethodChannel.Result? = null
     private var hotspot: WifiManager.LocalOnlyHotspotReservation? = null
     private var hotspotResult: MethodChannel.Result? = null
     private var hotspotGeneration = 0
@@ -57,6 +58,9 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
     private var fixedHotspotRejectedThisSession = false
     private var disposed = false
     private var bondReceiver: BroadcastReceiver? = null
+    private val cameraWifi = SonyCameraWifi(activity) { leaseId, reason ->
+        sink?.success(mapOf("type" to "networkLost", "leaseId" to leaseId, "reason" to reason))
+    }
 
     // Metadata only: never pass characteristic values, credentials, device IDs,
     // names, exception messages, or complete MethodCall arguments to this log.
@@ -81,6 +85,28 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
             when (call.method) {
                 "scan", "connect", "characteristics", "read", "write", "notify", "disconnect", "beginPairing" -> permissions(false, result) { ble(call, result) }
                 "createHotspot" -> permissions(true, result) { createHotspot(result) }
+                "joinCameraWifi" -> {
+                    if (cameraWifiPermissionResult != null) { result.error("busy", "Camera Wi-Fi permission request is pending", null); return }
+                    cameraWifiPermissionResult = result
+                    permissions(true, result) {
+                        cameraWifiPermissionResult = null
+                        when {
+                            FtpBus.running -> result.error("ftp_active", "Stop photo reception before joining the camera Wi-Fi", null)
+                            hotspot != null || hotspotResult != null -> result.error("hotspot_active", "Release the phone hotspot before joining the camera Wi-Fi", null)
+                            else -> cameraWifi.join(required(call, "ssid"), required(call, "password"), call.argument<String>("bssid"), result)
+                        }
+                    }
+                    if (permissionResult !== result) cameraWifiPermissionResult = null
+                }
+                "releaseCameraWifi" -> {
+                    val leaseId = call.argument<String>("leaseId")
+                    if (leaseId == null && cameraWifiPermissionResult != null && permissionResult === cameraWifiPermissionResult) {
+                        val cancelled = cameraWifiPermissionResult
+                        cameraWifiPermissionResult = null; permissionResult = null; permissionContinuation = null
+                        cancelled?.error("cancelled", "Camera Wi-Fi connection cancelled", null)
+                    }
+                    cameraWifi.release(leaseId); result.success(null)
+                }
                 "releaseHotspot" -> { releaseHotspot(); result.success(null) }
                 "networkAddresses" -> result.success(FtpBus.addresses())
                 "readSecret" -> result.success(readSecret(required(call, "key")))
@@ -93,6 +119,7 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
     }
 
     private fun methodFailure(result: MethodChannel.Result, code: String, message: String) {
+        if (cameraWifiPermissionResult === result) cameraWifiPermissionResult = null
         when {
             pending === result -> { fail(code, message); closeGatt("operation failed") }
             hotspotResult === result -> hotspotFailure(message)
@@ -119,6 +146,7 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
         if (requestCode != PERMISSION_REQUEST) return false
         val result = permissionResult
         val action = permissionContinuation
+        if (cameraWifiPermissionResult === result) cameraWifiPermissionResult = null
         permissionResult = null; permissionContinuation = null
         if (grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) {
             try { action?.invoke() } catch (_: SecurityException) { if (result != null) methodFailure(result, "permission", "Platform denied Bluetooth or Wi-Fi permission") }
@@ -338,6 +366,7 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
     } }
 
     private fun createHotspot(result: MethodChannel.Result) {
+        if (cameraWifi.active) { result.error("camera_wifi_active", "Release the camera Wi-Fi connection before creating a phone hotspot", null); return }
         hotspotInfo?.let { result.success(it); return }
         if (hotspotResult != null || hotspot != null) { result.error("busy", "Hotspot is starting", null); return }
         if (Build.VERSION.SDK_INT < 36 || Build.VERSION.SDK_INT_FULL < Build.VERSION_CODES_FULL.BAKLAVA_1) {
@@ -488,8 +517,10 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
         return String(cipher.doFinal(bytes.copyOfRange(12, bytes.size)), Charsets.UTF_8)
     }
     fun dispose() {
+        cameraWifi.dispose()
         disposed = true; stopScan(); closeGatt("disposed"); releaseHotspot()
         permissionResult?.error("cancelled", "Sony transport disposed", null); permissionResult = null; permissionContinuation = null
+        cameraWifiPermissionResult = null
         main.removeCallbacksAndMessages(null); sink = null
         channel.setMethodCallHandler(null); events.setStreamHandler(null)
     }
