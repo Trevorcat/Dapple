@@ -162,10 +162,25 @@ class ConnCard extends StatelessWidget {
     final paired = sony?.paired == true;
     final authenticated =
         sony?.ftpAuthenticated == true || app.ftpAuthenticated > 0;
+    final busy = sony?.busy == true;
+    final failed = sony?.error != null;
     final title = remembered ? sony!.selectedDevice!.name : '相机连接';
     final status = [
-      if (paired) '已配对' else if (remembered) '相机待连接' else '添加相机后可无线接收与取景',
-      if (authenticated) '照片接收已连接' else if (paired || app.ftpRunning) '待连接照片接收',
+      if (busy)
+        sony!.status
+      else if (failed)
+        '连接未完成，请打开连接设置重试'
+      else if (paired)
+        '已配对'
+      else if (remembered)
+        '相机待连接'
+      else
+        '添加相机后可无线接收与取景',
+      if (!busy && !failed)
+        if (authenticated)
+          '照片接收已连接'
+        else if (paired || app.ftpRunning)
+          '待连接照片接收',
       '取景未运行',
     ].join(' · ');
     return Container(
@@ -192,7 +207,13 @@ class ConnCard extends StatelessWidget {
                     Padding(
                       padding: const EdgeInsets.only(top: 6, right: Sp.m),
                       child: Dot(
-                        paired || authenticated ? c.okIcon : Fx.disconnected,
+                        busy
+                            ? c.accent
+                            : failed
+                            ? c.warn
+                            : paired || authenticated
+                            ? c.okIcon
+                            : Fx.disconnected,
                       ),
                     ),
                     Expanded(
@@ -242,7 +263,9 @@ class ConnCard extends StatelessWidget {
                         minimumSize: const Size(0, 48),
                         textStyle: T.body(c.accent),
                       ),
-                      onPressed: () => openCameraViewfinder(context, app),
+                      onPressed: busy
+                          ? null
+                          : () => openCameraViewfinder(context, app),
                       child: const Text('实时取景'),
                     ),
                   ],

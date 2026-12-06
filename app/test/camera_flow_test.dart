@@ -267,4 +267,48 @@ void main() {
     },
     variant: TargetPlatformVariant.only(TargetPlatform.android),
   );
+  testWidgets(
+    'busy camera card shows the real recovery phase and blocks a second viewfinder attempt',
+    (tester) async {
+      final (app, connection) = await create(tester, remembered: true);
+      connection.reportPaired = true;
+      connection.busy = true;
+      connection.camera.phase = SonyPhase.configuringAccessPoint;
+      await pump(tester, app);
+      expect(find.textContaining(connection.status), findsOneWidget);
+      expect(find.textContaining('已配对'), findsNothing);
+      expect(
+        tester
+            .widget<OutlinedButton>(
+              find.byKey(const ValueKey('camera-liveview')),
+            )
+            .onPressed,
+        isNull,
+      );
+      expect(
+        tester
+            .widget<FilledButton>(find.byKey(const ValueKey('camera-connect')))
+            .onPressed,
+        isNotNull,
+      );
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.android),
+  );
+  testWidgets(
+    'failed recovery with a paired camera and no owned hotspot says connection is incomplete',
+    (tester) async {
+      final (app, connection) = await create(tester, remembered: true);
+      connection.reportPaired = true;
+      connection.usePhoneHotspot = true;
+      connection.hotspotOwned = false;
+      connection.configured = true;
+      connection.error = '恢复连接超时';
+      await pump(tester, app);
+      expect(find.textContaining('连接未完成'), findsOneWidget);
+      expect(find.textContaining('已配对'), findsNothing);
+      expect(find.textContaining('取景未运行'), findsOneWidget);
+      expect(find.text('实时画面'), findsNothing);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.android),
+  );
 }
