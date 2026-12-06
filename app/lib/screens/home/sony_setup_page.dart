@@ -4,10 +4,20 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 
 import '../../state/sony_connection.dart';
-import 'sony_viewfinder_page.dart';
+import '../../state/app_state.dart';
+import '../../theme/tokens.dart';
+import '../../widgets/controls.dart';
+import '../../widgets/icons.dart';
+import 'wireless_import_sheet.dart';
 
 class SonySetupPage extends StatefulWidget {
-  const SonySetupPage({super.key, required this.connection, this.isIOS});
+  const SonySetupPage({
+    super.key,
+    required this.connection,
+    this.isIOS,
+    this.app,
+  });
+  final AppState? app;
   final SonyConnection connection;
   final bool? isIOS;
   @override
@@ -17,6 +27,7 @@ class SonySetupPage extends StatefulWidget {
 class _SonySetupPageState extends State<SonySetupPage> {
   final _ssid = TextEditingController(), _password = TextEditingController();
   SonyConnection get connection => widget.connection;
+  String? _message;
   bool get ios => widget.isIOS ?? Platform.isIOS;
   @override
   void initState() {
@@ -42,17 +53,15 @@ class _SonySetupPageState extends State<SonySetupPage> {
   }
 
   Future<void> _act(Future<void> Function() action) async {
+    setState(() => _message = null);
     try {
       await action();
     } catch (_) {
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('操作未完成，请重试')));
-      }
+      if (mounted) _message = '操作未完成，请重试';
     }
     if (mounted && connection.error != null) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(connection.error!)));
+      ScaffoldMessenger.maybeOf(context)
+          ?.showSnackBar(SnackBar(content: Text(connection.error!)));
     }
     if (mounted) setState(_sync);
   }
@@ -71,7 +80,7 @@ class _SonySetupPageState extends State<SonySetupPage> {
               onPressed: () => Navigator.pop(context, false),
               child: const Text('取消'),
             ),
-            FilledButton(
+            TextButton(
               key: const ValueKey('sony-overwrite-confirm'),
               onPressed: () => Navigator.pop(context, true),
               child: const Text('确认覆盖'),
@@ -89,191 +98,262 @@ class _SonySetupPageState extends State<SonySetupPage> {
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('Sony α7R V')),
-    body: ListenableBuilder(
-      listenable: connection,
-      builder: (context, _) => ListView(
-        padding: const EdgeInsets.all(20),
-        children: [
-          Text(
-            connection.status,
-            key: const ValueKey('sony-status'),
-            style: Theme.of(context).textTheme.titleMedium,
-          ),
-          if (connection.busy)
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: 12),
-              child: LinearProgressIndicator(),
-            ),
-          const SizedBox(height: 12),
-          if (!connection.paired) const Text('首次使用，请在相机上开启蓝牙配对，并确认连接请求。'),
-          const SizedBox(height: 8),
-          FilledButton.tonal(
-            key: const ValueKey('sony-scan'),
-            onPressed: connection.busy || connection.paired
-                ? null
-                : () => _act(connection.scan),
-            child: const Text('查找 α7R V'),
-          ),
-          if (connection.selectedDevice != null && !connection.paired)
-            OutlinedButton(
-              onPressed: connection.busy
-                  ? null
-                  : () => _act(
-                      () => connection.connect(
-                        connection.selectedDevice!,
-                        restore: true,
+  Widget build(BuildContext context) {
+    final c = context.c;
+    return Material(
+      key: const ValueKey('camera-management-sheet'),
+      color: c.surface,
+      child: SizedBox(
+        height: MediaQuery.sizeOf(context).height * .85,
+        child: ListenableBuilder(
+          listenable: Listenable.merge([
+            connection,
+            if (widget.app != null) widget.app!,
+          ]),
+          builder: (context, _) {
+            final busy = connection.connectionBusy;
+            return Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(left: Sp.l, right: Sp.s),
+                  child: Row(
+                    children: [
+                      Expanded(child: Text('相机', style: T.title(c.text))),
+                      DIconButton(
+                        DI.close,
+                        label: '关闭相机管理',
+                        onPressed: () => Navigator.of(context).maybePop(),
                       ),
+                    ],
+                  ),
+                ),
+                Expanded(
+                  child: ListView(
+                    padding: EdgeInsets.fromLTRB(
+                      Sp.l,
+                      Sp.s,
+                      Sp.l,
+                      Sp.l + MediaQuery.viewInsetsOf(context).bottom,
                     ),
-              child: Text('连接 ${connection.selectedDevice!.name}'),
-            ),
-          for (final device in connection.devices)
-            ListTile(
-              title: Text(device.name),
-              subtitle: Text(device.id),
-              trailing: const Icon(Icons.chevron_right),
-              enabled: !connection.busy && !connection.paired,
-              onTap: () =>
-                  _act(() => connection.connect(device, restore: true)),
-            ),
-          const Divider(height: 32),
-          Text('手机热点', style: Theme.of(context).textTheme.titleMedium),
-          if (ios)
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: 8),
-              child: Text(
-                '先在手机设置中打开“个人热点”，在这里保存一次名称和密码。Dapple 会自动设置相机；接收照片时请保持 App 打开。',
-              ),
-            )
-          else
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('自动开启手机热点'),
-              subtitle: const Text('已在手机设置中开启热点？关闭此项，保存一次热点名称和密码。'),
-              value: connection.usePhoneHotspot,
-              onChanged: connection.busy
-                  ? null
-                  : (value) =>
-                        setState(() => connection.usePhoneHotspot = value),
-            ),
-          if (!connection.usePhoneHotspot || ios) ...[
-            TextField(
-              key: const ValueKey('sony-wifi-ssid'),
-              controller: _ssid,
-              enabled: !connection.busy,
-              autocorrect: false,
-              decoration: const InputDecoration(labelText: '热点名称'),
-              onChanged: (value) => connection.ssid = value,
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              key: const ValueKey('sony-wifi-password'),
-              controller: _password,
-              enabled: !connection.busy,
-              obscureText: true,
-              autocorrect: false,
-              enableSuggestions: false,
-              decoration: const InputDecoration(labelText: '热点密码'),
-              onChanged: (value) => connection.password = value,
-            ),
-          ],
-          const Padding(
-            padding: EdgeInsets.symmetric(vertical: 8),
-            child: Text('热点信息和照片接收设置由 Dapple 发给相机，无需在相机上手动输入。'),
-          ),
-          if (connection.paired) ...[
-            const SizedBox(height: 16),
-            DropdownButtonFormField<int>(
-              key: ValueKey('sony-ftp-slot-${connection.slot}'),
-              initialValue: connection.selectedSlotExists
-                  ? connection.slot
-                  : null,
-              isExpanded: true,
-              decoration: const InputDecoration(labelText: 'Dapple 使用的相机服务器设置'),
-              items: [
-                for (var i = 0; i < connection.camera.slots.length; i++)
-                  if (SonyConnection.isRealSlot(connection.camera.slots[i]))
-                    DropdownMenuItem(
-                      value: i + 1,
-                      child: Text(
-                        '服务器 ${i + 1} · ${SonyConnection.slotLabel(connection.camera.slots[i]).isEmpty ? '空闲' : SonyConnection.slotLabel(connection.camera.slots[i])}',
+                    children: [
+                      Text(
+                        connection.selectedDevice?.name ?? '连接相机',
+                        style: T.body17(c.text),
                       ),
-                    ),
-              ],
-              onChanged: connection.busy
-                  ? null
-                  : (value) => setState(() => connection.slot = value),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              SonyConnection.safeSlot(connection.camera.slots) == null
-                  ? '没有空闲或 Dapple 服务器。请选择一个现有设置，确认覆盖后用于 Dapple。'
-                  : '请选择 Dapple 使用的服务器。覆盖其他已有配置前会再次确认。',
-            ),
-          ],
-          const SizedBox(height: 16),
-          FilledButton(
-            key: const ValueKey('sony-configure'),
-            onPressed:
-                !connection.paired ||
-                    connection.busy ||
-                    !connection.selectedSlotExists
-                ? null
-                : _configure,
-            child: Text(connection.configured ? '更新连接设置' : '自动配置并开始接收'),
-          ),
-          if (connection.configured &&
-              !connection.receiverPausedForViewfinder) ...[
-            const SizedBox(height: 8),
-            Text(
-              connection.ftpAuthenticated
-                  ? '相机已登录照片接收服务'
-                  : '连接信息已发给相机，正在等待相机连上。',
-            ),
-            if (connection.serverHost.isNotEmpty)
-              Text('接收地址：${connection.serverHost}'),
-          ],
-          const SizedBox(height: 8),
-          OutlinedButton(
-            key: const ValueKey('sony-viewfinder'),
-            onPressed: connection.busy
-                ? null
-                : () {
-                    Navigator.of(context).push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => SonyViewfinderPage(
-                          initialHost: connection.cameraHost,
-                          prepareRemote: connection.prepareViewfinder,
-                          openNetwork: (direct, cancelled) =>
-                              connection.openViewfinderNetwork(
-                                direct: direct,
-                                cancelled: cancelled,
-                              ),
-                          sourceAddressProvider: () =>
-                              connection.serverHost.isEmpty
-                              ? null
-                              : connection.serverHost,
-                          cameraHostProvider: () => connection.cameraHost,
-                          sourceAddress: connection.serverHost.isEmpty
-                              ? null
-                              : connection.serverHost,
-                          platform: connection.platform,
+                      const SizedBox(height: Sp.xs),
+                      Text(
+                        busy
+                            ? connection.status
+                            : connection.networkConnected
+                            ? '相机已连接'
+                            : connection.paired
+                            ? '蓝牙已配对 · 等待网络连接'
+                            : '相机待连接',
+                        key: const ValueKey('sony-status'),
+                        style: T.bodyL(c.text2),
+                      ),
+                      if (connection.error != null)
+                        Padding(
+                          padding: const EdgeInsets.only(top: Sp.s),
+                          child: Text(
+                            connection.error!,
+                            style: T.small(c.warn),
+                          ),
                         ),
+                      if (_message != null)
+                        Text(_message!, style: T.small(c.warn)),
+                      const SizedBox(height: Sp.m),
+                      if (connection.selectedDevice != null)
+                        PrimaryButton(
+                          '连接相机',
+                          key: const ValueKey('sony-connect'),
+                          onPressed: busy
+                              ? null
+                              : () => _act(connection.connectAndReceive),
+                        ),
+                      if (!connection.paired) ...[
+                        const SizedBox(height: Sp.s),
+                        Text(
+                          '首次使用，请在相机上开启蓝牙配对，并确认连接请求。',
+                          style: T.small(c.text2),
+                        ),
+                        SecondaryButton(
+                          '查找相机',
+                          key: const ValueKey('sony-scan'),
+                          onPressed: busy ? null : () => _act(connection.scan),
+                        ),
+                        for (final device in connection.devices)
+                          ListTile(
+                            contentPadding: EdgeInsets.zero,
+                            title: Text(device.name, style: T.body(c.text)),
+                            trailing: DIcon(DI.forward, color: c.text2),
+                            enabled: !busy,
+                            onTap: () => _act(() async {
+                              await connection.connect(device, restore: false);
+                                if (connection.paired) {
+                                await connection.connectAndReceive();
+                                }
+                            }),
+                          ),
+                      ],
+                      const SizedBox(height: Sp.l),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text('自动收图', style: T.body17(c.text)),
+                                Text('拍摄后接收到 Dapple', style: T.small(c.text2)),
+                              ],
+                            ),
+                          ),
+                          Semantics(
+                            enabled: !busy,
+                            child: IgnorePointer(
+                              ignoring: busy,
+                              child: Opacity(
+                                opacity: busy ? .4 : 1,
+                                child: DSwitch(
+                                  key: const ValueKey('sony-auto-receive'),
+                                  label: '自动收图',
+                                  value:
+                                      widget.app?.settings.ftpEnabled ??
+                                      connection.automaticReceiveEnabled,
+                                  onChanged: (v) => _act(
+                                    () => connection.setAutomaticReceive(v),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
-                    );
-                  },
-            child: const Text('无线实时取景'),
-          ),
-          const SizedBox(height: 12),
-          TextButton(
-            onPressed: connection.busy
-                ? () => _act(connection.disconnect)
-                : () => _act(connection.stop),
-            child: Text(connection.busy ? '取消连接' : '停止接收并断开'),
-          ),
-        ],
+                      const SizedBox(height: Sp.s),
+                      Text(
+                        connection.ftpAuthenticated
+                            ? '相机已登录照片接收服务'
+                            : (widget.app?.ftpRunning == true)
+                            ? '接收已开启，等待相机传图'
+                            : '连接后可自动接收照片',
+                        style: T.small(c.text2),
+                      ),
+                      const SizedBox(height: Sp.l),
+                      ExpansionTile(
+                        key: const ValueKey('sony-details'),
+                        tilePadding: EdgeInsets.zero,
+                        childrenPadding: const EdgeInsets.only(bottom: Sp.m),
+                        trailing: DIcon(DI.down, color: c.text2),
+                        title: Text('连接详情', style: T.body(c.text)),
+                        children: _details(context, busy),
+                      ),
+                      TextAction(
+                        busy ? '取消连接' : '断开相机',
+                        onPressed: () => _act(connection.disconnect),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            );
+          },
+        ),
       ),
-    ),
-  );
+    );
+  }
+
+  List<Widget> _details(BuildContext context, bool busy) {
+    final c = context.c;
+    return [
+      Text('手机热点', style: T.body17(c.text)),
+      const SizedBox(height: Sp.s),
+      Text(
+        ios
+            ? '先在手机设置中打开“个人热点”，在这里保存一次名称和密码。接收照片时请保持 App 打开。'
+            : '已开启的手机热点可保存一次名称和密码，之后由 Dapple 自动设置相机。',
+        style: T.small(c.text2),
+      ),
+      if (!ios)
+        Row(
+          children: [
+            Expanded(child: Text('自动开启手机热点', style: T.body(c.text))),
+            IgnorePointer(
+              ignoring: busy,
+              child: DSwitch(
+                value: connection.usePhoneHotspot,
+                label: '自动开启手机热点',
+                onChanged: (v) =>
+                    setState(() => connection.usePhoneHotspot = v),
+              ),
+            ),
+          ],
+        ),
+      if (!connection.usePhoneHotspot || ios) ...[
+        TextField(
+          key: const ValueKey('sony-wifi-ssid'),
+          controller: _ssid,
+          enabled: !busy,
+          autocorrect: false,
+          style: T.body(c.text),
+          decoration: const InputDecoration(labelText: '热点名称'),
+          onChanged: (v) => connection.ssid = v,
+        ),
+        const SizedBox(height: Sp.s),
+        TextField(
+          key: const ValueKey('sony-wifi-password'),
+          controller: _password,
+          enabled: !busy,
+          obscureText: true,
+          autocorrect: false,
+          enableSuggestions: false,
+          style: T.body(c.text),
+          decoration: const InputDecoration(labelText: '热点密码'),
+          onChanged: (v) => connection.password = v,
+        ),
+      ],
+      const SizedBox(height: Sp.m),
+      if (connection.paired) ...[
+        DropdownButtonFormField<int>(
+          key: ValueKey('sony-ftp-slot-${connection.slot}'),
+          initialValue: connection.selectedSlotExists ? connection.slot : null,
+          isExpanded: true,
+          decoration: const InputDecoration(labelText: 'Dapple 使用的相机服务器设置'),
+          items: [
+            for (var i = 0; i < connection.camera.slots.length; i++)
+              if (SonyConnection.isRealSlot(connection.camera.slots[i]))
+                DropdownMenuItem(
+                  value: i + 1,
+                  child: Text(
+                    '服务器 ${i + 1} · ${SonyConnection.slotLabel(connection.camera.slots[i]).isEmpty ? '空闲' : SonyConnection.slotLabel(connection.camera.slots[i])}',
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+          ],
+          onChanged: busy ? null : (v) => setState(() => connection.slot = v),
+        ),
+        const SizedBox(height: Sp.s),
+        Text(
+          SonyConnection.safeSlot(connection.camera.slots) == null
+              ? '没有空闲或 Dapple 服务器。请选择一个现有设置，确认覆盖后用于 Dapple。'
+              : '覆盖其他已有配置前会再次确认。',
+          style: T.small(c.text2),
+        ),
+      ],
+      const SizedBox(height: Sp.m),
+      SecondaryButton(
+        connection.configured ? '更新连接设置' : '保存热点并配置接收',
+        key: const ValueKey('sony-configure'),
+        onPressed: !connection.paired || busy || !connection.selectedSlotExists
+            ? null
+            : _configure,
+      ),
+      if (connection.configured && connection.serverHost.isNotEmpty)
+        Text('接收地址：${connection.serverHost}', style: T.small(c.text2)),
+      if (widget.app != null)
+        TextAction(
+          '手动 FTP 接收设置',
+          onPressed: () => openWirelessImport(context, widget.app!),
+        ),
+    ];
+  }
 }

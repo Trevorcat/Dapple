@@ -6,6 +6,8 @@ import 'package:dapple/state/sony_connection.dart';
 import 'package:dapple/screens/home/sony_setup_page.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:dapple/widgets/controls.dart';
+import 'package:dapple/theme/tokens.dart';
 
 class SetupPlatform extends ChannelSonyCameraPlatform {
   final source = StreamController<Map<dynamic, dynamic>>.broadcast();
@@ -43,7 +45,105 @@ class OccupiedCamera extends SonyController {
   }
 }
 
+class SheetConnection extends SonyConnection {
+  SheetConnection(ChannelSonyCameraPlatform platform)
+    : super(
+        platform: platform,
+        startReceiver: () async =>
+            const SonyReceiverInfo('192.168.1.2', 2121, 'u', 'p'),
+      );
+  bool enabled = false;
+  int toggles = 0;
+  bool fakePaired = false;
+  final actions = <String>[];
+  @override
+  bool get paired => fakePaired;
+  @override
+  Future<void> connect(SonyDevice device, {bool restore = false}) async {
+    actions.add('connect:$restore');
+    selectedDevice = device;
+    fakePaired = true;
+    notifyListeners();
+  }
+
+  @override
+  Future<void> connectAndReceive() async {
+    actions.add('receive');
+    enabled = true;
+    notifyListeners();
+  }
+
+  @override
+  bool get automaticReceiveEnabled => enabled;
+  @override
+  Future<void> setAutomaticReceive(bool value) async {
+    enabled = value;
+    toggles++;
+    notifyListeners();
+  }
+}
+
 void main() {
+  testWidgets(
+    'choosing a discovered camera pairs then enables the unified receiver workflow',
+    (tester) async {
+      final platform = SetupPlatform();
+      final state = SheetConnection(platform)
+        ..devices.add(const SonyDevice('id', 'ILCE-7RM5'));
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildTheme(Brightness.light),
+          home: SonySetupPage(connection: state),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('ILCE-7RM5'));
+      await tester.pumpAndSettle();
+      expect(state.actions, ['connect:false', 'receive']);
+      expect(state.enabled, isTrue);
+      await tester.pumpWidget(const SizedBox());
+      state.dispose();
+      await tester.pump();
+      await platform.source.close();
+    },
+  );
+  for (final brightness in Brightness.values) {
+    testWidgets(
+      'management uses shared controls and hides technical fields in $brightness',
+      (tester) async {
+        tester.view.physicalSize = const Size(320, 640);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final platform = SetupPlatform();
+        final state = SheetConnection(platform);
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildTheme(brightness),
+            home: SonySetupPage(connection: state),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('自动收图'), findsOneWidget);
+        expect(find.byType(DSwitch), findsOneWidget);
+        expect(find.byType(SecondaryButton), findsOneWidget);
+        expect(find.byType(FilledButton), findsNothing);
+        expect(find.byType(Icon), findsNothing);
+        expect(find.byKey(const ValueKey('sony-wifi-password')), findsNothing);
+        expect(find.textContaining('接收地址'), findsNothing);
+        expect(find.textContaining('相机直连'), findsNothing);
+        await tester.tap(find.byKey(const ValueKey('sony-auto-receive')));
+        await tester.pumpAndSettle();
+        expect(state.enabled, isTrue);
+        expect(state.toggles, 1);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox());
+        state.dispose();
+        await tester.pump();
+        await platform.source.close();
+      },
+    );
+  }
   testWidgets(
     'a failed forced AP update removes the previous configuration success message',
     (tester) async {
@@ -63,8 +163,13 @@ void main() {
             ..ssid = 'wifi'
             ..configured = true;
       await tester.pumpWidget(
-        MaterialApp(home: SonySetupPage(connection: state, isIOS: false)),
+        MaterialApp(
+          theme: buildTheme(Brightness.light),
+          home: Scaffold(body: SonySetupPage(connection: state, isIOS: false)),
+        ),
       );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('sony-details')));
       await tester.pumpAndSettle();
       await tester.ensureVisible(find.byKey(const ValueKey('sony-configure')));
       await tester.pumpAndSettle();
@@ -92,11 +197,17 @@ void main() {
             const SonyReceiverInfo('192.168.1.2', 2121, 'dapple', 'password'),
       )..ssid = 'wifi';
       await tester.pumpWidget(
-        MaterialApp(home: SonySetupPage(connection: state, isIOS: false)),
+        MaterialApp(
+          theme: buildTheme(Brightness.light),
+          home: Scaffold(body: SonySetupPage(connection: state, isIOS: false)),
+        ),
       );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('sony-details')));
       await tester.pumpAndSettle();
       expect(find.textContaining('没有空闲'), findsOneWidget);
       await tester.ensureVisible(find.byType(DropdownButtonFormField<int>));
+      await tester.pumpAndSettle();
       await tester.tap(find.byType(DropdownButtonFormField<int>));
       await tester.pumpAndSettle();
       expect(find.textContaining('服务器 3'), findsNothing);
@@ -135,10 +246,16 @@ void main() {
             const SonyReceiverInfo('192.168.1.2', 2121, 'dapple', 'password'),
       );
       await tester.pumpWidget(
-        MaterialApp(home: SonySetupPage(connection: state, isIOS: true)),
+        MaterialApp(
+          theme: buildTheme(Brightness.light),
+          home: SonySetupPage(connection: state, isIOS: true),
+        ),
       );
       await tester.pump();
-      expect(find.text('Sony α7R V'), findsOneWidget);
+      expect(find.text('相机'), findsOneWidget);
+      expect(find.textContaining('个人热点'), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('sony-details')));
+      await tester.pumpAndSettle();
       expect(find.textContaining('个人热点'), findsOneWidget);
       final field = tester.widget<TextField>(
         find.byKey(const ValueKey('sony-wifi-password')),

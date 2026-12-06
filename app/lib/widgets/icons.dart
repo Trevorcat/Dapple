@@ -38,6 +38,7 @@ enum DI {
   rotateL,
   rotateR,
   camera,
+  viewfinder,
   spinner,
   star,
   play,
@@ -360,6 +361,13 @@ class _IconPainter extends CustomPainter {
         canvas.drawRRect(RRect.fromRectAndRadius(const Rect.fromLTWH(2.5, 6.5, 19, 13.5), const Radius.circular(3)), p);
         canvas.drawPath(poly([8, 6.5, 9.5, 4, 14.5, 4, 16, 6.5]), p);
         canvas.drawCircle(const Offset(12, 13.2), 3.8, p);
+        break;
+      case DI.viewfinder:
+        canvas.drawPath(poly([8, 3.5, 3.5, 3.5, 3.5, 8]), line);
+        canvas.drawPath(poly([16, 3.5, 20.5, 3.5, 20.5, 8]), line);
+        canvas.drawPath(poly([20.5, 16, 20.5, 20.5, 16, 20.5]), line);
+        canvas.drawPath(poly([8, 20.5, 3.5, 20.5, 3.5, 16]), line);
+        canvas.drawCircle(const Offset(12, 12), 3, line);
         break;
       case DI.spinner:
         final p = Paint()

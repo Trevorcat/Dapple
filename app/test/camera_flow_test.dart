@@ -10,6 +10,7 @@ import 'package:dapple/state/app_state.dart';
 import 'package:dapple/state/sony_connection.dart';
 import 'package:dapple/services/sony/sony_controller.dart';
 import 'package:dapple/theme/tokens.dart';
+import 'package:dapple/widgets/icons.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -37,14 +38,21 @@ class CameraConnection extends SonyConnection {
             const SonyReceiverInfo('192.168.1.2', 2121, 'dapple', 'secret'),
       );
   int preparations = 0;
+  int connections = 0;
+  bool network = false;
+  SonyViewfinderPhase sharedPhase = SonyViewfinderPhase.idle;
+  @override
+  SonyViewfinderPhase get viewfinderPhase => sharedPhase;
+  @override
+  bool get networkConnected => network;
+  @override
+  Future<void> connectAndReceive() async {
+    connections++;
+  }
+
   bool reportPaired = false;
   @override
   bool get paired => reportPaired || super.paired;
-  @override
-  Future<void> prepareViewfinder() async {
-    preparations++;
-  }
-
   @override
   Future<SonyViewfinderNetworkSession> openViewfinderNetwork({
     required bool direct,
@@ -149,23 +157,26 @@ void main() {
     variant: TargetPlatformVariant.only(TargetPlatform.android),
   );
   testWidgets(
-    'remembered Sony opens the viewfinder directly with the same BLE and preparation hook',
+    'remembered Sony viewfinder receives shared ownership instead of copied network state',
     (tester) async {
       useWindow(tester, phoneSize);
       final (app, connection) = await create(tester, remembered: true);
       await pump(tester, app);
-      expect(find.textContaining('取景未运行'), findsOneWidget);
+      connection.network = true;
+      connection.notifyListeners();
+      await tester.pump();
       await tester.tap(find.byKey(const ValueKey('camera-liveview')));
       await tester.pumpAndSettle();
       final page = tester.widget<SonyViewfinderPage>(
         find.byType(SonyViewfinderPage),
       );
       expect(page.platform, same(connection.platform));
-      expect(page.initialHost, '192.168.1.3');
-      expect(page.sourceAddress, '192.168.1.2');
-      expect(page.prepareRemote, isNotNull);
-      await page.prepareRemote!();
-      expect(connection.preparations, 1);
+      expect(page.connection, same(connection));
+      expect(page.app, same(app));
+      expect(page.openNetwork, isNotNull);
+      expect(page.sourceAddressProvider, isNull);
+      expect(page.cameraHostProvider, isNull);
+      expect(page.prepareRemote, isNull);
       expect(find.byType(SonySetupPage), findsNothing);
     },
     variant: TargetPlatformVariant.only(TargetPlatform.android),
@@ -208,7 +219,7 @@ void main() {
         app.reportConnected = wide;
         await pump(tester, app, wide: wide, scale: wide ? 1 : 2);
         expect(find.byKey(const ValueKey('camera-connect')), findsOneWidget);
-        expect(find.byKey(const ValueKey('camera-liveview')), findsOneWidget);
+        expect(find.byKey(const ValueKey('camera-liveview')), findsNothing);
         expect(tester.takeException(), isNull);
       },
       variant: TargetPlatformVariant.only(TargetPlatform.android),
@@ -222,6 +233,9 @@ void main() {
       await pump(tester, app);
       await tester.tap(find.byKey(const ValueKey('camera-more')));
       await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('sony-details')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('手动 FTP 接收设置'));
       expect(find.text('手动 FTP 接收设置'), findsOneWidget);
       await tester.tap(find.text('手动 FTP 接收设置'));
       await tester.pumpAndSettle();
@@ -229,7 +243,7 @@ void main() {
         find.byKey(const ValueKey('wireless-import-sheet')),
         findsOneWidget,
       );
-      expect(find.byType(SonySetupPage), findsNothing);
+      expect(find.byType(SonySetupPage), findsOneWidget);
     },
     variant: TargetPlatformVariant.only(TargetPlatform.android),
   );
@@ -239,10 +253,10 @@ void main() {
       final (app, connection) = await create(tester, remembered: true);
       connection.reportPaired = true;
       app.ftpAuthenticated = 1;
+      app.settings.ftpEnabled = true;
       await pump(tester, app);
-      expect(find.textContaining('已配对'), findsOneWidget);
+      expect(find.textContaining('相机待连接'), findsOneWidget);
       expect(find.textContaining('照片接收已连接'), findsOneWidget);
-      expect(find.textContaining('取景未运行'), findsOneWidget);
       expect(find.textContaining('FTP'), findsNothing);
       expect(find.text('实时画面'), findsNothing);
     },
@@ -256,9 +270,9 @@ void main() {
       final stored = Completer<String?>();
       (connection.platform as CameraPlatform).storedProfile = stored.future;
       await pump(tester, app);
-      await tester.tap(find.byKey(const ValueKey('camera-liveview')));
+      await tester.tap(find.byKey(const ValueKey('camera-more')));
       await tester.pump();
-      expect(find.byType(SonySetupPage), findsNothing);
+      expect(find.byType(SonySetupPage), findsOneWidget);
       expect(find.byType(SonyViewfinderPage), findsNothing);
       stored.complete(
         jsonEncode({
@@ -269,13 +283,8 @@ void main() {
         }),
       );
       await tester.pumpAndSettle();
-      expect(find.byType(SonySetupPage), findsNothing);
-      final page = tester.widget<SonyViewfinderPage>(
-        find.byType(SonyViewfinderPage),
-      );
-      expect(page.platform, same(connection.platform));
-      expect(page.sourceAddress, '192.168.1.2');
-      expect(page.prepareRemote, isNotNull);
+      expect(find.byType(SonySetupPage), findsOneWidget);
+      expect(connection.selectedDevice!.id, 'remembered');
       expect(connection.preparations, 0);
     },
     variant: TargetPlatformVariant.only(TargetPlatform.android),
@@ -290,20 +299,8 @@ void main() {
       await pump(tester, app);
       expect(find.textContaining(connection.status), findsOneWidget);
       expect(find.textContaining('已配对'), findsNothing);
-      expect(
-        tester
-            .widget<OutlinedButton>(
-              find.byKey(const ValueKey('camera-liveview')),
-            )
-            .onPressed,
-        isNull,
-      );
-      expect(
-        tester
-            .widget<FilledButton>(find.byKey(const ValueKey('camera-connect')))
-            .onPressed,
-        isNotNull,
-      );
+      await tester.tap(find.byKey(const ValueKey('camera-connect')));
+      expect(connection.connections, 0);
     },
     variant: TargetPlatformVariant.only(TargetPlatform.android),
   );
@@ -319,9 +316,57 @@ void main() {
       await pump(tester, app);
       expect(find.textContaining('连接未完成'), findsOneWidget);
       expect(find.textContaining('已配对'), findsNothing);
-      expect(find.textContaining('取景未运行'), findsOneWidget);
       expect(find.text('实时画面'), findsNothing);
     },
     variant: TargetPlatformVariant.only(TargetPlatform.android),
   );
+  testWidgets(
+    'remembered card connects directly and stays one compact action row',
+    (tester) async {
+      useWindow(tester, phoneSize);
+      final (app, connection) = await create(tester, remembered: true);
+      await pump(tester, app);
+      expect(
+        tester.getSize(find.byKey(const ValueKey('conn-card'))).height,
+        lessThanOrEqualTo(100),
+      );
+      expect(find.byType(FilledButton), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('camera-connect')));
+      await tester.pump();
+      expect(connection.connections, 1);
+      expect(find.byType(SonySetupPage), findsNothing);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.android),
+  );
+  testWidgets(
+    'shared viewfinder phase is independent of an owned network lease',
+    (tester) async {
+      final (app, connection) = await create(tester, remembered: true);
+      connection.network = true;
+      connection.sharedPhase = SonyViewfinderPhase.waitingForFrame;
+      await pump(tester, app);
+      expect(find.textContaining('等待画面'), findsOneWidget);
+      expect(find.textContaining('取景中'), findsNothing);
+      connection.sharedPhase = SonyViewfinderPhase.streaming;
+      connection.notifyListeners();
+      await tester.pump();
+      expect(find.textContaining('取景中'), findsOneWidget);
+      connection.sharedPhase = SonyViewfinderPhase.idle;
+      connection.notifyListeners();
+      await tester.pump();
+      expect(find.textContaining('取景中'), findsNothing);
+      expect(find.byKey(const ValueKey('camera-liveview')), findsOneWidget);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.android),
+  );
+  testWidgets('viewfinder glyph uses the existing painted icon surface', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      const MaterialApp(home: Center(child: DIcon(DI.viewfinder))),
+    );
+    expect(find.byType(CustomPaint), findsWidgets);
+    expect(find.byType(Icon), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
 }

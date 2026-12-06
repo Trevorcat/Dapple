@@ -6,6 +6,7 @@ import '../../state/app_state.dart';
 import '../../state/sony_connection.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/controls.dart';
+import '../../widgets/icons.dart';
 import 'usb_picker_page.dart';
 import 'wireless_import_sheet.dart';
 import 'camera_flow.dart';
@@ -71,7 +72,7 @@ class ConnCard extends StatelessWidget {
         ),
       );
     }
-    if (!wired && cameraActionsAvailable(app)) {
+    if (!wired && !app.needsMediaPermission && cameraActionsAvailable(app)) {
       final sony = app.sonyOrNull;
       if (sony != null) {
         return ListenableBuilder(
@@ -158,137 +159,132 @@ class ConnCard extends StatelessWidget {
 
   Widget _cameraCard(BuildContext context, SonyConnection? sony) {
     final c = context.c;
-    final remembered = sony?.selectedDevice != null;
-    final paired = sony?.paired == true;
-    final authenticated =
-        sony?.ftpAuthenticated == true || app.ftpAuthenticated > 0;
-    final busy = sony?.busy == true;
+    final network = sony?.networkConnected == true;
+    final busy = sony?.connectionBusy == true;
     final failed = sony?.error != null;
-    final paused = sony?.receiverPausedForViewfinder == true;
-    final title = remembered ? sony!.selectedDevice!.name : '相机连接';
-    final status = [
-      if (busy)
-        sony!.status
-      else if (failed)
-        '连接未完成，请打开连接设置重试'
-      else if (paired)
-        '已配对'
-      else if (remembered)
-        '相机待连接'
-      else
-        '添加相机后可无线接收与取景',
-      if (!busy && !failed)
-        if (paused)
-          '照片接收已暂停'
-        else if (authenticated)
-          '照片接收已连接'
-        else if (paired || app.ftpRunning)
-          '待连接照片接收',
-      sony?.cameraWifiInUse == true ? '相机直连网络正在使用' : '取景未运行',
-    ].join(' · ');
-    return Container(
-      key: const ValueKey('conn-card'),
-      margin: const EdgeInsets.symmetric(horizontal: Sp.l),
-      decoration: BoxDecoration(
-        color: c.surface,
-        borderRadius: BorderRadius.circular(Rd.card),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: Material(
-        color: Colors.transparent,
-        child: InkWell(
-          key: const ValueKey('conn-card-tap'),
-          onTap: () => openCameraSetup(context, app),
-          child: Padding(
-            padding: const EdgeInsets.all(Sp.l),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.only(top: 6, right: Sp.m),
-                      child: Dot(
-                        busy
-                            ? c.accent
-                            : failed
-                            ? c.warn
-                            : paired || authenticated
-                            ? c.okIcon
-                            : Fx.disconnected,
-                      ),
+    final title = sony?.selectedDevice?.name ?? '相机连接';
+    final receive = !app.settings.ftpEnabled
+        ? '自动收图已关闭'
+        : app.ftpAuthenticated > 0 || sony?.ftpAuthenticated == true
+        ? '照片接收已连接'
+        : app.ftpRunning
+        ? '等待相机传图'
+        : '接收尚未启动';
+    final view = switch (sony?.viewfinderPhase) {
+      SonyViewfinderPhase.connecting => '正在连接取景',
+      SonyViewfinderPhase.waitingForFrame => '等待画面',
+      SonyViewfinderPhase.streaming => '取景中',
+      SonyViewfinderPhase.failed => '取景未完成',
+      _ => null,
+    };
+    final status = busy
+        ? sony!.status
+        : failed
+        ? '连接未完成，请打开连接设置重试'
+        : [
+            network
+                ? '相机已连接'
+                : sony?.selectedDevice != null
+                ? '相机待连接'
+                : '连接后自动收图',
+            if (sony?.selectedDevice != null || app.ftpRunning) receive,
+            ?view,
+          ].join(' · ');
+    void act() {
+      if (busy) return;
+      if (network) {
+        openCameraViewfinder(context, app);
+      } else {
+        connectCameraAndReceive(context, app);
+      }
+    }
+
+    return Semantics(
+      container: true,
+      label: '$title，$status',
+      child: Container(
+        key: const ValueKey('conn-card'),
+        margin: const EdgeInsets.symmetric(horizontal: Sp.l),
+        constraints: const BoxConstraints(minHeight: 64),
+        decoration: BoxDecoration(
+          color: c.surface,
+          borderRadius: BorderRadius.circular(Rd.card),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Material(
+          color: Colors.transparent,
+          child: InkWell(
+            key: const ValueKey('conn-card-tap'),
+            onTap: busy ? null : act,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(Sp.l, Sp.s, 0, Sp.s),
+              child: Row(
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(right: Sp.m),
+                    child: Dot(
+                      busy
+                          ? c.accent
+                          : failed
+                          ? c.warn
+                          : network
+                          ? c.okIcon
+                          : Fx.disconnected,
                     ),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(title, style: T.body17(c.text)),
-                          const SizedBox(height: 4),
-                          Text(status, style: T.bodyL(c.text2)),
-                        ],
-                      ),
-                    ),
-                    PopupMenuButton<String>(
-                      key: const ValueKey('camera-more'),
-                      tooltip: '其他连接方式',
-                      icon: Icon(Icons.more_horiz, color: c.text2),
-                      onSelected: (_) => openWirelessImport(context, app),
-                      itemBuilder: (_) => [
-                        const PopupMenuItem(
-                          value: 'ftp',
-                          child: Text('手动 FTP 接收设置'),
+                  ),
+                  Expanded(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: T.body17(c.text),
                         ),
+                        Text(
+                          status,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: T.small(
+                            failed ? c.warn : c.text2,
+                            tabular: true,
+                          ),
+                        ),
+                        if (app.arrivingProgress != null && app.ftpRunning) ...[
+                          const SizedBox(height: Sp.xs),
+                          DProgress(app.arrivingProgress!),
+                        ],
                       ],
                     ),
-                  ],
-                ),
-                const SizedBox(height: Sp.s),
-                Wrap(
-                  spacing: Sp.s,
-                  runSpacing: Sp.xs,
-                  children: [
-                    FilledButton(
-                      key: const ValueKey('camera-connect'),
-                      style: FilledButton.styleFrom(
-                        backgroundColor: c.accentSoft,
-                        foregroundColor: c.accent,
-                        minimumSize: const Size(0, 48),
-                        textStyle: T.body(c.accent),
+                  ),
+                  const SizedBox(width: Sp.xs),
+                  if (MediaQuery.textScalerOf(context).scale(1) > 1.4)
+                    DIconButton(
+                      network ? DI.viewfinder : DI.camera,
+                      key: ValueKey(
+                        network ? 'camera-liveview' : 'camera-connect',
                       ),
-                      onPressed: () => openCameraSetup(context, app),
-                      child: Text(remembered ? '连接设置' : '连接相机'),
+                      label: network ? '取景' : '连接相机',
+                      onPressed: busy ? null : act,
+                    )
+                  else
+                    ActionChip32(
+                      network ? '取景' : '连接相机',
+                      key: ValueKey(
+                        network ? 'camera-liveview' : 'camera-connect',
+                      ),
+                      onPressed: busy ? null : act,
                     ),
-                    OutlinedButton(
-                      key: const ValueKey('camera-liveview'),
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: c.accent,
-                        minimumSize: const Size(0, 48),
-                        textStyle: T.body(c.accent),
-                      ),
-                      onPressed: busy
-                          ? null
-                          : () => openCameraViewfinder(context, app),
-                      child: const Text('实时取景'),
-                    ),
-                  ],
-                ),
-                if (app.needsMediaPermission) ...[
-                  Divider(color: c.sep),
-                  Wrap(
-                    spacing: Sp.s,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      Text('还不能读取照片', style: T.small(c.text2)),
-                      TextButton(
-                        key: const ValueKey('conn-action'),
-                        onPressed: app.connectAction,
-                        child: Text(app.connAction!),
-                      ),
-                    ],
+                  DIconButton(
+                    DI.more,
+                    key: const ValueKey('camera-more'),
+                    label: '管理相机',
+                    onPressed: () => openCameraSetup(context, app),
                   ),
                 ],
-              ],
+              ),
             ),
           ),
         ),
