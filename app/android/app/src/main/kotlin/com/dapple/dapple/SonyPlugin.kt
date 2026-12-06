@@ -240,6 +240,13 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
         val matches = g === gatt && operation == expected && target == uuid
         trace(if (matches) "callback" else "ignoredCallback", expected, uuid, code, g)
         if (!matches) return
+        if (code == BluetoothGatt.GATT_SUCCESS && expected == "read" && uuid == CC40 && value is ByteArray && value.size >= 3) {
+            // Structural diagnostics only. Never print a slot name or its bytes.
+            String(value, 3, value.size - 3, Charsets.UTF_8).split('\n').forEachIndexed { index, line ->
+                Log.i("DappleSonyBle", "stage=cc40Structure index=$index length=${line.length} " +
+                    "isExactNul=${line == "\u0000"} isEmpty=${line.isEmpty()}")
+            }
+        }
         if (code == BluetoothGatt.GATT_SUCCESS) finish(value)
         else fail(if (code == 5 || code == 15) "authentication" else "gatt", "$expected failed (GATT $code); accept platform pairing if requested")
     }
@@ -392,5 +399,6 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
         private const val PERMISSION_REQUEST = 7513
         private const val KEY_ALIAS = "dapple.sony.secrets.v1"
         private val CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+        private val CC40 = UUID.fromString("0000cc40-0000-1000-8000-00805f9b34fb")
     }
 }
