@@ -53,6 +53,7 @@ Result<FrameInfo> probeFrame(const std::filesystem::path& path) {
           fi.sequenceLength = s.Sony0x9400_SequenceLength1;
           fi.sequenceFileNumber = s.Sony0x9400_SequenceFileNumber;
           fi.releaseMode = s.Sony0x9400_ReleaseMode2;
+          if (s.FocusPosition != 0xffff) fi.focusPosition = s.FocusPosition;
           // "sequence of 1" is what every single shot reports; only a longer sequence says anything
           fi.hasSequence = fi.sequenceLength > 1;
         }
@@ -212,6 +213,58 @@ std::vector<SequenceGroup> detectSequences(const std::vector<FrameInfo>& frames,
   };
   auto bracketMode = [](int rm) { return rm == 2 || rm == 23 || rm == 9; };
 
+  // A focus-confirmed camera sequence precedes exposure inference. Long focus
+  // brackets may smooth exposure with Auto ISO, so their real EVs may differ.
+  // They exceed this detector's nine-frame HDR limit; do not split them into
+  // false exposure brackets merely because only a sparse subset has arrived.
+  {
+    std::vector<int> run;
+    auto flush = [&]() {
+      int direction=0, previous=-1;
+      bool progressing=true;
+      double lo=1e9,hi=-1e9;
+      for(int i:run) {
+        const auto& f=frames[i];
+        lo=std::min(lo,f.exposureStops);hi=std::max(hi,f.exposureStops);
+        if(previous>=0 && previous!=f.focusPosition) {
+          const int step=f.focusPosition>previous ? 1 : -1;
+          if(direction && step!=direction) progressing=false;
+          direction=step;
+        }
+        previous=f.focusPosition;
+      }
+      if(run.size()>=2 && progressing && direction && (frames[run.front()].sequenceLength>9 || hi-lo<=.3)) {
+        SequenceGroup g;g.kind=SequenceGroup::Kind::Focus;g.indices=run;
+        g.expectedCount=frames[run.front()].sequenceLength;g.confidence=.95;
+        g.reason="camera bracket sequence with progressing focus positions and stable lens, aperture and shutter";
+        g.startTime=frames[run.front()].meta.timestamp;g.endTime=frames[run.back()].meta.timestamp;
+        for(int i:run) {
+          used[i]=true;g.paths.push_back(pathToUtf8(frames[i].path));
+          g.evSteps.push_back(frames[i].exposureStops-frames[run.front()].exposureStops);
+        }
+        groups.push_back(std::move(g));
+      }
+      run.clear();
+    };
+    for(int i:order) {
+      const auto& f=frames[i];
+      if(!f.hasSequence || f.meta.make!="Sony" || f.releaseMode!=23 || f.meta.timestamp==0 ||
+         !f.exposureKnown || f.sequenceLength<2 || f.sequenceImageNumber<0 || f.sequenceImageNumber>f.sequenceLength ||
+         f.focusPosition<0 || f.focusPosition>255) {flush();continue;}
+      if(!run.empty()) {
+        const auto& p=frames[run.back()];const auto delta=f.sequenceImageNumber-p.sequenceImageNumber;
+        if(!sameSetup(p,f) || (!p.meta.lens.empty() && !f.meta.lens.empty() && p.meta.lens!=f.meta.lens) ||
+           f.sequenceLength!=p.sequenceLength || delta<=0 ||
+           (p.sequenceFileNumber>0 && f.sequenceFileNumber>0 && delta!=f.sequenceFileNumber-p.sequenceFileNumber) ||
+           std::fabs(p.meta.aperture-f.meta.aperture)>.02f*std::max(1.f,f.meta.aperture) ||
+           std::fabs(p.meta.shutterSeconds-f.meta.shutterSeconds)>.05f*std::max(p.meta.shutterSeconds,f.meta.shutterSeconds) ||
+           gap(run.back(),i)<0 || gap(run.back(),i)>std::max(4.0,opt.maxGapSeconds)*delta) flush();
+      }
+      run.push_back(i);
+    }
+    flush();
+  }
+
   // ---------------- brackets ----------------
   {
     std::vector<int> run;
@@ -298,6 +351,7 @@ std::vector<SequenceGroup> detectSequences(const std::vector<FrameInfo>& frames,
     };
     for (int idx = 0; idx < n; ++idx) {
       const int i = order[idx];
+      if (used[i]) { flush(); continue; }
       if (!frames[i].exposureKnown) { flush(); continue; }
       if (!run.empty()) {
         const int prev = run.back();
@@ -332,6 +386,7 @@ std::vector<SequenceGroup> detectSequences(const std::vector<FrameInfo>& frames,
     if (run.size() < 2) return;
     SequenceGroup g; g.kind = SequenceGroup::Kind::Burst; g.indices = run;
     g.confidence = confidence; g.reason = reason;
+    if (frames[run.front()].hasSequence) g.expectedCount = frames[run.front()].sequenceLength;
     g.startTime = frames[run.front()].meta.timestamp; g.endTime = frames[run.back()].meta.timestamp;
     for (int i : run) {
       used[i] = true; g.paths.push_back(pathToUtf8(frames[i].path));

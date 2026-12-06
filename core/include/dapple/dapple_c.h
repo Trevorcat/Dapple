@@ -472,8 +472,8 @@ DAPPLE_API int32_t dapple_session_save_linear(DappleSession* session, const char
  * "minEvSpread":1.0,"verifyContent":true}. verifyContent reads embedded previews (RAW) to confirm "same scene" for
  * brackets and "partial overlap" for panoramas; it costs ~0.1-0.3 s per candidate frame.
  * Returns JSON: {"frames":[{"index","path","timestamp","ev","iso","shutter","aperture","focalLength",
- *                          "sequence":{"length","number","file","releaseMode"}|null}],
- *               "groups":[{"kind":"bracket"|"panorama","confidence":0..1,"reason":"...","start":ts,"end":ts,
+ *                          "sequence":{"length","number","file","releaseMode","focusPosition"}|null}],
+ *               "groups":[{"kind":"bracket"|"panorama"|"burst"|"focus","expectedCount":N,"confidence":0..1,"reason":"...","start":ts,"end":ts,
  *                          "frames":[{"index","path","evStep"}]}],
  *               "unreadable":[indices]}
  * index refers to the position in `paths`. Returns NULL on bad arguments or cancellation. progress / cancel_flag

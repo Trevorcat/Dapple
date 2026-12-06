@@ -1865,12 +1865,12 @@ class AppState extends ChangeNotifier {
         _detectScanned.clear();
         _dismissed.clear();
         _ungrouped.clear();
-        if (j['version'] == 2) _detectScanned.addAll((j['scanned'] as List).cast<String>());
+        if (j['version'] == 3) _detectScanned.addAll((j['scanned'] as List).cast<String>());
         _dismissed.addAll(((j['dismissed'] as List?) ?? const []).cast<String>());
         _ungrouped.addAll(((j['ungrouped'] as List?) ?? const []).cast<String>());
         detected = [
           for (final g in (j['groups'] as List)) DetectedGroup.fromJson((g as Map).cast<String, dynamic>())
-        ].where((g) => ['bracket', 'panorama', 'burst'].contains(g.kind)).toList();
+        ].where((g) => ['bracket', 'panorama', 'burst', 'focus'].contains(g.kind)).toList();
         _refreshCollectionBadges();
       }
     } catch (e) {
@@ -1885,7 +1885,7 @@ class AppState extends ChangeNotifier {
     // Snapshot each change before queueing it. Completing a save also means all
     // earlier writes finished, so a slower prior save cannot overwrite undo.
     final contents = jsonEncode({
-      'version': 2,
+      'version': 3,
       'scanned': _detectScanned.toList(),
       'dismissed': _dismissed.toList(),
       'ungrouped': _ungrouped.toList(),
@@ -1909,10 +1909,10 @@ class AppState extends ChangeNotifier {
   List<DetectedGroup> get captureCollections {
     final claimed = <String>{};
     final ordered = [...detected]..sort((a, b) =>
-      (a.isBracket ? 0 : a.isBurst ? 2 : 1).compareTo(b.isBracket ? 0 : b.isBurst ? 2 : 1));
+      (a.isBracket ? 0 : a.isFocus ? 1 : a.isPanorama ? 2 : 3).compareTo(b.isBracket ? 0 : b.isFocus ? 1 : b.isPanorama ? 2 : 3));
     final out = <DetectedGroup>[];
     for (final g in ordered) {
-      if (!['bracket', 'panorama', 'burst'].contains(g.kind)) continue;
+      if (!['bracket', 'panorama', 'burst', 'focus'].contains(g.kind)) continue;
       if (g.photoIds.any(_ungrouped.contains)) continue;
       final ids = <String>[], evs = <double?>[];
       for (var i = 0; i < g.photoIds.length; i++) {
@@ -1922,14 +1922,14 @@ class AppState extends ChangeNotifier {
       }
       if (ids.length < 2) continue;
       claimed.addAll(ids);
-      out.add(DetectedGroup(kind: g.kind, confidence: g.confidence, photoIds: ids, evSteps: evs, startMs: g.startMs, reason: g.reason));
+      out.add(DetectedGroup(kind: g.kind, confidence: g.confidence, photoIds: ids, evSteps: evs, startMs: g.startMs, reason: g.reason, expectedCount: g.expectedCount));
     }
     return out;
   }
 
   void _refreshCollectionBadges() {
     for (final ph in _photos.values) {
-      if ([PhotoKind.bracket, PhotoKind.frame, PhotoKind.burst].contains(ph.kind)) {
+      if ([PhotoKind.bracket, PhotoKind.frame, PhotoKind.burst, PhotoKind.focusBracket].contains(ph.kind)) {
         ph.kind = PhotoKind.photo;
         ph.badge = null;
       }
@@ -1975,7 +1975,7 @@ class AppState extends ChangeNotifier {
   void _scheduleDetect() {
     if (isDemo || !ready || _disposed) return;
     if (_detecting) { _detectPending = true; return; }
-    _detectTimer?.cancel();
+    if (_detectTimer?.isActive == true) return;
     _detectTimer = Timer(const Duration(seconds: 3), () => unawaited(runDetection()));
   }
 
@@ -2002,7 +2002,11 @@ class AppState extends ChangeNotifier {
       final recent = cands.take(300).toList();
       final fresh = recent.where((e) => !_detectScanned.contains(e.id)).toList();
       if (fresh.isEmpty) return;
-      final sub = <Photo>{...fresh};
+      // New uploads still use arrival time; old members may already use EXIF.
+      // A bounded metadata rescan bridges those clock domains without guessing
+      // membership from upload timing or camera filenames.
+      final unknownCaptureTime = fresh.any((photo) => photo.takenMs == null);
+      final sub = <Photo>{...fresh, if (unknownCaptureTime) ...recent};
       for (final e in recent) {
         if (_detectScanned.contains(e.id) && fresh.any((f) => (f.sortMs - e.sortMs).abs() <= 30000)) sub.add(e);
       }
@@ -2026,13 +2030,20 @@ class AppState extends ChangeNotifier {
       final idByPath = {for (final e in list) e.path!: e.id};
       final res = await engine.detect([for (final e in list) e.path!], handle);
       if (_disposed || res == null) return;
+      for (final row in (res['frames'] as List? ?? const [])) {
+        final frame = row as Map;
+        final id = idByPath[frame['path']];
+        final timestamp = (frame['timestamp'] as num?)?.toInt() ?? 0;
+        final photo = id == null ? null : _photos[id];
+        if (photo != null && timestamp > 0 && photo.takenMs == null) photo.takenMs = timestamp * 1000;
+      }
       final timeById = {for (final e in list) e.id: e.sortMs};
       final groups = parseDetection(res, idByPath, timeById);
       final ids = {for (final e in list) e.id};
       for (final g in detected.where((g) => g.photoIds.any(ids.contains))) {
         for (final id in g.photoIds) {
           final ph = _photos[id];
-          if (ph != null && (ph.kind == PhotoKind.bracket || ph.kind == PhotoKind.frame || ph.kind == PhotoKind.burst)) {
+          if (ph != null && (ph.kind == PhotoKind.bracket || ph.kind == PhotoKind.frame || ph.kind == PhotoKind.burst || ph.kind == PhotoKind.focusBracket)) {
             ph.kind = PhotoKind.photo;
             ph.badge = null;
           }
@@ -2043,7 +2054,7 @@ class AppState extends ChangeNotifier {
       _refreshCollectionBadges();
       _detectScanned.addAll(ids);
       await _saveDetection();
-      notifyListeners();
+      changed(); // persist the capture timestamps obtained without development
     } catch (e) {
       debugPrint('detect failed: $e');
     } finally {
@@ -2059,7 +2070,7 @@ class AppState extends ChangeNotifier {
   /// The tool draft for a detected group (source = auto detected).
   MergeDraft draftForGroup(DetectedGroup g) {
     if (g.isBurst) throw ArgumentError('连拍集合需要先选择合成方式');
-    final kind = g.isBracket ? ToolKind.hdr : ToolKind.pano;
+    final kind = g.isFocus ? ToolKind.focus : g.isBracket ? ToolKind.hdr : ToolKind.pano;
     final srcs = <DraftSource>[];
     for (var i = 0; i < g.photoIds.length; i++) {
       final ph = _photos[g.photoIds[i]];
@@ -2073,7 +2084,7 @@ class AppState extends ChangeNotifier {
     }
     srcs.sort((a, b) => a.timeMs.compareTo(b.timeMs));
     return MergeDraft(
-        kind: kind, sources: srcs, note: g.isBracket ? '已识别 ${srcs.length} 张包围曝光' : '已识别 ${srcs.length} 张连续拍摄');
+        kind: kind, sources: srcs, note: g.isFocus ? '已识别 ${srcs.length} 张对焦包围' : g.isBracket ? '已识别 ${srcs.length} 张包围曝光' : '已识别 ${srcs.length} 张连续拍摄');
   }
 
   /// The tool draft for photos picked in multi-select ("已带入你选的 N 张").
@@ -2085,7 +2096,7 @@ class AppState extends ChangeNotifier {
   }
 
   /// Bottom label of a candidate: EV / n/N when it is part of a detected set, else the capture time.
-  String candidateLabel(Photo ph) => (ph.kind == PhotoKind.bracket || ph.kind == PhotoKind.frame || ph.kind == PhotoKind.burst) && ph.badge != null
+  String candidateLabel(Photo ph) => (ph.kind == PhotoKind.bracket || ph.kind == PhotoKind.frame || ph.kind == PhotoKind.burst || ph.kind == PhotoKind.focusBracket) && ph.badge != null
       ? ph.badge!
       : _hhmm(DateTime.fromMillisecondsSinceEpoch(ph.sortMs));
 

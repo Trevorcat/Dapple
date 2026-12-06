@@ -26,7 +26,7 @@ class CollectionCover extends StatelessWidget {
         Positioned(left: 4, right: 4, bottom: 4, child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
           decoration: BoxDecoration(color: context.c.surface, borderRadius: BorderRadius.circular(8)),
-          child: Text('${group.isBracket ? '包围曝光' : group.isBurst ? '连拍集合' : '全景集合'} · ${group.length} 张', maxLines: 2, overflow: TextOverflow.ellipsis, style: T.small(context.c.text)),
+          child: Text('${group.collectionLabel} · ${group.countLabel}', maxLines: 2, overflow: TextOverflow.ellipsis, style: T.small(context.c.text)),
         )),
       ]),
     ));
@@ -39,11 +39,13 @@ class CaptureCollectionPage extends StatelessWidget {
   final DetectedGroup group;
   @override
   Widget build(BuildContext context) => ListenableBuilder(listenable: app, builder: (context, _) {
-    final photos = group.photoIds.map(app.photoById).nonNulls.toList();
+    // Detection replaces growing collections; keep an already open page current.
+    final current = app.captureCollections.where((candidate) => candidate.photoIds.any(group.photoIds.contains)).firstOrNull ?? group;
+    final photos = current.photoIds.map(app.photoById).nonNulls.toList();
     final ids = photos.map((p) => p.id).toList();
     return Scaffold(
       backgroundColor: context.c.bg,
-      appBar: AppBar(title: Text('${group.isBracket ? '包围曝光' : group.isBurst ? '连拍集合' : '全景集合'} · ${photos.length} 张')),
+      appBar: AppBar(title: Text('${current.collectionLabel} · ${current.countLabel}')),
       body: GridView.builder(
         padding: const EdgeInsets.all(16),
         gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(maxCrossAxisExtent: 180, crossAxisSpacing: 4, mainAxisSpacing: 4),
@@ -53,6 +55,9 @@ class CaptureCollectionPage extends StatelessWidget {
       bottomNavigationBar: SafeArea(child: Padding(padding: const EdgeInsets.all(8), child: Wrap(
         alignment: WrapAlignment.spaceEvenly,
         children: [
+          if (current.isFocus) TextButton(key: const ValueKey('collection-focus'), onPressed: photos.length < 2 || !app.engine.available ? null : () {
+            openMergeTool(context, app, app.draftForGroup(current));
+          }, child: const Text('景深合成')),
           TextButton(key: const ValueKey('collection-select'), onPressed: photos.isEmpty ? null : () {
             app.enterSelect(); app.selectAll(photos); Navigator.of(context).pop();
           }, child: const Text('选择整组')),

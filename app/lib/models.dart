@@ -23,7 +23,7 @@ enum FailKind { gone, unsupported, unreadable, corrupt, other }
 
 enum FailAction { retry, remove, none }
 
-enum PhotoKind { photo, hdr, pano, live, video, bracket, frame, focus, burst }
+enum PhotoKind { photo, hdr, pano, live, video, bracket, frame, focus, burst, focusBracket }
 
 /// A photo known to the app (MediaStore, system picker, a future FTP source, or the demo set).
 /// Version of the engine's automatic correction (computeAutoAdjust). 2: Lightroom-style Auto (exposure, tone, vibrance on every photo).

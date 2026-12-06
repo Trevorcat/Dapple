@@ -1209,6 +1209,84 @@ void testBurstSequenceEvidence() {
   if (!bracketWithoutFileCounter.empty()) CHECK(bracketWithoutFileCounter.front().kind == SequenceGroup::Kind::Bracket);
 }
 
+void testFocusSequenceEvidence() {
+  auto frame = [](int ordinal, int length = 50) {
+    FrameInfo f;
+    f.path = "focus_" + std::to_string(ordinal) + ".ARW";
+    f.meta.make = "Sony"; f.meta.model = "ILCE-7RM5";
+    f.meta.timestamp = 1700000000 + ordinal * 3 / 5;
+    f.meta.shutterSeconds = .05f; f.meta.iso = 8000; f.meta.aperture = 8; f.meta.focalLengthMm = 24;
+    f.orientationKey = "6240x4160";
+    f.exposureKnown = true; f.exposureStops = std::log2(.05 * 8000 / 64);
+    f.hasSequence = true; f.sequenceLength = length; f.sequenceImageNumber = ordinal;
+    f.sequenceFileNumber = 0; f.releaseMode = 23; f.focusPosition = 132 + ordinal;
+    return f;
+  };
+  DetectOptions options; options.verifyContent = false;
+  std::vector<FrameInfo> frames;
+  for (int i = 49; i >= 0; --i) frames.push_back(frame(i));
+  const auto all = detectSequences(frames, options);
+  CHECK(all.size() == 1);
+  if (!all.empty()) {
+    CHECK(all.front().kind == SequenceGroup::Kind::Focus);
+    CHECK(all.front().indices.size() == 50);
+    CHECK(all.front().expectedCount == 50);
+  }
+  const auto partial = detectSequences({frame(0),frame(1),frame(11)},options);
+  CHECK(partial.size() == 1);
+  if (!partial.empty()) CHECK(partial.front().kind == SequenceGroup::Kind::Focus && partial.front().expectedCount == 50);
+  auto smoothed = std::vector<FrameInfo>{frame(0),frame(1),frame(32)};
+  smoothed.back().meta.iso=5000;smoothed.back().focusPosition=255;
+  smoothed.back().exposureStops=std::log2(.05*5000/64);
+  const auto isoGroups=detectSequences(smoothed,options);
+  CHECK(isoGroups.size()==1);
+  if(!isoGroups.empty()) {
+    CHECK(isoGroups.front().kind==SequenceGroup::Kind::Focus && isoGroups.front().indices.size()==3);
+    CHECK(std::fabs(isoGroups.front().evSteps.back()-std::log2(5000./8000))<1e-6);
+  }
+  // No special frame count: another camera-confirmed focus sequence works too.
+  const auto seven = detectSequences({frame(0,7),frame(1,7),frame(6,7)},options);
+  CHECK(seven.size() == 1);
+  if (!seven.empty()) CHECK(seven.front().kind == SequenceGroup::Kind::Focus && seven.front().expectedCount == 7);
+  for (const auto missing : {false,true}) {
+    auto ordinary = std::vector<FrameInfo>{frame(0),frame(1),frame(2)};
+    for (auto& f : ordinary) f.focusPosition = missing ? -1 : 132;
+    const auto groups = detectSequences(ordinary,options);
+    CHECK(groups.size() == 1);
+    if (!groups.empty()) CHECK(groups.front().kind == SequenceGroup::Kind::Burst);
+  }
+  auto burst = std::vector<FrameInfo>{frame(0),frame(1),frame(2)};
+  for (auto& f : burst) f.releaseMode = 1;
+  CHECK(detectSequences(burst,options).front().kind == SequenceGroup::Kind::Burst);
+  auto hdr = std::vector<FrameInfo>{frame(0,3),frame(1,3),frame(2,3)};
+  for (int i=0;i<3;++i) hdr[i].exposureStops=(i-1)*2;
+  CHECK(detectSequences(hdr,options).front().kind == SequenceGroup::Kind::Bracket);
+  auto restarted=std::vector<FrameInfo>{frame(0),frame(1),frame(2),frame(0),frame(1)};
+  restarted[3].meta.timestamp+=10;restarted[4].meta.timestamp+=10;
+  const auto reset = detectSequences(restarted,options);
+  CHECK(reset.size() == 2);
+  for(const auto& group:reset) CHECK(group.kind==SequenceGroup::Kind::Focus);
+  auto irregular=std::vector<FrameInfo>{frame(0),frame(1),frame(2)};
+  irregular[2].focusPosition=131;
+  CHECK(detectSequences(irregular,options).front().kind==SequenceGroup::Kind::Burst);
+  // Optional owner's samples stay outside the repository; assert real probe metadata.
+  if (const char* samples = std::getenv("DAPPLE_FOCUS_SAMPLE_DIR")) {
+    std::vector<FrameInfo> actual;
+    const char* names[] = {"DSC00001.ARW","DSC00002.ARW","DSC00012.ARW","DSC00033.ARW"};
+    const int positions[] = {132,133,142,255};
+    for (int i=0;i<4;++i) {
+      auto info=probeFrame(fs::path(samples)/names[i]); CHECK(info.has_value());
+      if(info) {
+        std::printf("    real focus %s make=%s ordinal=%lld length=%d position=%d ISO=%.0f\n",names[i],info->meta.make.c_str(),info->sequenceImageNumber,info->sequenceLength,info->focusPosition,info->meta.iso);
+        CHECK(info->meta.make=="Sony"); CHECK(info->focusPosition==positions[i]); CHECK(info->sequenceLength==50); actual.push_back(*info);
+      }
+    }
+    const auto groups=detectSequences(actual,options);
+    CHECK(groups.size()==1);
+    if(!groups.empty()) CHECK(groups.front().kind==SequenceGroup::Kind::Focus && groups.front().expectedCount==50 && groups.front().indices.size()==4);
+  }
+}
+
 void testJpegCaptureEvidence() {
   const auto dir = outDir() / "capture_exif"; fs::create_directories(dir);
   const auto plain = dir / "plain.jpg";
@@ -2219,6 +2297,7 @@ int main() {
 #endif
       {"sequence detection", testSequenceDetection},
       {"sequence burst evidence", testBurstSequenceEvidence},
+      {"sequence focus evidence", testFocusSequenceEvidence},
       {"JPEG capture evidence", testJpegCaptureEvidence},
       {"decoder preview handoff", testDecoderPreviewHandoff},
       {"JPEG HDR no EXIF gain", testJpegHdrNoExifGain},

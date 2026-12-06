@@ -200,14 +200,16 @@ struct FrameInfo {
   long long sequenceImageNumber = 0;  // running number of the shooting sequence
   int sequenceLength = 0;             // shots in the sequence
   long long sequenceFileNumber = 0;
-  int releaseMode = -1;               // Sony ReleaseMode2: 2/23 exposure bracketing, 9 HDR, 7/15 sweep panorama
+  int releaseMode = -1;               // Sony: 2/23 bracket, 9 HDR, 7/15 panorama; 23 needs focus evidence to distinguish focus brackets
+  int focusPosition = -1;             // Sony FocusPosition2, relative lens position; -1 when unavailable
   std::string orientationKey;         // sensor w x h
 };
 
 Result<FrameInfo> probeFrame(const std::filesystem::path& path);
 
 struct SequenceGroup {
-  enum class Kind { Bracket, Panorama, Burst } kind = Kind::Bracket;
+  enum class Kind { Bracket, Panorama, Burst, Focus } kind = Kind::Bracket;
+  int expectedCount = 0;              // camera-declared sequence length, independent of received members
   std::vector<int> indices;            // indices into the input list, capture order
   std::vector<std::string> paths;
   std::vector<double> evSteps;         // per frame, stops relative to the group's first frame
@@ -227,7 +229,7 @@ struct DetectOptions {
 };
 
 // `files` may be any mix of supported images in any order; frames are sorted by capture time internally.
-// Groups never share frames; brackets win over panoramas for the same frames.
+// Groups never share frames; camera-confirmed focus sequences precede exposure/panorama inference.
 std::vector<SequenceGroup> detectSequences(const std::vector<FrameInfo>& frames, const DetectOptions& options = {},
                                            const MergeControl& control = {});
 

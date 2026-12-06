@@ -1,6 +1,6 @@
 import '../models.dart';
 
-/// A bracket set or panorama sequence found by `dapple_detect_sequences_json`, mapped to library photos.
+/// A camera capture sequence found by `dapple_detect_sequences_json`, mapped to original library photos.
 class DetectedGroup {
   DetectedGroup({
     required this.kind,
@@ -9,9 +9,10 @@ class DetectedGroup {
     required this.evSteps,
     required this.startMs,
     this.reason = '',
+    this.expectedCount = 0,
   });
 
-  /// "bracket" | "panorama"
+  /// "bracket" | "panorama" | "burst" | "focus"
   final String kind;
   final double confidence;
   final List<String> photoIds;
@@ -20,22 +21,27 @@ class DetectedGroup {
   final List<double?> evSteps;
   final int startMs;
   final String reason;
+  final int expectedCount;
 
   bool get isBracket => kind == 'bracket';
   bool get isBurst => kind == 'burst';
   bool get isPanorama => kind == 'panorama';
+  bool get isFocus => kind == 'focus';
+  String get countLabel => expectedCount > length ? '$length/$expectedCount 张' : '$length 张';
+  String get collectionLabel => isFocus ? '对焦包围' : isBracket ? '包围曝光' : isBurst ? '连拍集合' : '全景集合';
   int get length => photoIds.length;
   String get key => '$kind:${photoIds.join(',')}';
 
   /// "−2 / 0 / +2 EV" (bracket) or "水平拍摄" (panorama).
   String get subtitle {
+    if (isFocus) return '焦点逐步变化';
     if (!isBracket) return '连续拍摄';
     final l = [for (final e in evSteps) ?e]..sort();
     if (l.isEmpty) return '包围曝光';
     return '${l.map(evNumber).join(' / ')} EV';
   }
 
-  String get title => isBracket ? 'HDR · $length 张包围曝光' : isBurst ? '连拍 · $length 张' : '全景 · $length 张连续';
+  String get title => isFocus ? '对焦包围 · $countLabel' : isBracket ? 'HDR · $length 张包围曝光' : isBurst ? '连拍 · $countLabel' : '全景 · $length 张连续';
 
   Map<String, dynamic> toJson() => {
         'kind': kind,
@@ -44,6 +50,7 @@ class DetectedGroup {
         'ev': evSteps,
         'startMs': startMs,
         'reason': reason,
+        'expectedCount': expectedCount,
       };
 
   factory DetectedGroup.fromJson(Map<String, dynamic> j) => DetectedGroup(
@@ -53,6 +60,7 @@ class DetectedGroup {
         evSteps: [for (final e in j['ev'] as List) (e as num?)?.toDouble()],
         startMs: (j['startMs'] as num).toInt(),
         reason: (j['reason'] as String?) ?? '',
+        expectedCount: (j['expectedCount'] as num?)?.toInt() ?? 0,
       );
 }
 
@@ -69,13 +77,13 @@ String evNumber(double ev) {
 List<DetectedGroup> parseDetection(Map<String, dynamic> json, Map<String, String> idByPath, Map<String, int> timeById) {
   final out = <DetectedGroup>[];
   final candidates = [...(json['groups'] as List? ?? const [])];
-  int priority(dynamic g) => switch ((g as Map)['kind']) { 'bracket' => 0, 'panorama' => 1, _ => 2 };
+  int priority(dynamic g) => switch ((g as Map)['kind']) { 'bracket' => 0, 'focus' => 1, 'panorama' => 2, _ => 3 };
   candidates.sort((a, b) => priority(a).compareTo(priority(b)));
   final claimed = <String>{};
   for (final g in candidates) {
     final m = (g as Map).cast<String, dynamic>();
     final kind = m['kind'];
-    if (kind != 'bracket' && kind != 'panorama' && kind != 'burst') continue;
+    if (kind != 'bracket' && kind != 'panorama' && kind != 'burst' && kind != 'focus') continue;
     final conf = (m['confidence'] as num?)?.toDouble() ?? 0;
     final ids = <String>[];
     final evs = <double?>[];
@@ -101,6 +109,7 @@ List<DetectedGroup> parseDetection(Map<String, dynamic> json, Map<String, String
         photoIds: ids,
         evSteps: evs,
         startMs: start,
+        expectedCount: (m['expectedCount'] as num?)?.toInt() ?? 0,
         reason: (m['reason'] as String?) ?? ''));
   }
   return out;
@@ -117,8 +126,8 @@ void applyGroupBadges(Iterable<DetectedGroup> groups, Photo? Function(String id)
         final e = g.evSteps[i];
         ph.badge = e == null ? 'EV' : '${evNumber(e)} EV';
       } else {
-        ph.kind = g.isBurst ? PhotoKind.burst : PhotoKind.frame;
-        ph.badge = '${i + 1}/${g.length}';
+        ph.kind = g.isFocus ? PhotoKind.focusBracket : g.isBurst ? PhotoKind.burst : PhotoKind.frame;
+        ph.badge = '${i + 1}/${g.expectedCount > g.length ? g.expectedCount : g.length}';
       }
     }
   }

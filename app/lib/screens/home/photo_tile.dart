@@ -208,6 +208,7 @@ class PhotoTile extends StatelessWidget {
       case PhotoKind.bracket:
       case PhotoKind.frame:
       case PhotoKind.burst:
+      case PhotoKind.focusBracket:
         return pill(photo.badge ?? '');
       case PhotoKind.video:
         return Row(mainAxisSize: MainAxisSize.min, children: [

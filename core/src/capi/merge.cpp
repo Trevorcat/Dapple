@@ -366,7 +366,8 @@ char* dapple_detect_sequences_json(const char* const* paths, int32_t count, cons
                ",\"shutter\":" + n(f.meta.shutterSeconds) + ",\"aperture\":" + n(f.meta.aperture) + ",\"focalLength\":" + n(f.meta.focalLengthMm) +
                ",\"sequence\":" +
                (f.hasSequence ? "{\"length\":" + std::to_string(f.sequenceLength) + ",\"number\":" + std::to_string(f.sequenceImageNumber) +
-                                    ",\"file\":" + std::to_string(f.sequenceFileNumber) + ",\"releaseMode\":" + std::to_string(f.releaseMode) + "}"
+                                    ",\"file\":" + std::to_string(f.sequenceFileNumber) + ",\"releaseMode\":" + std::to_string(f.releaseMode) +
+                                    ",\"focusPosition\":" + (f.focusPosition >= 0 ? std::to_string(f.focusPosition) : "null") + "}"
                               : std::string("null")) + "}";
         }
         j += "],\"groups\":[";
@@ -374,7 +375,8 @@ char* dapple_detect_sequences_json(const char* const* paths, int32_t count, cons
           const auto& gr = groups[g];
           j += (g ? "," : "");
           j += std::string("{\"kind\":") + (gr.kind == SequenceGroup::Kind::Bracket ? "\"bracket\"" :
-              gr.kind == SequenceGroup::Kind::Burst ? "\"burst\"" : "\"panorama\"") +
+              gr.kind == SequenceGroup::Kind::Burst ? "\"burst\"" : gr.kind == SequenceGroup::Kind::Focus ? "\"focus\"" : "\"panorama\"") +
+               ",\"expectedCount\":" + std::to_string(gr.expectedCount) +
                ",\"confidence\":" + n(gr.confidence) + ",\"reason\":" + q(gr.reason) + ",\"start\":" + std::to_string(gr.startTime) +
                ",\"end\":" + std::to_string(gr.endTime) + ",\"frames\":[";
           for (std::size_t i = 0; i < gr.indices.size(); ++i)
