@@ -9,6 +9,9 @@ import 'package:xml/xml.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../../platform/sony_camera.dart';
+import 'sony_control.dart';
+import 'sony_frame_metadata.dart';
+import 'sony_properties.dart';
 
 /// The initiator belongs to this app installation, across cameras and pages.
 /// Serialize first access so concurrent views cannot register different IDs.
@@ -208,6 +211,9 @@ class SonyPtpSession {
   Future<void>? _closeFuture;
   bool _connectStarted = false;
   Set<int> _controlCodes = {};
+  SonyPropertyDataset? _properties;
+  Future<SonyPropertyDataset>? _propertiesRequest;
+  Uint8List? _propertyBytes;
   bool get connected => !_closing && _command != null && _event != null;
   final _closed = StreamController<void>.broadcast();
   Stream<void> get disconnected => _closed.stream;
@@ -361,25 +367,103 @@ class SonyPtpSession {
     }
   }
 
-  Future<String> liveViewUrl() async {
-    final data = await operation(0x9209, [0]);
-    debugPrint('SonyLiveView stage=property_dataset bytes=${data.length}');
+  /// Shares both the parsed dataset and any in-flight request per session.
+  Future<SonyPropertyDataset> deviceProperties({bool force = false}) {
+    final pending = _propertiesRequest;
+    if (pending != null) return pending;
+    final cached = _properties;
+    if (!force && cached != null) return Future.value(cached);
+    return _propertiesRequest = _loadDeviceProperties();
+  }
+
+  Future<SonyPropertyDataset> _loadDeviceProperties() async {
     try {
-      final url = propertyLiveViewUrl(data, controlCodes: _controlCodes);
-      debugPrint('SonyLiveView stage=property_parse result=accepted');
-      return url;
-    } on _SonyPropertyParseException catch (error) {
-      debugPrint(
-        'SonyLiveView stage=property_parse error=FormatException ${error.diagnostic}',
-      );
-      await _capturePropertyFailure(data, _controlCodes);
-      rethrow;
-    } on UnsupportedError {
+      final data = await operation(0x9209, [0]);
+      debugPrint('SonyLiveView stage=property_dataset bytes=${data.length}');
+      try {
+        final properties = SonyPropertyDataset.parse(
+          data,
+          controlCodes: _controlCodes,
+        );
+        _propertyBytes = data;
+        _properties = properties;
+        debugPrint('SonyLiveView stage=property_parse result=accepted');
+        return properties;
+      } on FormatException {
+        debugPrint('SonyLiveView stage=property_parse error=FormatException');
+        await _capturePropertyFailure(data, _controlCodes);
+        rethrow;
+      }
+    } finally {
+      _propertiesRequest = null;
+    }
+  }
+
+  Future<String> liveViewUrl() async {
+    final properties = await deviceProperties();
+    final url = properties.liveViewUrl;
+    if (url == null) {
       debugPrint(
         'SonyLiveView stage=property_parse error=UnsupportedError reason=missing_enabled_liveview_url',
       );
-      await _capturePropertyFailure(data, _controlCodes);
-      rethrow;
+      await _capturePropertyFailure(_propertyBytes!, _controlCodes);
+      throw UnsupportedError(
+        'Camera does not expose an enabled live-view URL property',
+      );
+    }
+    return url;
+  }
+
+  /// Encodes the complete DataOut phase without opening a transport.
+  static List<Uint8List> controlPackets(SonyControlCommand command, int tx) {
+    final parameters = command.parameters;
+    final request = ByteData(10 + parameters.length * 4)
+      ..setUint32(0, command.dataPhase, Endian.little)
+      ..setUint16(4, command.opcode, Endian.little)
+      ..setUint32(6, tx, Endian.little);
+    for (var i = 0; i < parameters.length; i++) {
+      request.setUint32(10 + i * 4, parameters[i], Endian.little);
+    }
+    final start = ByteData(12)
+      ..setUint32(0, tx, Endian.little)
+      ..setUint64(4, command.data.length, Endian.little);
+    final end = ByteData(4)..setUint32(0, tx, Endian.little);
+    final transaction = end.buffer.asUint8List();
+    return [
+      SonyPtpPacket(6, request.buffer.asUint8List()).encode(),
+      SonyPtpPacket(9, start.buffer.asUint8List()).encode(),
+      SonyPtpPacket(
+        10,
+        Uint8List.fromList([...transaction, ...command.data]),
+      ).encode(),
+      SonyPtpPacket(11, transaction).encode(),
+    ];
+  }
+
+  Future<void> control(SonyControlCommand command) async {
+    if (_operationActive) {
+      throw StateError('A PTP operation is already running');
+    }
+    if (_closing || _command == null) {
+      throw StateError('PTP command session is closed');
+    }
+    _operationActive = true;
+    try {
+      final tx = ++_tx;
+      for (final packet in controlPackets(command, tx)) {
+        _command!.add(packet);
+      }
+      final response = await _reader!.packet().timeout(timeout);
+      if (response.type != 7 || response.payload.length < 6) {
+        throw const FormatException('Unexpected PTP control response');
+      }
+      final data = ByteData.sublistView(response.payload);
+      if (data.getUint32(2, Endian.little) != tx ||
+          data.getUint16(0, Endian.little) != 0x2001) {
+        throw StateError('Camera rejected PTP operation 0x9207');
+      }
+    } finally {
+      _operationActive = false;
     }
   }
 
@@ -833,6 +917,14 @@ class SonyFrameStream {
   HttpClient? _client;
   SonyByteReader? _reader;
   bool _closed = false;
+  final _liveFrames = StreamController<SonyLiveViewFrame>.broadcast();
+
+  /// Emitted while [read] consumes the single HTTP frame stream.
+  Stream<SonyLiveViewFrame> get liveFrames => _liveFrames.stream;
+
+  static SonyLiveViewFrame parseFrame(Uint8List bytes) =>
+      SonyFrameMetadataParser.parse(bytes);
+
   static int frameLength(Uint8List header) {
     final d = ByteData.sublistView(header);
     final image = d.getUint32(0, Endian.little),
@@ -875,11 +967,14 @@ class SonyFrameStream {
         if (header == null) return;
         final length = frameLength(header);
         final rest = (await _reader!.read(length - 16))!;
-        final d = ByteData.sublistView(header),
-            offset = d.getUint32(0, Endian.little) - 16,
-            size = d.getUint32(4, Endian.little);
-        yield Uint8List.fromList(rest.sublist(offset, offset + size));
+        final frame = parseFrame(Uint8List.fromList([...header, ...rest]));
+        if (_closed) return;
+        _liveFrames.add(frame);
+        yield frame.jpeg;
       }
+    } catch (error, stack) {
+      if (!_closed) _liveFrames.addError(error, stack);
+      rethrow;
     } finally {
       await close();
     }
@@ -889,6 +984,8 @@ class SonyFrameStream {
     _closed = true;
     _client?.close(force: true);
     await _reader?.close();
+    // A paused metadata listener must not block transport shutdown.
+    if (!_liveFrames.isClosed) unawaited(_liveFrames.close());
   }
 }
 
@@ -937,10 +1034,24 @@ class SonyLiveView {
   SonyFrameStream? _stream;
   StreamSubscription<void>? _sessionClosed;
   StreamSubscription<Uint8List>? _framesSub;
+  StreamSubscription<SonyLiveViewFrame>? _liveFramesSub;
+  SonyPropertyDataset? _properties;
   HttpClient? _discovery;
   int _generation = 0;
   final _frames = StreamController<Uint8List>.broadcast();
+  final _liveFrames = StreamController<SonyLiveViewFrame>.broadcast();
   Stream<Uint8List> get frames => _frames.stream;
+  Stream<SonyLiveViewFrame> get liveFrames => _liveFrames.stream;
+  SonyPropertyDataset? get properties => _properties;
+
+  Future<void> control(SonyControlCommand command) async {
+    final session = _session;
+    if (session == null || !session.connected) {
+      throw StateError('Live view is not connected');
+    }
+    await session.control(command);
+  }
+
   Future<void> start(Uri descriptionUrl) async {
     await stop();
     final generation = _generation;
@@ -1033,8 +1144,12 @@ class SonyLiveView {
       _sessionClosed = _session!.disconnected.listen((_) {
         if (generation != _generation) return;
         _frames.addError(StateError('Camera control session closed'));
+        _liveFrames.addError(StateError('Camera control session closed'));
         unawaited(stop());
       });
+      final properties = await _session!.deviceProperties();
+      checkCancelled();
+      _properties = properties;
       _stream = SonyFrameStream(timeout: timeout);
       final liveView =
           description.liveView ??
@@ -1043,6 +1158,14 @@ class SonyLiveView {
             await _session!.liveViewUrl(),
           );
       checkCancelled();
+      _liveFramesSub = _stream!.liveFrames.listen(
+        (frame) {
+          if (generation == _generation) _liveFrames.add(frame);
+        },
+        onError: (Object error, StackTrace stack) {
+          if (generation == _generation) _liveFrames.addError(error, stack);
+        },
+      );
       _framesSub = _stream!
           .read(_route?.mapUrl(liveView) ?? liveView)
           .listen(
@@ -1057,6 +1180,7 @@ class SonyLiveView {
             onDone: () {
               if (generation != _generation) return;
               _frames.addError(StateError('Camera live-view stream ended'));
+              _liveFrames.addError(StateError('Camera live-view stream ended'));
               unawaited(stop());
             },
           );
@@ -1074,17 +1198,21 @@ class SonyLiveView {
     final sessionClosed = _sessionClosed,
         stream = _stream,
         framesSub = _framesSub,
+        liveFramesSub = _liveFramesSub,
         session = _session,
         route = _route,
         discovery = _discovery;
     _sessionClosed = null;
     _stream = null;
     _framesSub = null;
+    _liveFramesSub = null;
+    _properties = null;
     _session = null;
     _route = null;
     _discovery = null;
     discovery?.close(force: true);
     await sessionClosed?.cancel();
+    await liveFramesSub?.cancel();
     await stream?.close();
     // The HTTP transport is already closed. An async generator can still be
     // waiting for its pending request future; do not hold Stop behind that.
@@ -1097,6 +1225,7 @@ class SonyLiveView {
   Future<void> dispose() async {
     await stop();
     await _frames.close();
+    await _liveFrames.close();
   }
 }
 

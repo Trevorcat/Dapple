@@ -1,12 +1,14 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 
 import '../../platform/sony_camera.dart';
 import '../../services/sony/sony_liveview.dart';
+import '../../services/sony/sony_control.dart';
+import '../../services/sony/sony_frame_metadata.dart';
 import '../../services/sony/sony_ssh.dart';
 import '../../state/sony_connection.dart'
     show
@@ -21,6 +23,7 @@ import '../../widgets/controls.dart';
 import '../../widgets/icons.dart';
 import '../../widgets/photo_art.dart';
 import '../editor/editor_page.dart';
+import 'sony_camera_hud.dart';
 
 class SonyViewfinderPage extends StatefulWidget {
   const SonyViewfinderPage({
@@ -60,25 +63,76 @@ class _Attempt {
   _Attempt(this.view, this.cancelled);
   final SonyLiveView view;
   final Completer<void> cancelled;
-  StreamSubscription<Uint8List>? subscription;
+  StreamSubscription<SonyLiveViewFrame>? subscription;
   SonyViewfinderNetworkSession? network;
   StreamSubscription<void>? networkLost;
-  Uint8List? pendingFrame;
+  SonyLiveViewFrame? pendingFrame;
   bool decoding = false;
+  bool ready = false;
+  bool closing = false;
+  bool focusHeld = false;
+  bool shutterBusy = false;
+  int frameCount = 0;
+  int _pendingControls = 0;
+  bool get controlBusy => _pendingControls > 0;
+  Future<void> _controls = Future<void>.value();
+
+  Future<bool> send(SonyControlCommand command) async {
+    var success = false;
+    try {
+      await view.control(command);
+      success = true;
+    } catch (_) {
+      // Control failures never disclose transport payloads or credentials.
+    }
+    if (kDebugMode) {
+      debugPrint('SonyLiveView control=${command.code} '
+          'value=${command.data.first} result=${success ? 'success' : 'failure'}');
+    }
+    return success;
+  }
+
+  Future<void> enqueue(Future<void> Function() action) {
+    _pendingControls++;
+    return _controls = _controls.then((_) async {
+      try {
+        await action();
+      } finally {
+        _pendingControls--;
+      }
+    });
+  }
+
+  void releaseFocus() {
+    if (!focusHeld) return;
+    focusHeld = false;
+    // A release is cleanup: queue it even while the press is still in flight.
+    unawaited(enqueue(() async {
+      await send(SonyControlCommand.releaseS1());
+    }));
+  }
+
   Future<void>? _closing;
   Future<void> close() => _closing ??= _close();
   Future<void> _close() async {
+    closing = true;
+    ready = false;
+    releaseFocus();
     pendingFrame = null;
-    if (!cancelled.isCompleted) cancelled.complete();
     final cancelFrames = subscription?.cancel();
     final cancelNetworkEvents = networkLost?.cancel();
+    await _controls;
+    // Cancelling the route can close SSH; finish button cleanup first.
+    if (!cancelled.isCompleted) cancelled.complete();
     try {
       await view.dispose();
     } catch (_) {
       /* transport teardown is best effort */
     }
-    await cancelFrames;
-    await cancelNetworkEvents;
+    // Best effort: a paused/closed transport stream can leave these futures
+    // pending, and teardown must not stall the page.
+    unawaited(cancelFrames);
+    unawaited(cancelNetworkEvents);
     try {
       await network?.close();
     } catch (error) {
@@ -92,7 +146,10 @@ class _Attempt {
 class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
   late final _host = TextEditingController(text: widget.initialHost);
   _Attempt? _attempt;
+  Future<void> _teardown = Future<void>.value();
   ui.Image? _image;
+  SonyFrameMetadata? _metadata;
+  SonyCameraInfo _info = const SonyCameraInfo();
   bool _running = false;
   String _status = '点击开始取景，连接相机。';
   int _generation = 0;
@@ -122,15 +179,27 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
   void _replaceImage(ui.Image? image) {
     final previous = _image;
     _image = image;
+    if (image == null) _metadata = null;
     previous?.dispose();
   }
 
   bool _current(_Attempt attempt) =>
       mounted && _running && identical(_attempt, attempt);
 
-  void _queueFrame(_Attempt attempt, Uint8List bytes) {
+  Future<void> _closeAttempt(_Attempt? attempt) => _teardown =
+      Future.wait<void>([
+        _teardown,
+        if (attempt != null) attempt.close(),
+      ]).then((_) {});
+
+  void _queueFrame(_Attempt attempt, SonyLiveViewFrame frame) {
     if (!_current(attempt)) return;
-    attempt.pendingFrame = bytes;
+    attempt.pendingFrame = frame;
+    if (kDebugMode && ++attempt.frameCount % 30 == 0) {
+      debugPrint('SonyLiveView metadata af=${frame.metadata.afFrames.length} '
+          'level=${frame.metadata.level?.status} '
+          'levelError=${frame.metadata.level?.errorInformation}');
+    }
     if (!attempt.decoding) unawaited(_decodeFrames(attempt));
   }
 
@@ -138,13 +207,13 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
     attempt.decoding = true;
     try {
       while (_current(attempt) && attempt.pendingFrame != null) {
-        final bytes = attempt.pendingFrame!;
+        final frame = attempt.pendingFrame!;
         attempt.pendingFrame = null;
         ui.ImmutableBuffer? buffer;
         ui.ImageDescriptor? descriptor;
         ui.Codec? codec;
         try {
-          buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+          buffer = await ui.ImmutableBuffer.fromUint8List(frame.jpeg);
           descriptor = await ui.ImageDescriptor.encoded(buffer);
           if (descriptor.width < 1 ||
               descriptor.height < 1 ||
@@ -163,6 +232,7 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
           }
           setState(() {
             _replaceImage(image);
+            _metadata = frame.metadata;
             _status = '实时画面';
           });
           _phase(SonyViewfinderPhase.streaming, attempt);
@@ -174,7 +244,7 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
               _status = '相机画面无法解码，请重试';
             });
             _phase(SonyViewfinderPhase.failed, attempt, error: _status);
-            unawaited(attempt.close());
+            unawaited(_closeAttempt(attempt));
           }
           return;
         } finally {
@@ -192,7 +262,7 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
     final generation = ++_generation;
     final old = _attempt;
     _attempt = null;
-    await old?.close();
+    await _closeAttempt(old);
     if (!mounted || generation != _generation) return;
     final cancelled = Completer<void>();
     final view =
@@ -216,7 +286,7 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
     final attempt = _Attempt(view, cancelled);
     _attempt = attempt;
     _phase(SonyViewfinderPhase.connecting, attempt);
-    attempt.subscription = view.frames.listen(
+    attempt.subscription = view.liveFrames.listen(
       (frame) => _queueFrame(attempt, frame),
       onError: (Object error) {
         debugPrint(
@@ -229,12 +299,13 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
             _status = '取景连接已中断，请检查相机与网络后重试';
           });
           _phase(SonyViewfinderPhase.failed, attempt, error: _status);
-          unawaited(attempt.close());
+          unawaited(_closeAttempt(attempt));
         }
       },
     );
     setState(() {
       _running = true;
+      _info = const SonyCameraInfo();
       _replaceImage(null);
       _status = '正在查找相机并建立取景连接…';
     });
@@ -274,7 +345,7 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
               _status = '相机 Wi-Fi 已断开，请重新连接。';
             });
             _phase(SonyViewfinderPhase.failed, attempt, error: _status);
-            unawaited(attempt.close());
+            unawaited(_closeAttempt(attempt));
           }
         });
         stage = 'discovery';
@@ -287,7 +358,7 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
           ),
         ]);
         if (!mounted || generation != _generation) {
-          await attempt.close();
+          await _closeAttempt(attempt);
           return;
         }
         stage = 'discovery';
@@ -333,14 +404,28 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
         }
       }
       if (!mounted || generation != _generation) {
-        await attempt.close();
+        await _closeAttempt(attempt);
         return;
       }
       stage = 'liveview_session';
       await view.start(description);
       if (!mounted || generation != _generation) {
-        await attempt.close();
+        await _closeAttempt(attempt);
         return;
+      }
+      if (!_current(attempt) || attempt.closing) return;
+      attempt.ready = true;
+      final properties = view.properties;
+      setState(() {
+        _info = properties == null
+            ? const SonyCameraInfo()
+            : SonyCameraInfo.fromProperties(properties);
+      });
+      if (kDebugMode && properties != null) {
+        debugPrint('SonyLiveView properties count=${properties.properties.length} '
+            'aperture=${_info.aperture != null} shutter=${_info.shutter != null} '
+            'iso=${_info.iso != null} battery=${_info.batteryPercent != null} '
+            'mode=${_info.mode != null} remaining=${_info.shotsRemaining != null}');
       }
       if (_image == null && _current(attempt)) {
         setState(() => _status = '已连接，正在等待相机画面…');
@@ -362,7 +447,7 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
         });
         _phase(SonyViewfinderPhase.failed, attempt, error: _status);
       }
-      await attempt.close();
+      await _closeAttempt(attempt);
     }
   }
 
@@ -376,7 +461,44 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
       _replaceImage(null);
     });
     _phase(SonyViewfinderPhase.idle, attempt);
-    await attempt?.close();
+    await _closeAttempt(attempt);
+  }
+
+  bool _canControl(_Attempt? attempt) =>
+      attempt != null && _current(attempt) && attempt.ready &&
+      !attempt.closing && _image != null && !attempt.controlBusy;
+
+  void _focusDown() {
+    final attempt = _attempt;
+    if (attempt == null || !_canControl(attempt) || attempt.focusHeld) return;
+    attempt.focusHeld = true;
+    unawaited(attempt.enqueue(() async {
+      await attempt.send(SonyControlCommand.pressS1());
+    }));
+  }
+
+  void _focusUp() => _attempt?.releaseFocus();
+
+  Future<void> _shutter() async {
+    final attempt = _attempt;
+    if (attempt == null || !_canControl(attempt)) return;
+    setState(() => attempt.shutterBusy = true);
+    var success = true;
+    await attempt.enqueue(() async {
+      success = await attempt.send(SonyControlCommand.pressS2());
+      // Keep release in the same serialized operation, including on failure.
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      final released = await attempt.send(SonyControlCommand.releaseS2());
+      success = success && released;
+    });
+    attempt.shutterBusy = false;
+    if (!_current(attempt) || !mounted) return;
+    setState(() {});
+    if (!success) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('快门操作失败，请重试')),
+      );
+    }
   }
 
   @override
@@ -386,10 +508,47 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
     _attempt = null;
     _phase(SonyViewfinderPhase.idle, attempt);
     _replaceImage(null);
-    if (attempt != null) unawaited(attempt.close());
+    if (attempt != null) unawaited(_closeAttempt(attempt));
     _host.dispose();
     super.dispose();
   }
+
+  Widget _video(DC colors) => LayoutBuilder(
+    builder: (context, constraints) {
+      final imageSize = Size(_image!.width.toDouble(), _image!.height.toDouble());
+      final canvasSize = constraints.biggest;
+      final fitted = applyBoxFit(BoxFit.contain, imageSize, canvasSize);
+      final bounds = Alignment.center.inscribe(
+        fitted.destination, Offset.zero & canvasSize,
+      );
+      return Stack(
+        fit: StackFit.expand,
+        children: [
+          RawImage(image: _image, fit: BoxFit.contain),
+          if (_metadata != null)
+            Positioned.fromRect(
+              rect: bounds,
+              child: IgnorePointer(
+                child: CustomPaint(
+                  painter: SonyHudOverlay(
+                    metadata: _metadata!, imageSize: imageSize, colors: colors,
+                    // Raw level axes have no hardware-verified calibration.
+                  ),
+                ),
+              ),
+            ),
+          Positioned(
+            top: bounds.top, left: bounds.left,
+            width: bounds.width,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: bounds.height),
+              child: SingleChildScrollView(child: SonyHudInfoBar(info: _info)),
+            ),
+          ),
+        ],
+      );
+    },
+  );
 
   Future<void> _openRecent(Photo photo) async {
     await _stop();
@@ -580,7 +739,7 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
                                     ),
                                   ),
                                 )
-                              : RawImage(image: _image, fit: BoxFit.contain),
+                              : _video(c),
                         ),
                       ),
                     ),
@@ -596,6 +755,17 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
+                            SonyHudControls(
+                              onFocusDown: _focusDown,
+                              onFocusUp: _focusUp,
+                              onShutter: () => unawaited(_shutter()),
+                              disabled: !_running || _image == null ||
+                                  _attempt?.ready != true || _attempt?.closing == true,
+                              // Do not invalidate a held pointer when sending S1.
+                              // The owner guards all commands, including stale callbacks.
+                              busy: _attempt?.shutterBusy ?? false,
+                            ),
+                            const SizedBox(height: Sp.s),
                             if (_image != null)
                               Padding(
                                 padding: const EdgeInsets.only(bottom: Sp.s),

@@ -4,6 +4,10 @@ import 'dart:ui' as ui;
 
 import 'package:dapple/screens/home/sony_viewfinder_page.dart';
 import 'package:dapple/services/sony/sony_liveview.dart';
+import 'package:dapple/services/sony/sony_control.dart';
+import 'package:dapple/services/sony/sony_frame_metadata.dart';
+import 'package:dapple/services/sony/sony_properties.dart';
+import 'package:dapple/screens/home/sony_camera_hud.dart';
 import 'package:dapple/platform/sony_camera.dart';
 import 'package:dapple/state/sony_connection.dart';
 import 'package:dapple/state/app_state.dart';
@@ -27,14 +31,35 @@ Widget themedApp({ThemeData? theme, required Widget home}) => RepaintBoundary(
 
 class FakeView extends SonyLiveView {
   final source = StreamController<Uint8List>.broadcast();
+  final commands = <SonyControlCommand>[];
+  final commandTimes = <Duration>[];
+  Duration Function()? now;
+  Completer<void>? sending;
+  Completer<void>? starting;
+  bool failControls = false;
+  SonyPropertyDataset? propertyTable;
   int starts = 0, stops = 0;
   Uri? lastDescription;
   @override
   Stream<Uint8List> get frames => source.stream;
   @override
+  Stream<SonyLiveViewFrame> get liveFrames => source.stream.map(
+    (bytes) => SonyLiveViewFrame(jpeg: bytes, metadata: testMetadata),
+  );
+  @override
+  SonyPropertyDataset? get properties => propertyTable;
+  @override
+  Future<void> control(SonyControlCommand command) async {
+    commands.add(command);
+    commandTimes.add(now?.call() ?? Duration.zero);
+    await sending?.future;
+    if (failControls) throw StateError('control failed');
+  }
+  @override
   Future<void> start(Uri descriptionUrl) async {
     lastDescription = descriptionUrl;
     starts++;
+    await starting?.future;
   }
 
   @override
@@ -43,6 +68,31 @@ class FakeView extends SonyLiveView {
     await source.close();
   }
 }
+
+final testMetadata = SonyFrameMetadata(
+  header: const SonyFrameHeader(coordinateType: 1, version: 1),
+  afLockStatus: 0,
+  afFrames: const [], faceFrames: const [], trackingFrames: const [],
+  level: null, eFramingFrames: const [],
+);
+
+Future<void> startView(WidgetTester tester, FakeView view) async {
+  await tester.pumpWidget(themedApp(home: SonyViewfinderPage(
+    viewFactory: () => view,
+    findDescription: (_) async => Uri.parse('http://192.168.1.5/dd.xml'),
+  )));
+  await tester.tap(find.text('开始取景'));
+  await tester.pumpAndSettle();
+}
+
+Future<void> showFrame(WidgetTester tester, FakeView view) async {
+  view.source.add((await tester.runAsync(validFrame))!);
+  await pumpDecode(tester);
+}
+
+List<(int, int)> controlSequence(FakeView view) => [
+  for (final command in view.commands) (command.code, command.data.first),
+];
 
 class PagePlatform extends ChannelSonyCameraPlatform {
   final source = StreamController<Map<dynamic, dynamic>>.broadcast();
@@ -76,6 +126,184 @@ Future<void> pumpDecode(WidgetTester tester) async {
 }
 
 void main() {
+  testWidgets('properties render info and missing properties stay safe', (tester) async {
+    final view = FakeView();
+    final data = ByteData(23)
+      ..setUint64(0, 1, Endian.little)
+      ..setUint16(8, 53790, Endian.little)
+      ..setUint16(10, 6, Endian.little)
+      ..setUint8(13, 1)
+      ..setUint32(18, 100, Endian.little);
+    view.propertyTable = SonyPropertyDataset.parse(data.buffer.asUint8List());
+    await startView(tester, view);
+    await showFrame(tester, view);
+    expect(find.text('ISO 100'), findsOneWidget);
+    expect(find.byType(SonyHudInfoBar), findsOneWidget);
+    final paint = tester.widgetList<CustomPaint>(find.byType(CustomPaint))
+        .where((paint) => paint.painter is SonyHudOverlay).single;
+    expect((paint.painter! as SonyHudOverlay).metadata, same(testMetadata));
+    final overlayBounds = tester.getRect(find.byWidget(paint));
+    final stageBounds = tester.getRect(find.byKey(const ValueKey('sony-viewfinder-stage')));
+    expect(overlayBounds.center, stageBounds.center);
+    expect(overlayBounds.width, overlayBounds.height);
+    expect(stageBounds.contains(overlayBounds.topLeft), isTrue);
+    expect(tester.getTopLeft(find.byType(SonyHudInfoBar)), overlayBounds.topLeft);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+    final empty = FakeView();
+    await startView(tester, empty);
+    await showFrame(tester, empty);
+    expect(find.textContaining('ISO '), findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('focus down and up send one ordered pair', (tester) async {
+    final view = FakeView();
+    await startView(tester, view);
+    await showFrame(tester, view);
+    final gesture = await tester.startGesture(tester.getCenter(find.text('半按对焦')));
+    await tester.pump();
+    expect(controlSequence(view), [(53953, 2)]);
+    await gesture.up();
+    await tester.pump();
+    expect(controlSequence(view), [(53953, 2), (53953, 1)]);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+    expect(view.commands, hasLength(2));
+  });
+
+  testWidgets('busy ignores controls and queues release after pending press', (tester) async {
+    final view = FakeView()..sending = Completer<void>();
+    await startView(tester, view);
+    await showFrame(tester, view);
+    final controls = tester.widget<SonyHudControls>(find.byType(SonyHudControls));
+    controls.onFocusDown();
+    controls.onFocusDown();
+    controls.onShutter();
+    controls.onFocusUp();
+    await tester.pump();
+    expect(controlSequence(view), [(53953, 2)]);
+    view.sending!.complete();
+    await tester.pump();
+    expect(controlSequence(view), [(53953, 2), (53953, 1)]);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('dispose releases held focus before disposing view', (tester) async {
+    final view = FakeView()..sending = Completer<void>();
+    await startView(tester, view);
+    await showFrame(tester, view);
+    await tester.startGesture(tester.getCenter(find.text('半按对焦')));
+    await tester.pumpWidget(const SizedBox());
+    expect(view.stops, 0);
+    view.sending!.complete();
+    await tester.pump();
+    expect(controlSequence(view), [(53953, 2), (53953, 1)]);
+    expect(view.stops, 1);
+  });
+
+  testWidgets('shutter serializes commands with minimum hold and ignores busy', (tester) async {
+    final view = FakeView()..now = (() => tester.binding.clock.now().difference(DateTime(2000)));
+    await startView(tester, view);
+    await showFrame(tester, view);
+    final controls = tester.widget<SonyHudControls>(find.byType(SonyHudControls));
+    controls.onShutter();
+    controls.onShutter();
+    controls.onFocusDown();
+    await tester.pump();
+    expect(controlSequence(view), [(53954, 2)]);
+    await tester.pump(const Duration(milliseconds: 119));
+    expect(view.commands, hasLength(1));
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(controlSequence(view), [(53954, 2), (53954, 1)]);
+    expect(view.commandTimes[1] - view.commandTimes[0], greaterThanOrEqualTo(const Duration(milliseconds: 120)));
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('idle connecting waiting and stopped pages ignore controls', (tester) async {
+    final view = FakeView()..starting = Completer<void>();
+    await tester.pumpWidget(themedApp(home: SonyViewfinderPage(
+      viewFactory: () => view,
+      findDescription: (_) async => Uri.parse('http://192.168.1.5/dd.xml'),
+    )));
+    void tryControls() {
+      final controls = tester.widget<SonyHudControls>(find.byType(SonyHudControls));
+      controls.onFocusDown();
+      controls.onFocusUp();
+      controls.onShutter();
+    }
+    tryControls();
+    await tester.tap(find.text('开始取景'));
+    await tester.pump();
+    tryControls();
+    await showFrame(tester, view);
+    tryControls();
+    expect(view.commands, isEmpty);
+    view.starting!.complete();
+    await tester.pump();
+    await tester.tap(find.text('停止取景'));
+    await tester.pumpAndSettle();
+    tryControls();
+    await tester.pump();
+    expect(view.commands, isEmpty);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('pointer cancellation releases focus exactly once', (tester) async {
+    final view = FakeView();
+    await startView(tester, view);
+    await showFrame(tester, view);
+    final gesture = await tester.startGesture(tester.getCenter(find.text('半按对焦')));
+    await tester.pump();
+    await gesture.cancel();
+    await tester.pump();
+    expect(controlSequence(view), [(53953, 2), (53953, 1)]);
+    expect(find.byType(SnackBar), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+    expect(view.commands, hasLength(2));
+  });
+
+  testWidgets('dispose during shutter waits for S2 release', (tester) async {
+    final view = FakeView();
+    await startView(tester, view);
+    await showFrame(tester, view);
+    await tester.tap(find.text('快门'));
+    await tester.pump();
+    await tester.pumpWidget(const SizedBox());
+    expect(view.stops, 0);
+    expect(controlSequence(view), [(53954, 2)]);
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(controlSequence(view), [(53954, 2), (53954, 1)]);
+    expect(view.stops, 1);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('focus failures stay silent and shutter failure reports once without retry', (tester) async {
+    final view = FakeView()..failControls = true;
+    await startView(tester, view);
+    await showFrame(tester, view);
+    await tester.tap(find.text('半按对焦'));
+    await tester.pump();
+    expect(controlSequence(view), [(53953, 2), (53953, 1)]);
+    expect(find.byType(SnackBar), findsNothing);
+    await tester.tap(find.text('快门'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    await tester.pump();
+    expect(controlSequence(view), [(53953, 2), (53953, 1), (53954, 2), (53954, 1)]);
+    expect(find.text('快门操作失败，请重试'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 1));
+    expect(view.commands, hasLength(4));
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
   testWidgets(
     'integrated entry starts automatically but streaming requires decoded pixels',
     (tester) async {
@@ -424,6 +652,10 @@ void main() {
       await tester.pump();
       await tester.tap(find.text('开始取景'));
       await tester.pump();
+      // The page serializes control cleanup and teardown before the next attempt.
+      for (var i = 0; i < 4; i++) {
+        await tester.pump();
+      }
       preparing.complete();
       await tester.pump();
       await tester.pump();
@@ -462,6 +694,10 @@ void main() {
     await tester.pump();
     first.complete(Uri.parse('http://192.168.1.5/dd.xml'));
     await tester.pump();
+    // Allow the queued control cleanup and teardown before the new view.
+    for (var i = 0; i < 4; i++) {
+      await tester.pump();
+    }
     expect(views.length, 2);
     expect(views[1].starts, 1);
     expect(views[1].stops, 0);
