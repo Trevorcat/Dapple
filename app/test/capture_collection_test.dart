@@ -118,7 +118,7 @@ void main() {
     expect(app.detected.single.kind, 'burst');
     expect(app.captureCollections, isEmpty);
     final saved = jsonDecode(File('${dir.path}/detected1.json').readAsStringSync());
-    expect(saved['version'], 3);
+    expect(saved['version'], 4);
     expect(saved['dismissed'], ['old-card']);
     expect(saved['ungrouped'], ['0', '1', '2']);
     await app.runDetection(); expect(detector.scans, 1);

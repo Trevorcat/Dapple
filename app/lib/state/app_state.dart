@@ -1857,6 +1857,9 @@ class AppState extends ChangeNotifier {
   bool get detecting => _detecting;
 
   File get _detectFile => File(p.join(_docs.path, 'detected1.json'));
+  // Revision 3 also shipped with an older native detector in diagnostic builds.
+  // Rescan its membership with the focus-aware engine, retaining user choices.
+  static const _detectionCacheVersion = 4;
 
   Future<void> _loadDetection() async {
     try {
@@ -1865,7 +1868,7 @@ class AppState extends ChangeNotifier {
         _detectScanned.clear();
         _dismissed.clear();
         _ungrouped.clear();
-        if (j['version'] == 3) _detectScanned.addAll((j['scanned'] as List).cast<String>());
+        if (j['version'] == _detectionCacheVersion) _detectScanned.addAll((j['scanned'] as List).cast<String>());
         _dismissed.addAll(((j['dismissed'] as List?) ?? const []).cast<String>());
         _ungrouped.addAll(((j['ungrouped'] as List?) ?? const []).cast<String>());
         detected = [
@@ -1885,7 +1888,7 @@ class AppState extends ChangeNotifier {
     // Snapshot each change before queueing it. Completing a save also means all
     // earlier writes finished, so a slower prior save cannot overwrite undo.
     final contents = jsonEncode({
-      'version': 3,
+      'version': _detectionCacheVersion,
       'scanned': _detectScanned.toList(),
       'dismissed': _dismissed.toList(),
       'ungrouped': _ungrouped.toList(),

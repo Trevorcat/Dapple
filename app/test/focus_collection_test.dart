@@ -1,6 +1,7 @@
 import 'package:dapple/services/ingest.dart';
 
 import 'dart:io';
+import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/material.dart';
@@ -56,6 +57,75 @@ class IncrementalFocusDetector extends FakeEngine {
 }
 
 void main() {
+  for (final oldVersion in [2, 3]) {
+    for (final userUngrouped in [false, true]) {
+      test(
+        'revision $oldVersion cache rescans with focus engine and preserves user choices (ungrouped=$userUngrouped)',
+        () async {
+          final dir = await Directory.systemTemp.createTemp(
+            'focus-cache-upgrade',
+          );
+          final detector = IncrementalFocusDetector();
+          final app = AppState()
+            ..useFoldersForTest(dir)
+            ..nativeOk = false
+            ..engine = detector;
+          final ids = ['0', '1', '2'];
+          for (final id in ids) {
+            final path = '${dir.path}/capture$id.ARW';
+            File(path).writeAsBytesSync([1]);
+            detector.captureTime[path] = 1700000000 + int.parse(id);
+            app.simulatePhotoForTest(
+              Photo(
+                id: id,
+                name: 'capture$id.ARW',
+                path: path,
+                addedMs: 1700000000000 + int.parse(id),
+              ),
+            );
+          }
+          final cached = DetectedGroup(
+            kind: 'burst',
+            confidence: .95,
+            photoIds: ids,
+            evSteps: [0, 0, 0],
+            startMs: 1700000000000,
+          );
+          final file = File('${dir.path}/detected1.json');
+          await file.writeAsString(
+            jsonEncode({
+              'version': oldVersion,
+              'scanned': ids,
+              'dismissed': ['closed-card'],
+              'ungrouped': userUngrouped ? ids : [],
+              'groups': [cached.toJson()],
+            }),
+          );
+          try {
+            await app.loadDetectionForTest();
+            await app.runDetection();
+            expect(detector.scans.length, 1);
+            expect(app.detected.single.isFocus, true);
+            expect(app.captureCollections.isEmpty, userUngrouped);
+            final saved = jsonDecode(await file.readAsString());
+            expect(saved['version'], 4);
+            expect(saved['dismissed'], ['closed-card']);
+            expect(saved['ungrouped'], userUngrouped ? ids : []);
+            await app.loadDetectionForTest();
+            await app.runDetection();
+            expect(
+              detector.scans.length,
+              1,
+              reason: 'current revision must reuse the completed scan',
+            );
+          } finally {
+            app.dispose();
+            await dir.delete(recursive: true);
+          }
+        },
+      );
+    }
+  }
   test(
     'continuous FTP completions cannot postpone metadata detection forever',
     () async {
