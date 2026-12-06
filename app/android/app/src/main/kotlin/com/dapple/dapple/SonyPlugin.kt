@@ -54,6 +54,7 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
     private var hotspotResult: MethodChannel.Result? = null
     private var hotspotGeneration = 0
     private var hotspotInfo: Map<String, String>? = null
+    private var fixedHotspotRejectedThisSession = false
     private var disposed = false
     private var bondReceiver: BroadcastReceiver? = null
 
@@ -343,6 +344,10 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
             result.error("hotspot_unsupported", "此系统不能用固定名称和密码创建本地热点。请使用系统个人热点并保存一次名称和密码，或使用共同 Wi-Fi；不会创建新的随机热点。", null)
             return
         }
+        if (fixedHotspotRejectedThisSession || fixedHotspotCapability.isRejected()) {
+            result.error("hotspot_unsupported", "此手机系统已确认不采用固定热点配置，已停止自动重试。请开启系统个人热点并保存一次名称和密码，或使用共同 Wi-Fi。", null)
+            return
+        }
         val identity = try { stableHotspotIdentity() } catch (_: Exception) {
             result.error("hotspot_configuration", "无法读取或保存固定热点配置。请使用系统个人热点或共同 Wi-Fi；不会更换随机热点名称。", null)
             return
@@ -386,6 +391,10 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
                     "requestedConfigurationEqualsReservation=${configuration == actualConfiguration}")
                 if (ssid.isNullOrEmpty() || password.isNullOrEmpty()) { hotspotFailure("Hotspot credentials unavailable"); return }
                 if (!identity.matches(ssid, password)) {
+                    fixedHotspotRejectedThisSession = true
+                    try { fixedHotspotCapability.markRejected() } catch (_: Exception) {
+                        Log.w("DappleSonyBle", "stage=hotspotCapabilityPersistenceFailed")
+                    }
                     hotspotFailure("系统未采用固定热点配置。请使用系统个人热点或共同 Wi-Fi；不会向相机添加新热点。")
                     return
                 }
@@ -406,6 +415,15 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
         })
         main.postDelayed({ if (generation == hotspotGeneration && hotspotResult != null) hotspotFailure("Hotspot start timed out") }, 30_000)
     }
+    private val fixedHotspotCapability: SonyHotspotCapabilityCache
+        get() {
+            val preferences = activity.getSharedPreferences("sony_platform_capabilities", Context.MODE_PRIVATE)
+            return SonyHotspotCapabilityCache(
+                Build.FINGERPRINT,
+                read = { preferences.getString("fixed_hotspot_rejected_build", null) },
+                write = { build -> check(preferences.edit().putString("fixed_hotspot_rejected_build", build).commit()) },
+            )
+        }
     private fun stableHotspotIdentity(): SonyHotspotCredentials = SonyHotspotProfileStore(
         read = {
             readSecret(HOTSPOT_PROFILE_KEY)?.let { raw ->

@@ -25,3 +25,13 @@ internal class SonyHotspotProfileStore(
         return chosen
     }
 }
+
+/** A confirmed ROM rejection survives app updates/restarts, but not an OS update. */
+internal class SonyHotspotCapabilityCache(
+    private val platformBuild: String,
+    private val read: () -> String?,
+    private val write: (String) -> Unit,
+) {
+    fun isRejected() = read() == platformBuild
+    fun markRejected() = write(platformBuild)
+}

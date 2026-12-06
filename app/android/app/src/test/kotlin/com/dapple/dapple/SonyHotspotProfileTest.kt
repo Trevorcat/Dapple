@@ -4,6 +4,15 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SonyHotspotProfileTest {
+    @Test fun rejectedFixedConfigurationIsRememberedAcrossRestartsForTheSamePlatformBuild() {
+        var saved: String? = null
+        fun cache(build: String) = SonyHotspotCapabilityCache(build, read = { saved }, write = { saved = it })
+        assertFalse(cache("rom-build-1").isRejected())
+        cache("rom-build-1").markRejected()
+        assertTrue(cache("rom-build-1").isRejected())
+        assertFalse(cache("rom-build-2").isRejected())
+    }
+
     @Test fun legacyCameraAccessPointIsMigratedAndReusedAcrossStoreInstances() {
         var saved: SonyHotspotCredentials? = null
         val legacy = SonyHotspotCredentials("Existing-Dapple-AP", "old-password")
