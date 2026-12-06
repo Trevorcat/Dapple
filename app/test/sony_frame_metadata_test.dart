@@ -332,26 +332,28 @@ void main() {
     },
   );
 
-  test('rejects malformed denominators counts and trailing metadata', () {
-    final valid = _metadata();
-    for (final offset in [40, 56, 72, 88, 104, 120]) {
+  test('rejects negative denominators, counted sections without space and trailing metadata', () {
+    final valid = _metadata(af: [_record()]);
+    // Section headers: 40 range (empty), 56 AF (16-byte header + one 24-byte
+    // record), 96 face, 112 tracking, 128 arrows, 144 e-framing.
+    for (final offset in [40, 56, 96, 112, 128, 144]) {
       for (final field in [offset, offset + 4]) {
-        for (final value in [0, 0xffffffff]) {
-          expect(
-            () => SonyFrameMetadataParser.parse(
-              _frame(_set32(valid, field, value)),
-            ),
-            throwsFormatException,
-          );
-        }
+        // 0xffffffff reads as the signed denominator -1.
+        expect(
+          () => SonyFrameMetadataParser.parse(
+            _frame(_set32(valid, field, 0xffffffff)),
+          ),
+          throwsFormatException,
+        );
       }
-      final bad = Uint8List.fromList(valid);
-      ByteData.sublistView(bad).setUint16(offset + 8, 65535, Endian.little);
-      expect(
-        () => SonyFrameMetadataParser.parse(_frame(bad)),
-        throwsFormatException,
-      );
     }
+    // A zeroed coordinate space is only legal when the section has no records.
+    final afSpace = Uint8List.fromList(valid);
+    ByteData.sublistView(afSpace).setUint32(56, 0, Endian.little);
+    expect(
+      () => SonyFrameMetadataParser.parse(_frame(afSpace)),
+      throwsFormatException,
+    );
     expect(
       () => SonyFrameMetadataParser.parse(
         _frame(Uint8List.fromList([...valid, 0])),
@@ -360,18 +362,28 @@ void main() {
     );
   });
 
-  test('every metadata prefix fails even with a matching outer length', () {
+  test('every truncated metadata prefix fails instead of over-reading', () {
     final metadata = _metadata(
       af: [_record()],
       faces: [_record(face: true)],
       tracking: [_record()],
       eframing: [_record()],
     );
+    // Complete section boundaries: after the five base sections (192) and
+    // after e-framing (232). Every other prefix is truncated mid-section.
+    const completable = {192, 232};
     for (var n = 1; n < metadata.length; n++) {
+      final bytes = _frame(Uint8List.sublistView(metadata, 0, n));
+      if (completable.contains(n)) {
+        expect(
+          SonyFrameMetadataParser.parse(bytes).jpeg,
+          isNotEmpty,
+          reason: 'complete prefix $n',
+        );
+        continue;
+      }
       expect(
-        () => SonyFrameMetadataParser.parse(
-          _frame(Uint8List.sublistView(metadata, 0, n)),
-        ),
+        () => SonyFrameMetadataParser.parse(bytes),
         throwsFormatException,
         reason: 'metadata prefix $n',
       );
@@ -444,8 +456,7 @@ void main() {
           ),
         ).metadata;
         expect(m.afFrames.single.rect.x, 1000);
-      }
-    },
+      }    },
   );
 
   test('negative AF lock or level status and error are malformed', () {
@@ -472,4 +483,69 @@ void main() {
       expect(parsed.metadata.afFrames.single.rect.w, 100);
     },
   );
+
+  // α7R V firmware 4.00 sends empty sections with an all-zero coordinate space
+  // and scales denominators by 1024 (a 640x480 space arrives as 655360x491520).
+  test('parses hardware layout with zeroed empty sections and scaled spaces', () {
+    const scale = 1024;
+    final b = _Bytes()
+      ..u16(104) // version
+      ..u8(2) // coordinate type
+      ..zeros(5)
+      ..i32(1) // AF lock
+      ..zeros(4)
+      ..i32(2) // level status on
+      ..i32(0) // level error
+      ..i32(0)
+      ..i32(0)
+      ..i32(0x7fff) // raw axes sentinel
+      ..zeros(4)
+      // AF range: unused, zeroed space.
+      ..i32(0)
+      ..i32(0)
+      ..u16(0)
+      ..zeros(6)
+      // AF: one frame in a 640x480 space scaled by 1024.
+      ..i32(640 * scale)
+      ..i32(480 * scale)
+      ..u16(1)
+      ..zeros(6)
+      ..u16(1) // type
+      ..u16(0) // status
+      ..u8(0) // priority
+      ..zeros(3)
+      ..i32(315 * scale)
+      ..i32(270 * scale)
+      ..i32(60 * scale)
+      ..i32(68 * scale);
+    // Face, tracking, arrow and e-framing: empty zeroed sections.
+    for (var i = 0; i < 4; i++) {
+      b
+        ..i32(0)
+        ..i32(0)
+        ..u16(0)
+        ..zeros(6);
+    }
+    final parsed = SonyFrameMetadataParser.parse(
+      _frame(Uint8List.fromList(b.values)),
+    ).metadata;
+    expect(parsed.header.version, 104);
+    expect(parsed.afLockStatus, 1);
+    expect(parsed.level, isNotNull);
+    final af = parsed.afFrames.single;
+    expect([af.type, af.status], [1, 0]);
+    expect([af.rect.x, af.rect.y, af.rect.w, af.rect.h], [
+      315 * scale,
+      270 * scale,
+      68 * scale,
+      60 * scale,
+    ]);
+    expect([af.rect.xDenominator, af.rect.yDenominator], [
+      640 * scale,
+      480 * scale,
+    ]);
+    expect(parsed.faceFrames, isEmpty);
+    expect(parsed.trackingFrames, isEmpty);
+    expect(parsed.eFramingFrames, isEmpty);
+  });
 }

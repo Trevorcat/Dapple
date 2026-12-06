@@ -80,10 +80,18 @@ class _Attempt {
   Future<bool> send(SonyControlCommand command) async {
     var success = false;
     try {
+      if (kDebugMode) {
+        debugPrint('SonyLiveView stage=control_send code=${command.code}');
+      }
       await view.control(command);
       success = true;
-    } catch (_) {
+    } catch (error) {
       // Control failures never disclose transport payloads or credentials.
+      if (kDebugMode) {
+        debugPrint(
+          'SonyLiveView stage=control_error code=${command.code} error=$error',
+        );
+      }
     }
     if (kDebugMode) {
       debugPrint('SonyLiveView control=${command.code} '

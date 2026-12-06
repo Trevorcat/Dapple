@@ -388,6 +388,7 @@ class SonyPtpSession {
         _propertyBytes = data;
         _properties = properties;
         debugPrint('SonyLiveView stage=property_parse result=accepted');
+        if (kDebugMode) await _capturePropertyDataset(data);
         return properties;
       } on FormatException {
         debugPrint('SonyLiveView stage=property_parse error=FormatException');
@@ -450,10 +451,19 @@ class SonyPtpSession {
     _operationActive = true;
     try {
       final tx = ++_tx;
-      for (final packet in controlPackets(command, tx)) {
+      final packets = controlPackets(command, tx);
+      debugPrint(
+        'SonyLiveView stage=control_tx tx=$tx opcode=0x${command.opcode.toRadixString(16)} '
+        'params=${command.parameters} data=${command.data} frames=${packets.length}',
+      );
+      for (final packet in packets) {
         _command!.add(packet);
       }
       final response = await _reader!.packet().timeout(timeout);
+      debugPrint(
+        'SonyLiveView stage=control_rx tx=$tx type=${response.type} '
+        'bytes=${response.payload.length}',
+      );
       if (response.type != 7 || response.payload.length < 6) {
         throw const FormatException('Unexpected PTP control response');
       }
@@ -497,11 +507,30 @@ class SonyPtpSession {
     }
   }
 
+  /// Debug-only property dataset capture for offline field mapping.
+  static Future<void> _capturePropertyDataset(Uint8List data) async {
+    if (!kDebugMode || data.length > 8 * 1024 * 1024) return;
+    try {
+      final directory = await getTemporaryDirectory().timeout(
+        const Duration(seconds: 2),
+      );
+      await File(
+        '${directory.path}${Platform.pathSeparator}sony-properties-dump.bin',
+      ).writeAsBytes(data, flush: true).timeout(const Duration(seconds: 2));
+      debugPrint(
+        'SonyLiveView stage=property_dump result=saved bytes=${data.length}',
+      );
+    } catch (error) {
+      debugPrint(
+        'SonyLiveView stage=property_dump result=failed error=${error.runtimeType}',
+      );
+    }
+  }
+
   // The Sony client recognizes built-in control descriptors as well as codes
   // announced by GetExtDeviceInfo. Those records have a reserved fixed payload,
   // not the default/current values used by device properties.
-  static const _knownControlCodes = <int>{
-    53953,
+  static const _knownControlCodes = <int>{    53953,
     53954,
     53955,
     53956,
@@ -925,6 +954,24 @@ class SonyFrameStream {
   static SonyLiveViewFrame parseFrame(Uint8List bytes) =>
       SonyFrameMetadataParser.parse(bytes);
 
+  /// Debug-only capture so a real frame can be replayed offline. Cameras are
+  /// never asked for credentials here; the payload stays in the ignored app
+  /// documents directory.
+  Future<void> _captureFrameFailure(Uint8List bytes) async {
+    try {
+      final dir = await getApplicationDocumentsDirectory();
+      final file = File('${dir.path}/sony-liveview-frame-failure.bin');
+      await file.writeAsBytes(bytes, flush: true);
+      debugPrint(
+        'SonyLiveView stage=frame_metadata result=saved bytes=${bytes.length}',
+      );
+    } catch (error) {
+      debugPrint(
+        'SonyLiveView stage=frame_metadata result=save_failed error=${error.runtimeType}',
+      );
+    }
+  }
+
   static int frameLength(Uint8List header) {
     final d = ByteData.sublistView(header);
     final image = d.getUint32(0, Endian.little),
@@ -967,7 +1014,17 @@ class SonyFrameStream {
         if (header == null) return;
         final length = frameLength(header);
         final rest = (await _reader!.read(length - 16))!;
-        final frame = parseFrame(Uint8List.fromList([...header, ...rest]));
+        final frameBytes = Uint8List.fromList([...header, ...rest]);
+        SonyLiveViewFrame frame;
+        try {
+          frame = parseFrame(frameBytes);
+        } catch (error) {
+          debugPrint(
+            'SonyLiveView stage=frame_metadata error=$error bytes=${frameBytes.length}',
+          );
+          if (kDebugMode) await _captureFrameFailure(frameBytes);
+          rethrow;
+        }
         if (_closed) return;
         _liveFrames.add(frame);
         yield frame.jpeg;

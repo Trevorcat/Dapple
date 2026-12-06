@@ -277,8 +277,10 @@ class SonyFrameMetadataParser {
     }
 
     final eFraming = <SonyEFramingFrame>[];
-    // This version gate is explicit in LiveViewDataset.valueOf.
-    if (version >= 103) {
+    // This version gate is explicit in LiveViewDataset.valueOf. Firmware 4.00
+    // reports version 104 but still ends after the arrow section, so a missing
+    // trailing section is legal when no bytes remain.
+    if (version >= 103 && r.remaining >= 16) {
       section = r.section(coordinateType, 24);
       for (var i = 0; i < section.count; i++) {
         final type = r.u16();
@@ -361,8 +363,20 @@ class _Reader {
   _Section section(int coordinateType, int recordSize) {
     final dx = i32(), dy = i32(), count = u16();
     skip(6);
-    if (dx <= 0 || dy <= 0 || (count > 0 && coordinateType == 0)) {
+    // Hardware sends empty sections with a zeroed coordinate space (α7R V
+    // firmware 4.00: AF range/face/tracking/arrow/e-framing all zero when
+    // unused). Denominators are only meaningful when records follow, and the
+    // camera reports them scaled by 1024 (640x480 space -> 655360 x 491520).
+    if (dx < 0 || dy < 0) {
       throw const FormatException('Invalid live-view coordinate space');
+    }
+    if (count > 0) {
+      if (dx <= 0 || dy <= 0) {
+        throw const FormatException('Empty live-view coordinate space');
+      }
+      if (coordinateType == 0) {
+        throw const FormatException('Missing live-view coordinate type');
+      }
     }
     // Bound the loop before allocating any records; count is uint16 on wire.
     require(count * recordSize);

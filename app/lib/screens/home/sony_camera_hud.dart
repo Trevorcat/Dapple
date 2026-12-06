@@ -1,4 +1,4 @@
-﻿import 'dart:math' as math;
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
@@ -48,16 +48,56 @@ class SonyCameraInfo {
     final slot1 = nonnegative(53833);
     final slot2 = nonnegative(53847);
     return SonyCameraInfo(
-      mode: text(20494),
+      mode: text(20494) ?? _exposureMode(integer(20494)),
       aperture: text(20487) ?? (f != null && f > 0 && f < 0xffff ? _decimal(f / 100) : null),
       shutter: text(53773) ?? (shutter != null && shutter > 0 && shutter < 0xffffffff && numerator > 0 && denominator > 0 ? '$numerator/$denominator' : null),
-      iso: text(53790) ?? (iso != null && iso > 0 && iso < 0xffffff ? '$iso' : null),
+      iso: text(53790) ?? _iso(iso),
       exposureComp: text(20496) ?? (ev != null && ev.abs() <= 10000 ? '${ev > 0 ? '+' : ''}${(ev / 1000).toStringAsFixed(1)}' : null),
       wb: text(20485), drive: text(20499), focusState: text(53779),
       batteryPercent: battery != null && battery >= 0 && battery <= 100 ? battery : null,
       shotsRemaining: slot1 == null ? slot2 : (slot2 == null ? slot1 : null),
     );
   }
+}
+
+/// EnumExposureProgramMode's wire values (1-based) shortened for a HUD chip.
+String? _exposureMode(int? code) => switch (code) {
+  1 => 'M',
+  2 => 'P',
+  3 => 'A',
+  4 => 'S',
+  5 || 6 => 'P*',
+  7 => '人像',
+  8 => 'AUTO',
+  9 => 'AUTO+',
+  10 => 'P/A',
+  11 => 'P/S',
+  12 => '运动',
+  13 => '日落',
+  14 => '夜景',
+  15 => '风景',
+  16 => '微距',
+  17 => '手持夜景',
+  18 => '夜景人像',
+  19 => '抗模糊',
+  20 => '宠物',
+  21 => '美食',
+  22 => '烟花',
+  23 => '高感',
+  24 => 'MR',
+  25 || 26 || 27 || 28 => '连拍',
+  29 => '3D全景',
+  30 => '全景',
+  31 => '视频P',
+  32 => '视频A',
+  _ => null,
+};
+
+/// 0xFFFFFF is Sony's "auto ISO" sentinel on ISOSensitivity.
+String? _iso(int? value) {
+  if (value == null || value <= 0) return null;
+  if (value == 0xffffff) return 'AUTO';
+  return value < 0xffffff ? '$value' : null;
 }
 
 String _decimal(double value) => value.toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '');
