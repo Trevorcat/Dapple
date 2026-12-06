@@ -248,7 +248,12 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
             }
         }
         if (code == BluetoothGatt.GATT_SUCCESS) finish(value)
-        else fail(if (code == 5 || code == 15) "authentication" else "gatt", "$expected failed (GATT $code); accept platform pairing if requested")
+        else {
+            val authenticationError = code == 5 || code == 15
+            val message = "$expected failed (GATT $code)" +
+                if (authenticationError) "; accept platform pairing if requested" else ""
+            fail(if (authenticationError) "authentication" else "gatt", message)
+        }
     }
     private val callback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) { main.post {
