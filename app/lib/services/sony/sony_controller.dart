@@ -184,6 +184,11 @@ class SonyController {
             try {
               final next = SonyProtocol.cameraWifiStatus(bytes);
               if (next == null) return;
+              if (status?.state != next.state || status?.error != next.error) {
+                debugPrint(
+                  'SonyCameraAP stage=wifi_status state=${next.state} reason=${next.error}',
+                );
+              }
               status = next;
               revision++;
               if (next.state == 3 ||
@@ -259,6 +264,7 @@ class SonyController {
                 : null;
             check();
             if (status?.state != 2) throw StateError('Camera Wi-Fi stopped');
+            debugPrint('SonyCameraAP stage=credentials result=ready');
             return SonyCameraAccessPoint(
               ssid: ssid,
               password: password,
