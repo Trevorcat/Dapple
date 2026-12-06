@@ -73,7 +73,7 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
   _Attempt? _attempt;
   Uint8List? _frame;
   bool _running = false;
-  String _status = '相机已连接手机热点或同一 Wi-Fi 时，可直接开始取景。';
+  String _status = '点击开始取景，连接相机。';
   int _generation = 0;
   bool _hostEdited = false;
   bool _direct = false;
@@ -316,7 +316,7 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Text(_status),
+                      if (_frame != null) Text(_status),
                       const SizedBox(height: 8),
                       FilledButton(
                         onPressed: _running ? _stop : _start,
