@@ -79,6 +79,20 @@ class FakeGatt implements SonyGatt {
 }
 
 void main() {
+  test('disconnect cancels pairing without a stale failed phase replacing disconnected', () async {
+    final f = FakeGatt()..respond = false;
+    final c = SonyController(f);
+    final pairing = c.connect(const SonyDevice('1', 'Sony'));
+    final failure = expectLater(pairing, throwsStateError);
+    while (f.writes.isEmpty) {
+      await Future<void>.delayed(Duration.zero);
+    }
+    await c.disconnect();
+    await failure;
+    expect(c.phase, SonyPhase.disconnected);
+    expect(c.paired, false);
+    await c.dispose();
+  });
   test(
     'reconnect reuses authenticated camera and explicit slot transaction',
     () async {

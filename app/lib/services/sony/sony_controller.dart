@@ -111,10 +111,12 @@ class SonyController {
     try {
       return await body(g);
     } catch (e) {
-      error = e is TimeoutException
-          ? 'Camera operation timed out'
-          : e.toString();
-      _phase(SonyPhase.failed);
+      if (g == _generation) {
+        error = e is TimeoutException
+            ? 'Camera operation timed out'
+            : e.toString();
+        _phase(SonyPhase.failed);
+      }
       rethrow;
     } finally {
       _busy = false;
