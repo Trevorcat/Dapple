@@ -44,6 +44,7 @@ dependencies:
   # iOS: the C++ engine as dapple.xcframework (docs/ios/README.md); other platforms ignore it
   dapple_engine:
     path: native_ios/dapple_engine
+  dartssh2: 4.3.0
 
 dev_dependencies:
   flutter_test:
