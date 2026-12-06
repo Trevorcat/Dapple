@@ -22,8 +22,8 @@
 
 ## Chunk 3: Verification and handoff
 
-- [x] Run flutter analyze, focused Sony/FTP/widget tests and affected regressions; Android Kotlin compile/build; Mac iOS compile if available. 94 Dart tests and 7 Kotlin tests passed; default Android GPU/AI APK built. iOS compilation deferred with user approval.
+- [x] Run flutter analyze, focused Sony/FTP/widget tests and affected regressions; Android Kotlin compile/build; Mac iOS compile if available. 97 Dart tests and 7 Kotlin tests passed; default Android GPU/AI APK built. iOS compilation deferred with user approval.
 - [x] Review for races, leaked credentials, fake success and unbounded allocations; fix actionable findings.
 - [x] Document exact physical α7R V Android/iPhone pairing/FTP/live-view test steps and unresolved behavior. Keep reverse-engineering material ignored. Integrate branch into the user workspace only after checks.
 
-Physical acceptance is still open: fresh-phone pairing, post-fix reconnect, valid-slot FTP configuration and authenticated upload, and real live-view frames. See docs/testing/sony-alpha7rv.md; a successful build or fake peer is not physical acceptance.
+Physical acceptance is still open: fresh-phone pairing, authenticated photo upload/import, and real live-view frames. Post-fix CC0B reconnect, user-approved slot9 configuration, actual hotspot join and FTP login have passed on Android. See docs/testing/sony-alpha7rv.md; a successful build or fake peer is not physical acceptance.
