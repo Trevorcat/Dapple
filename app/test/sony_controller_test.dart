@@ -14,6 +14,8 @@ class FakeGatt implements SonyGatt {
   bool connected = false;
   int disconnects = 0;
   String modelName = 'ILCE-7RM5';
+  String slotText = 'Existing\nDapple\n';
+  final writeValues = <Uint8List>[];
   Completer<void>? disconnectGate;
   @override
   Stream<Map<dynamic, dynamic>> get events => bus.stream;
@@ -65,13 +67,14 @@ class FakeGatt implements SonyGatt {
             modelName.length,
             ...ascii.encode(modelName),
           ]
-        : [0, 0, 0, ...utf8.encode('Existing\nDapple\n')],
+        : [0, 0, 0, ...utf8.encode(slotText)],
   );
   @override
   Future<void> notify(String uuid, bool enabled) async {}
   @override
   Future<void> write(String uuid, Uint8List b) async {
     writes.add(uuid);
+    writeValues.add(Uint8List.fromList(b));
     if (!respond) return;
     if (uuid == SonyProtocol.uuid('ee01')) {
       bus.add({
@@ -101,6 +104,61 @@ class FakeGatt implements SonyGatt {
 }
 
 void main() {
+  test(
+    'NUL slot is unavailable and later real slot keeps its physical number',
+    () async {
+      final f = FakeGatt()..slotText = 'FTP1\n\u0000\n\n\u0000';
+      final c = SonyController(f);
+      await c.connect(const SonyDevice('1', 'Sony'), previouslyPaired: true);
+      expect(c.slots, ['FTP1', '\u0000', '']);
+      await expectLater(
+        c.configureFtp(
+          const SonyFtpSettings(
+            slot: 2,
+            host: '192.168.1.2',
+            port: 2121,
+            user: 'u',
+            password: 'p',
+          ),
+        ),
+        throwsArgumentError,
+      );
+      expect(f.writes, isEmpty);
+      await c.configureFtp(
+        const SonyFtpSettings(
+          slot: 3,
+          host: '192.168.1.2',
+          port: 2121,
+          user: 'u',
+          password: 'p',
+        ),
+      );
+      expect(f.writeValues.first, [4, 0, 0, 3, 0]);
+      await c.dispose();
+    },
+  );
+  test('trailing NUL cannot be selected as fabricated tenth slot', () async {
+    final f = FakeGatt()
+      ..slotText =
+          '${List.generate(9, (i) => 'FTP${i + 1}').join('\n')}\n\u0000';
+    final c = SonyController(f);
+    await c.connect(const SonyDevice('1', 'Sony'), previouslyPaired: true);
+    expect(c.slots.length, 9);
+    await expectLater(
+      c.configureFtp(
+        const SonyFtpSettings(
+          slot: 10,
+          host: '192.168.1.2',
+          port: 2121,
+          user: 'u',
+          password: 'p',
+        ),
+      ),
+      throwsArgumentError,
+    );
+    expect(f.writes, isEmpty);
+    await c.dispose();
+  });
   test('explicit disconnect coalesces failed-connect cleanup and preserves cancelled phase', () async {
     final gate = Completer<void>();
     final f = FakeGatt()

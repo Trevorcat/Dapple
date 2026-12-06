@@ -11,6 +11,27 @@ class SonyProtocol {
   }
 
   static Uint8List text(String s) => field(utf8.encode(s));
+  static List<String> _ftpSlotRows(Uint8List bytes) {
+    if (bytes.length < 3) throw const FormatException('Invalid FTP slot list');
+    return utf8.decode(bytes.sublist(3)).split('\n');
+  }
+
+  /// NUL-only trailing rows terminate CC40; they are not writable slots.
+  /// Keep interior markers in place so following physical slot numbers never shift.
+  static List<String> ftpSlots(Uint8List bytes) {
+    final rows = _ftpSlotRows(bytes);
+    while (rows.isNotEmpty && rows.last == '\u0000') {
+      rows.removeLast();
+    }
+    return rows;
+  }
+
+  /// No server names or configuration values may enter diagnostics.
+  static String ftpSlotStructure(Uint8List bytes) {
+    final rows = _ftpSlotRows(bytes);
+    return 'CC40 rows=${rows.length} ${[for (var i = 0; i < rows.length; i++) 'slot=${i + 1} chars=${rows[i].runes.length} nul=${rows[i].contains('\u0000')}'].join('; ')}';
+  }
+
   static Uint8List number(int n, {int width = 0}) {
     if (n < 0) throw ArgumentError('Negative field');
     return field(

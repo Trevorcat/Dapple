@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show debugPrint, kDebugMode;
+
 import '../../platform/sony_camera.dart';
 import 'sony_protocol.dart';
 export '../../platform/sony_camera.dart';
@@ -242,8 +244,8 @@ class SonyController {
       );
     }
     final list = await _step(platform.read(SonyProtocol.uuid('cc40')), g);
-    if (list.length < 3) throw const FormatException('Invalid FTP slot list');
-    slots = utf8.decode(list.sublist(3)).split('\n');
+    slots = SonyProtocol.ftpSlots(list);
+    if (kDebugMode) debugPrint(SonyProtocol.ftpSlotStructure(list));
     _paired = true;
     _phase(SonyPhase.paired);
   }, closeOnFailure: true);
@@ -284,6 +286,9 @@ class SonyController {
     if (!_paired) throw StateError('Pair the camera first');
     if (s.slot < 1 || s.slot > slots.length || s.slot > 255) {
       throw ArgumentError('Select an existing FTP slot');
+    }
+    if (slots[s.slot - 1].contains('\u0000')) {
+      throw ArgumentError('Selected FTP slot is an unavailable marker');
     }
     if (s.port < 1 || s.port > 65535) throw ArgumentError('Invalid FTP port');
     final fields = {
