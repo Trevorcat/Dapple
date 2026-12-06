@@ -97,6 +97,27 @@ class PairedCamera extends SonyController {
 }
 
 void main() {
+  test(
+    'automatic hotspot errors explain the next action without platform jargon',
+    () async {
+      final platform = MemorySonyPlatform()
+        ..hotspotError = PlatformException(code: 'hotspot_unsupported');
+      final state = SonyConnection(
+        platform: platform,
+        controller: PairedCamera(platform),
+        automaticHotspot: true,
+        startReceiver: () async =>
+            const SonyReceiverInfo('192.168.1.2', 2121, 'u', 'p'),
+      )..slot = 1;
+      await state.configure();
+      expect(state.error, contains('Dapple 没能自动开启手机热点'));
+      expect(state.error, contains('个人热点'));
+      expect(state.error, isNot(contains('固定')));
+      expect(state.error, isNot(contains('此系统')));
+      state.dispose();
+      await platform.source.close();
+    },
+  );
   test('hotspot failures retain a safe network-stage explanation without platform payloads', () async {
     final platform = MemorySonyPlatform()
       ..hotspotError = PlatformException(
@@ -120,7 +141,7 @@ void main() {
         isA<SonyPreparationFailure>().having(
           (error) => error.userMessage,
           'safe message',
-          contains('手机热点未就绪'),
+          contains('手机热点连接没有建立'),
         ),
       ),
     );

@@ -41,7 +41,7 @@ void main() {
   });
   test('D278 property parsing bounds strings, skips control and enum records, and rejects disabled or duplicate URLs', () {
     const url = 'http://192.168.1.5:60152/announced-path';
-    List<int> urlRecord({int enabled = 1}) => [
+    List<int> urlRecord({int enabled = 1, bool terminated = true}) => [
       0x78,
       0xd2,
       0xff,
@@ -49,10 +49,9 @@ void main() {
       0,
       enabled,
       0,
-      url.length + 1,
+      url.length + (terminated ? 1 : 0),
       for (final unit in url.codeUnits) ...[unit & 255, unit >> 8],
-      0,
-      0,
+      if (terminated) ...[0, 0],
       0,
     ];
     Uint8List dataset(List<List<int>> records) => Uint8List.fromList([
@@ -68,6 +67,15 @@ void main() {
     ]);
     final valid = dataset([urlRecord()]);
     expect(SonyPtpSession.propertyLiveViewUrl(valid), url);
+    // Actual alpha7R V firmware 4.00 D278 uses a counted UTF-16 URL without a
+    // trailing NUL. The next property starts immediately after that count.
+    expect(
+      SonyPtpSession.propertyLiveViewUrl(dataset([
+        urlRecord(terminated: false),
+        [1, 0x50, 4, 0, 1, 1, 0, 0, 1, 0, 0],
+      ])),
+      url,
+    );
     expect(
       SonyPtpSession.propertyLiveViewUrl(
         dataset([

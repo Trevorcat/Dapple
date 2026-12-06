@@ -27,3 +27,4 @@
 原生网络契约：joinCameraWifi{ssid,password,bssid?} → {ip,iface,cameraHost?,leaseId}；releaseCameraWifi{leaseId?}。cameraHost 只从真实网关获取，不猜固定地址；networkLost{leaseId,reason} 使页面关闭 PTP/取景。SSID/密码仅在内存传递，不写入取景档案或日志。Android 通过绑定进程路由支持后续 Dart sockets，结束恢复之前绑定；iOS 使用 joinOnce 并验证当前 SSID，移除由本次请求拥有的临时配置，不删除已存在的用户配置。iOS Hotspot Configuration/Wi-Fi Info capability 与签名需在可用 Mac 上编译验证。
 
 Android 固定手机热点适配：仅使用公开 API 36.1，优先迁移最后成功的 AP 身份并加密保存，不随机回退。当前 OPPO 已实证忽略指定配置，记录系统版本对应的拒绝结果，避免同系统重复创建/写相机接入点；FTP 可使用用户开启的系统个人热点并保存一次网络信息。取景直连不依赖此手机热点能力。
+真机协议补充：α7R V 固件4.00的D278可使用有长度但无NUL结尾的UTF-16 URL，必须保留末字符；其他属性字符串仍保留原校验与整体边界约束。手机同时具备上游Wi-Fi和个人热点时，未经已认证peer/本进程自有热点证明的网络不能按接口排序硬选；发现过程应遍历实际Wi-Fi接口。用户页默认隐藏手动网络/地址选项，底层错误和协议记录不直接作为产品文案。

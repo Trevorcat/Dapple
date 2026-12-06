@@ -107,7 +107,7 @@ class _SonySetupPageState extends State<SonySetupPage> {
               child: LinearProgressIndicator(),
             ),
           const SizedBox(height: 12),
-          const Text('首次使用，请在 α7R V 上开启蓝牙并进入配对。连接后确认手机与相机上的请求。'),
+          if (!connection.paired) const Text('首次使用，请在相机上开启蓝牙配对，并确认连接请求。'),
           const SizedBox(height: 8),
           FilledButton.tonal(
             key: const ValueKey('sony-scan'),
@@ -138,18 +138,19 @@ class _SonySetupPageState extends State<SonySetupPage> {
                   _act(() => connection.connect(device, restore: true)),
             ),
           const Divider(height: 32),
-          Text('相机连接的 Wi-Fi', style: Theme.of(context).textTheme.titleMedium),
+          Text('手机热点', style: Theme.of(context).textTheme.titleMedium),
           if (ios)
             const Padding(
               padding: EdgeInsets.symmetric(vertical: 8),
               child: Text(
-                '请先在 iPhone 设置中开启个人热点，再在这里保存一次名称和密码；也可以填写手机和相机共同使用的 Wi-Fi。接收照片时请保持 Dapple 在前台。',
+                '先在手机设置中打开“个人热点”，在这里保存一次名称和密码。Dapple 会自动设置相机；接收照片时请保持 App 打开。',
               ),
             )
           else
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
-              title: const Text('由 Dapple 创建相机热点'),
+              title: const Text('自动开启手机热点'),
+              subtitle: const Text('已在手机设置中开启热点？关闭此项，保存一次热点名称和密码。'),
               value: connection.usePhoneHotspot,
               onChanged: connection.busy
                   ? null
@@ -162,7 +163,7 @@ class _SonySetupPageState extends State<SonySetupPage> {
               controller: _ssid,
               enabled: !connection.busy,
               autocorrect: false,
-              decoration: const InputDecoration(labelText: '热点或 Wi-Fi 名称'),
+              decoration: const InputDecoration(labelText: '热点名称'),
               onChanged: (value) => connection.ssid = value,
             ),
             const SizedBox(height: 8),
@@ -173,10 +174,14 @@ class _SonySetupPageState extends State<SonySetupPage> {
               obscureText: true,
               autocorrect: false,
               enableSuggestions: false,
-              decoration: const InputDecoration(labelText: 'Wi-Fi 密码'),
+              decoration: const InputDecoration(labelText: '热点密码'),
               onChanged: (value) => connection.password = value,
             ),
           ],
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 8),
+            child: Text('热点信息和照片接收设置由 Dapple 发给相机，无需在相机上手动输入。'),
+          ),
           if (connection.paired) ...[
             const SizedBox(height: 16),
             DropdownButtonFormField<int>(
@@ -224,7 +229,7 @@ class _SonySetupPageState extends State<SonySetupPage> {
             Text(
               connection.ftpAuthenticated
                   ? '相机已登录照片接收服务'
-                  : '设置已写入相机；请确认相机 FTP 功能已开启，等待登录。',
+                  : '连接信息已发给相机，正在等待相机连上。',
             ),
             if (connection.serverHost.isNotEmpty)
               Text('接收地址：${connection.serverHost}'),

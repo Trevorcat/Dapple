@@ -33,8 +33,8 @@ Physical acceptance is still open: fresh-phone pairing, authenticated photo uplo
 - [x] Verify real ARW import and focus-bracket grouping (33/50 shown); separate that acceptance from incomplete camera batch counting the user chose to stop.
 - [x] Diagnose repeated random phone AP creation and camera AP registry limit; use fixed encrypted identity on public Android 36.1 APIs, detect ROM overrides and stop retrying unsupported builds.
 - [x] Add Android CAMERA_AP network requests with lease ownership, route restore and cancellation; validate native tests.
-- [x] Match built-in and advertised Sony control descriptors; add a failing parser case before correction. Real 11744-byte dataset still needs capture/verification.
+- [x] Match built-in and advertised Sony control descriptors; add a failing parser case before correction. Real 11746-byte firmware 4.00 dataset captured privately and replayed successfully; counted D278 URL without a NUL terminator now parses without truncation.
 - [x] Complete shared BLE CAMERA_AP launch/read/cancel and page/state integration, including FTP mutual exclusion and actionable safe errors.
 - [ ] Add matching iOS temporary Wi-Fi join and entitlements; verify compile/tests on Mac when available (host remains unresolved; user permitted deferral).
 - [x] Run updated focused regressions/analyze/native checks and build Android package without requiring camera standby: 240 Dart tests, 126 Android native tests, 21 analyze targets; default GPU/AI APK and signature verification passed.
-- [ ] Conduct one bounded physical session after owner is ready: reuse the existing phone hotspot/shared network without switching phone Wi-Fi, capture the exact live-view HTTP failure if any, decode the real first frame, then stop/reopen. No live-view acceptance without a decoded frame.
+- [x] Conduct one bounded physical session: existing system phone hotspot, successful control and HTTP stream, two changing 1024x680 decoded JPEG frames, normal Stop and successful reopen. Mobile upstream Wi-Fi and Internet remain available. Five-minute stability and autofocus are still unverified.

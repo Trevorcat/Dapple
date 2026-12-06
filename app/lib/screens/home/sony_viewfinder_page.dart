@@ -144,10 +144,7 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
       }
       if (widget.openNetwork != null) {
         stage = 'prepare_remote';
-        setState(
-          () =>
-              _status = _direct ? '正在连接相机 Wi-Fi，照片接收将暂停…' : '正在准备共同 Wi-Fi 连接…',
-        );
+        setState(() => _status = _direct ? '正在连接相机，照片接收将暂停…' : '正在连接相机…');
         final opening = widget.openNetwork!(_direct, cancelled.future).then((
           network,
         ) async {
@@ -232,7 +229,7 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
         await attempt.close();
         return;
       }
-      if (_frame == null) setState(() => _status = '控制会话已建立，等待首帧…');
+      if (_frame == null) setState(() => _status = '已连接，正在等待相机画面…');
     } catch (error) {
       debugPrint('SonyLiveView stage=$stage error=${error.runtimeType}');
       if (mounted && generation == _generation) {
@@ -243,8 +240,8 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
                     ? error.userMessage
                     : '相机连接准备失败。请检查手机热点与相机连接状态。'
               : stage == 'discovery'
-              ? '未能发现相机。请确认连接模式，或输入相机设备描述地址重试。'
-              : '未能建立取景会话。请检查相机连接模式后重试。';
+              ? '没有找到相机。请确认相机已连接手机热点，再重试。'
+              : '相机画面没有传过来，请重试。';
         });
       }
       await attempt.close();
@@ -301,7 +298,7 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
                         excludeFromSemantics: true,
                         errorBuilder: (_, _, _) => const Center(
                           child: Text(
-                            '收到的画面无法解码',
+                            '画面暂时无法显示，请重试',
                             style: TextStyle(color: Colors.white),
                           ),
                         ),
@@ -319,47 +316,55 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      if (widget.openNetwork != null) ...[
-                        DropdownButton<bool>(
-                          key: const ValueKey('sony-viewfinder-network'),
-                          isExpanded: true,
-                          value: _direct,
-                          items: const [
-                            DropdownMenuItem(
-                              value: false,
-                              child: Text('使用现有网络（推荐）'),
-                            ),
-                            DropdownMenuItem(
-                              value: true,
-                              child: Text('相机热点直连（备用）'),
-                            ),
-                          ],
-                          onChanged: _running
-                              ? null
-                              : (value) =>
-                                    setState(() => _direct = value ?? false),
-                        ),
-                        Text(
-                          _direct
-                              ? '相机直连会暂停照片接收。结束取景后，请到连接设置恢复收图。'
-                              : '复用相机已连接的手机热点或 Wi-Fi，不切换手机网络。',
-                        ),
-                      ],
                       Text(_status),
-                      TextField(
-                        controller: _host,
-                        onChanged: (_) => _hostEdited = true,
-                        enabled: !_running,
-                        keyboardType: TextInputType.url,
-                        autocorrect: false,
-                        decoration: const InputDecoration(
-                          labelText: '相机 IP 或设备描述地址（通常自动发现）',
-                        ),
-                      ),
                       const SizedBox(height: 8),
                       FilledButton(
                         onPressed: _running ? _stop : _start,
                         child: Text(_running ? '停止取景' : '开始取景'),
+                      ),
+                      ExpansionTile(
+                        key: const ValueKey('sony-connection-details'),
+                        tilePadding: EdgeInsets.zero,
+                        title: const Text('连接详情'),
+                        children: [
+                          if (widget.openNetwork != null) ...[
+                            DropdownButton<bool>(
+                              key: const ValueKey('sony-viewfinder-network'),
+                              isExpanded: true,
+                              value: _direct,
+                              items: const [
+                                DropdownMenuItem(
+                                  value: false,
+                                  child: Text('使用现有网络（推荐）'),
+                                ),
+                                DropdownMenuItem(
+                                  value: true,
+                                  child: Text('相机热点直连（备用）'),
+                                ),
+                              ],
+                              onChanged: _running
+                                  ? null
+                                  : (value) => setState(
+                                      () => _direct = value ?? false,
+                                    ),
+                            ),
+                            Text(
+                              _direct
+                                  ? '相机直连会暂停照片接收。结束取景后，请到连接设置恢复收图。'
+                                  : '复用相机已连接的手机热点或 Wi-Fi，不切换手机网络。',
+                            ),
+                          ],
+                          TextField(
+                            controller: _host,
+                            onChanged: (_) => _hostEdited = true,
+                            enabled: !_running,
+                            keyboardType: TextInputType.url,
+                            autocorrect: false,
+                            decoration: const InputDecoration(
+                              labelText: '相机地址（一般无需填写）',
+                            ),
+                          ),
+                        ],
                       ),
                     ],
                   ),

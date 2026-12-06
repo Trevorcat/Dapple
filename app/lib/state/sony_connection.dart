@@ -178,8 +178,16 @@ class SonyConnection extends ChangeNotifier {
         await wait(camera.prepareRemoteControl());
         check();
         returned = true;
+        // A phone can keep upstream Wi-Fi and its own hotspot at the same time.
+        // Interface names/order cannot identify the camera's network. Unless a
+        // live authenticated peer or our owned hotspot proves the route, let
+        // SSDP use every Wi-Fi interface rather than pinning the upstream one.
+        final verifiedRoute =
+            current.ip == serverHost && (ftpAuthenticated || hotspotOwned);
         return SonyViewfinderNetworkSession(
-          sourceAddress: current.ip,
+          sourceAddress: usable.length == 1 || verifiedRoute
+              ? current.ip
+              : null,
           cameraHost: current.ip == serverHost && ftpAuthenticated
               ? cameraHost
               : null,
@@ -285,11 +293,12 @@ class SonyConnection extends ChangeNotifier {
     if (stage == 'network') {
       final code = failure is PlatformException ? failure.code : '';
       return SonyPreparationFailure(switch (code) {
-        'hotspot_unsupported' => '此系统不能创建固定相机热点。请改用系统个人热点或共同 Wi-Fi。',
-        'hotspot_configuration' => '无法读取已保存的固定热点配置。请改用系统个人热点或共同 Wi-Fi。',
-        'hotspot' => '手机热点未就绪或未采用已保存的配置。请检查热点设置，或改用系统个人热点或共同 Wi-Fi。',
+        'hotspot_unsupported' =>
+          'Dapple 没能自动开启手机热点。请在手机设置中开启“个人热点”，然后关闭本页“自动开启手机热点”，保存一次名称和密码。',
+        'hotspot_configuration' => '没能读取上次保存的热点信息。请重新保存手机热点的名称和密码。',
+        'hotspot' => '手机热点连接没有建立。请确认手机“个人热点”已开启，再重试。',
         'permission' => '手机热点权限未获允许。请在系统设置中允许附近 Wi-Fi 权限。',
-        _ => '无线网络准备失败。请检查手机热点或共同 Wi-Fi 连接。',
+        _ => '相机还没连上手机。请确认手机热点已开启，再重试。',
       });
     }
     if (stage == 'camera_wifi') {

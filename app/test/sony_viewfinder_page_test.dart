@@ -27,6 +27,22 @@ class FakeView extends SonyLiveView {
 
 void main() {
   testWidgets(
+    'normal viewfinder hides manual network fields in collapsed connection details',
+    (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(home: SonyViewfinderPage(viewFactory: FakeView.new)),
+      );
+      expect(find.text('开始取景'), findsOneWidget);
+      expect(find.text('连接详情'), findsOneWidget);
+      expect(find.byType(TextField), findsNothing);
+      await tester.tap(find.text('连接详情'));
+      await tester.pumpAndSettle();
+      expect(find.byType(TextField), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+    },
+  );
+  testWidgets(
     'viewfinder reuses the existing camera network by default without switching phone Wi-Fi',
     (tester) async {
       final requestedModes = <bool>[];

@@ -13,6 +13,9 @@ class NetworkPlatform extends ChannelSonyCameraPlatform {
   String? saved;
   Completer<Map<String, dynamic>>? firstJoin;
   Completer<void>? releaseGate;
+  List<Map<dynamic, dynamic>> addresses = [
+    {'iface': 'wlan0', 'ip': '192.168.50.139'},
+  ];
   @override
   Stream<Map<dynamic, dynamic>> get events => eventsController.stream;
   @override
@@ -53,9 +56,7 @@ class NetworkPlatform extends ChannelSonyCameraPlatform {
   }
 
   @override
-  Future<List<Map<dynamic, dynamic>>> networkAddresses() async => [
-    {'iface': 'wlan0', 'ip': '192.168.50.139'},
-  ];
+  Future<List<Map<dynamic, dynamic>>> networkAddresses() async => addresses;
 }
 
 class GuardedApp extends AppState {
@@ -94,6 +95,33 @@ class NetworkCamera extends SonyController {
 }
 
 void main() {
+  test('upstream Wi-Fi plus a system hotspot discovers across both networks instead of selecting the upstream interface', () async {
+    final native = NetworkPlatform()
+      ..addresses = [
+        {'iface': 'wlan0', 'ip': '192.168.50.139'},
+        {'iface': 'wlan2', 'ip': '10.209.62.184'},
+      ];
+    final state = SonyConnection(
+      platform: native,
+      controller: NetworkCamera(native),
+      startReceiver: () async =>
+          throw StateError('must not change photo reception'),
+    );
+    final session = await state.openViewfinderNetwork(
+      direct: false,
+      cancelled: Completer<void>().future,
+    );
+    expect(
+      session.sourceAddress,
+      isNull,
+      reason: 'null lets discovery send on all current Wi-Fi interfaces',
+    );
+    expect(native.joins, 0);
+    await session.close();
+    state.dispose();
+    await Future<void>.delayed(Duration.zero);
+    await native.eventsController.close();
+  });
   test('shared Wi-Fi ignores an old hotspot profile and does not configure FTP or AP slots', () async {
     final native = NetworkPlatform();
     final camera = NetworkCamera(native);

@@ -67,10 +67,11 @@ void main() {
       );
       await tester.pumpAndSettle();
       await tester.ensureVisible(find.byKey(const ValueKey('sony-configure')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('sony-configure')));
       await tester.pumpAndSettle();
       expect(state.configured, isFalse);
-      expect(find.textContaining('设置已写入相机'), findsNothing);
+      expect(find.textContaining('连接信息已发给相机'), findsNothing);
       expect(find.textContaining('接入点已满'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
       state.dispose();

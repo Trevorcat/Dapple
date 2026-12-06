@@ -496,7 +496,7 @@ class SonyPtpSession {
       return v;
     }
 
-    String? value(int type) {
+    String? value(int type, {bool countedUrl = false}) {
       if (type == 0xffff) {
         final count = u8();
         if (count == 0) return '';
@@ -506,10 +506,12 @@ class SonyPtpSession {
             data.getUint16(offset + i * 2, Endian.little),
         ];
         offset += count * 2;
-        if (units.last != 0) {
+        if (units.last != 0 && !countedUrl) {
           invalid('unterminated_string');
         }
-        return String.fromCharCodes(units.take(count - 1));
+        return String.fromCharCodes(
+          units.take(count - (units.last == 0 ? 1 : 0)),
+        );
       }
       final width = switch (type) {
         1 || 2 => 1,
@@ -542,8 +544,10 @@ class SonyPtpSession {
         form = u8();
         continue;
       }
-      value(activeType); // default
-      final current = value(activeType);
+      // Firmware 4.00 reports D278 as a counted URL without a NUL terminator.
+      // Preserve its final character (including percent-encoded URL suffixes).
+      value(activeType, countedUrl: code == 0xd278); // default
+      final current = value(activeType, countedUrl: code == 0xd278);
       form = u8();
       if (form == 1) {
         for (var j = 0; j < 3; j++) {
