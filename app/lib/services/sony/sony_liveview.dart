@@ -4,6 +4,8 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:xml/xml.dart';
+
 class SonyPtpPacket {
   SonyPtpPacket(this.type, this.payload);
   final int type;
@@ -25,8 +27,11 @@ class SonyByteReader {
   }) {
     _sub = stream.listen(
       (b) {
+        if (_error != null || _ended) return;
         if (_buffer.length + b.length > maxBytes) {
           _error = const FormatException('Receive buffer limit');
+          _buffer.clear();
+          if (!closed.isCompleted) closed.complete();
           unawaited(_sub.cancel());
         } else {
           _buffer.addAll(b);
@@ -35,6 +40,8 @@ class SonyByteReader {
       },
       onError: (Object e) {
         _error = e;
+        _buffer.clear();
+        if (!closed.isCompleted) closed.complete();
         _wake();
       },
       onDone: () {
@@ -63,6 +70,7 @@ class SonyByteReader {
       throw const FormatException('Invalid read length');
     }
     final end = DateTime.now().add(timeout);
+    if (_error != null) throw _error!;
     while (_buffer.length < n) {
       if (_error != null) throw _error!;
       if (_ended) {
@@ -92,6 +100,7 @@ class SonyByteReader {
 
   Future<void> close() async {
     _ended = true;
+    _buffer.clear();
     _wake();
     await _sub.cancel();
     if (!closed.isCompleted) closed.complete();
@@ -105,6 +114,8 @@ class SonyPtpSession {
   SonyByteReader? _reader, _eventReader;
   int _tx = 0;
   bool _closing = false;
+  bool _operationActive = false;
+  bool get connected => !_closing && _command != null && _event != null;
   final _closed = StreamController<void>.broadcast();
   Stream<void> get disconnected => _closed.stream;
   Future<void> connect(String host, {int port = 15740}) async {
@@ -217,6 +228,21 @@ class SonyPtpSession {
   }
 
   Future<Uint8List> operation(int code, List<int> parameters) async {
+    if (_operationActive) {
+      throw StateError('A PTP operation is already running');
+    }
+    if (_closing || _command == null) {
+      throw StateError('PTP command session is closed');
+    }
+    _operationActive = true;
+    try {
+      return await _operation(code, parameters);
+    } finally {
+      _operationActive = false;
+    }
+  }
+
+  Future<Uint8List> _operation(int code, List<int> parameters) async {
     final tx = ++_tx,
         b = ByteData(10 + parameters.length * 4)
           ..setUint32(0, 1, Endian.little)
@@ -351,30 +377,59 @@ class SonyDescription {
   }
 
   static String? tag(String xml, String name) {
-    final m = RegExp(
-      '<(?:[A-Za-z0-9_]+:)?$name(?:\\s[^>]*)?>([^<]*)</(?:[A-Za-z0-9_]+:)?$name\\s*>',
-    ).firstMatch(xml);
-    return m
-        ?.group(1)
-        ?.replaceAll('&amp;', '&')
-        .replaceAll('&lt;', '<')
-        .replaceAll('&gt;', '>');
+    return _tag(_document(xml), name);
+  }
+
+  static String? _tag(XmlNode node, String name) {
+    final matches = node.descendants
+        .whereType<XmlElement>()
+        .where((e) => e.name.local == name)
+        .toList();
+    if (matches.length > 1) {
+      throw FormatException('Duplicate camera XML field $name');
+    }
+    if (matches.isEmpty) return null;
+    if (matches.single.childElements.isNotEmpty) {
+      throw const FormatException('Invalid nested camera XML field');
+    }
+    return matches.single.innerText.trim();
+  }
+
+  static XmlDocument _document(String xml) {
+    cleanXml(xml);
+    if (xml.length > 1024 * 1024) {
+      throw const FormatException('Camera XML limit');
+    }
+    try {
+      return XmlDocument.parse(xml);
+    } on XmlParserException {
+      throw const FormatException('Malformed camera XML');
+    }
+  }
+
+  static String cleanXml(String xml) {
+    if (RegExp(r'<!\s*(DOCTYPE|ENTITY)', caseSensitive: false).hasMatch(xml)) {
+      throw const FormatException('XML declarations are unsupported');
+    }
+    return xml.replaceAll(RegExp(r'<!--[\s\S]*?-->'), '');
   }
 
   static SonyDescription parse(Uri base, String xml) {
-    final live = tag(xml, 'X_ScalarWebAPI_LiveView_URL');
+    final document = _document(xml);
+    final live = _tag(document, 'X_ScalarWebAPI_LiveView_URL');
     if (live == null) {
       throw const FormatException('Camera does not advertise a live-view URL');
     }
     String? did;
-    for (final service in RegExp(
-      r'<(?:[A-Za-z0-9_]+:)?service(?:\s[^>]*)?>([\s\S]*?)</(?:[A-Za-z0-9_]+:)?service\s*>',
-    ).allMatches(xml)) {
-      final body = service.group(1)!;
-      if (tag(body, 'serviceType') ==
+    for (final service in document.descendants.whereType<XmlElement>().where(
+      (e) => e.name.local == 'service',
+    )) {
+      if (_tag(service, 'serviceType') ==
           'urn:schemas-sony-com:service:DigitalImaging:1') {
-        did = tag(body, 'SCPDURL');
-        break;
+        if (did != null) {
+          throw const FormatException('Duplicate DigitalImaging service');
+        }
+        did = _tag(service, 'SCPDURL');
       }
     }
     if (did == null) {
@@ -524,11 +579,11 @@ class SonyLiveView {
 
       final description = SonyDescription.parse(
         descriptionUrl,
-        await fetch(descriptionUrl),
+        await fetch(descriptionUrl).timeout(timeout),
       );
       checkCancelled();
       if (description.did != null) {
-        final did = await fetch(description.did!);
+        final did = await fetch(description.did!).timeout(timeout);
         checkCancelled();
         if (SonyDescription.tag(did, 'X_SSH_Support') == 'Enable' &&
             secureTransport != null) {
@@ -556,7 +611,11 @@ class SonyLiveView {
         port: _route?.ptpPort ?? 15740,
       );
       checkCancelled();
+      if (!_session!.connected) {
+        throw StateError('Camera control session closed during initialization');
+      }
       _sessionClosed = _session!.disconnected.listen((_) {
+        if (generation != _generation) return;
         _frames.addError(StateError('Camera control session closed'));
         unawaited(stop());
       });
@@ -564,12 +623,17 @@ class SonyLiveView {
       _framesSub = _stream!
           .read(_route?.mapUrl(description.liveView) ?? description.liveView)
           .listen(
-            _frames.add,
+            (frame) {
+              if (generation == _generation) _frames.add(frame);
+            },
             onError: (Object e) {
+              if (generation != _generation) return;
               _frames.addError(e);
               unawaited(stop());
             },
             onDone: () {
+              if (generation != _generation) return;
+              _frames.addError(StateError('Camera live-view stream ended'));
               unawaited(stop());
             },
           );

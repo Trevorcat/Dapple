@@ -24,6 +24,13 @@ class LocalFtpBackend implements FtpBackend {
   final Set<_Client> _clients = {};
   ServerSocket? _server;
   String _user = '', _pass = '';
+  Future<void> _lifecycle = Future<void>.value();
+  Future<void> _serialize(Future<void> Function() action) {
+    final next = _lifecycle.then((_) => action());
+    _lifecycle = next.then<void>((_) {}, onError: (Object _) {});
+    return next;
+  }
+
   @override
   Stream<FtpEvent> get events => _events.stream;
   void _emit(FtpEvent e) => _events.add(e);
@@ -32,14 +39,21 @@ class LocalFtpBackend implements FtpBackend {
     required int port,
     required String user,
     required String pass,
-  }) async {
+  }) => _serialize(() async {
     if (user.isEmpty ||
         ftpPasswordError(user) != null ||
         ftpPasswordError(pass) != null) {
       throw ArgumentError('Invalid FTP credentials');
     }
-    await stop();
+    await _stop();
     await root.create(recursive: true);
+    await for (final entry in root.list(followLinks: false)) {
+      if (entry is File &&
+          RegExp(r'^\.dapple-ftp-[0-9a-f]+\.part$')
+              .hasMatch(p.basename(entry.path))) {
+        await entry.delete();
+      }
+    }
     _user = user;
     _pass = pass;
     _server = await ServerSocket.bind(InternetAddress.anyIPv4, port);
@@ -54,16 +68,19 @@ class LocalFtpBackend implements FtpBackend {
       unawaited(c.run());
     });
     _emit(FtpEvent('state', running: true));
-  }
+  });
 
   @override
-  Future<void> stop() async {
+  Future<void> stop() => _serialize(_stop);
+  Future<void> _stop() async {
     final s = _server;
     _server = null;
     await s?.close();
-    for (final c in _clients.toList()) {
+    final clients = _clients.toList();
+    for (final c in clients) {
       await c.close();
     }
+    await Future.wait(clients.map((c) => c.finished.future)).timeout(timeout);
     _emit(FtpEvent('state', running: false));
   }
 
@@ -108,6 +125,8 @@ class _Client {
   Socket? _data;
   Completer<Socket>? _accepted;
   File? _partial;
+  final finished = Completer<void>();
+  Timer? _lineDeadline;
   void reply(String s) {
     if (!_closed) socket.write('$s\r\n');
   }
@@ -118,11 +137,18 @@ class _Client {
       var buffer = <int>[];
       await for (final chunk in socket.timeout(owner.timeout)) {
         for (final b in chunk) {
+          if (buffer.isEmpty) {
+            _lineDeadline = Timer(owner.timeout, () {
+              unawaited(close());
+            });
+          }
           buffer.add(b);
           if (buffer.length > 4096) {
             throw const FormatException('FTP line too long');
           }
           if (b == 10) {
+            _lineDeadline?.cancel();
+            _lineDeadline = null;
             final line = utf8
                 .decode(buffer)
                 .replaceFirst(RegExp(r'\r?\n$'), '');
@@ -135,6 +161,7 @@ class _Client {
     } catch (_) {
     } finally {
       await close();
+      if (!finished.isCompleted) finished.complete();
     }
   }
 
@@ -149,15 +176,22 @@ class _Client {
       return;
     }
     if (cmd == 'USER') {
+      await _resetPassive();
       _userOk = arg == owner._user;
-      authenticated = false;
+      _revokeAuthentication();
       reply('331 Password required');
       return;
     }
     if (cmd == 'PASS') {
-      authenticated = _userOk && arg == owner._pass;
+      final wasAuthenticated = authenticated;
+      final valid = _userOk && arg == owner._pass;
+      if (!valid) {
+        _revokeAuthentication();
+        await _resetPassive();
+      }
+      authenticated = valid;
       reply(authenticated ? '230 Logged in' : '530 Login incorrect');
-      if (authenticated) {
+      if (authenticated && !wasAuthenticated) {
         owner._emit(
           FtpEvent(
             'authenticated',
@@ -196,14 +230,23 @@ class _Client {
         await _resetPassive();
         _accepted = Completer<Socket>();
         unawaited(_accepted!.future.then<void>((_) {}, onError: (Object _) {}));
-        _passive = await ServerSocket.bind(socket.address, 0);
-        _passive!.listen((s) {
-          if (_data != null || s.remoteAddress.address != peer) {
+        final accepted = _accepted!;
+        final passive = await ServerSocket.bind(socket.address, 0);
+        if (_closed) {
+          await passive.close();
+          return;
+        }
+        _passive = passive;
+        passive.listen((s) {
+          if (_closed ||
+              _accepted != accepted ||
+              _data != null ||
+              s.remoteAddress.address != peer) {
             s.destroy();
             return;
           }
           _data = s;
-          _accepted!.complete(s);
+          accepted.complete(s);
         });
         final port = _passive!.port;
         if (cmd == 'EPSV') {
@@ -231,7 +274,7 @@ class _Client {
         try {
           final data = await _accepted!.future.timeout(owner.timeout);
           final token = Random.secure().nextInt(0x7fffffff).toRadixString(16);
-          _partial = File(p.join(owner.root.path, '.$token.part'));
+          _partial = File(p.join(owner.root.path, '.dapple-ftp-$token.part'));
           final output = await _partial!.open(mode: FileMode.write);
           var size = 0;
           owner._emit(
@@ -307,14 +350,28 @@ class _Client {
     _accepted = null;
   }
 
+  void _revokeAuthentication() {
+    if (!authenticated) return;
+    authenticated = false;
+    owner._emit(
+      FtpEvent(
+        'clientDisconnected',
+        peer: peer,
+        count: owner._clients.where((c) => c.authenticated).length,
+      ),
+    );
+    owner._emit(FtpEvent('clients', count: owner._clients.length));
+  }
+
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
+    _lineDeadline?.cancel();
+    _revokeAuthentication();
     socket.destroy();
     await _resetPassive();
     // The transfer's finally block removes its partial after closing the file.
     owner._clients.remove(this);
-    owner._emit(FtpEvent('clientDisconnected', peer: peer));
     owner._emit(FtpEvent('clients', count: owner._clients.length));
   }
 }
