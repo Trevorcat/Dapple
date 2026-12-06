@@ -1,6 +1,7 @@
 import CoreBluetooth
 import Darwin
 import Flutter
+import Foundation
 import Security
 
 /// Only transports bytes. Sony pairing and provisioning are verified by the Dart protocol layer.
@@ -92,6 +93,9 @@ final class DappleSonyCameraPlugin: NSObject, FlutterStreamHandler, CBCentralMan
         switch call.method {
         case "createHotspot": result(error("unsupported", "iOS cannot create Personal Hotspot through a public API. Enable it in Settings or use shared Wi-Fi."))
         case "releaseHotspot": result(nil)
+        // iOS has no explicit bonding API. A protected EE characteristic operation
+        // lets CoreBluetooth present the system pairing dialog when necessary.
+        case "beginPairing": result(false)
         case "networkAddresses": result(Self.networkAddresses())
         case "readSecret", "writeSecret", "deleteSecret": secret(call.method, args, result)
         case "disconnect":
@@ -162,6 +166,9 @@ final class DappleSonyCameraPlugin: NSObject, FlutterStreamHandler, CBCentralMan
         } else if peripheral != nil {
             closeConnection(reason: "bluetooth_reset")
             finish(error("bluetooth_unavailable", "Bluetooth is resetting"))
+            // Reset invalidates peripheral objects and may omit disconnect callbacks.
+            disconnecting.removeAll()
+            devices.removeAll()
         }
     }
     func centralManager(_ central: CBCentralManager, didDiscover p: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
