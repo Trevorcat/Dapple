@@ -8,6 +8,16 @@ import 'package:flutter/services.dart' show PlatformException;
 import '../services/ftp_ingest.dart';
 import '../services/sony/sony_controller.dart';
 import '../services/sony/sony_protocol.dart';
+import '../services/sony/sony_network.dart';
+export '../services/sony/sony_network.dart' show SonyCameraNetwork;
+
+enum SonyViewfinderPhase {
+  idle,
+  connecting,
+  waitingForFrame,
+  streaming,
+  failed,
+}
 
 class SonyPreparationFailure extends StateError {
   SonyPreparationFailure(this.userMessage) : super(userMessage);
@@ -31,10 +41,12 @@ class SonyViewfinderNetworkSession {
   SonyViewfinderNetworkSession({
     required this.sourceAddress,
     this.cameraHost,
+    this.descriptionUrl,
     required this.release,
     this.networkLost = const Stream<void>.empty(),
   });
   final String? sourceAddress, cameraHost;
+  final Uri? descriptionUrl;
   final Stream<void> networkLost;
   final Future<void> Function() release;
   Future<void>? _closing;
@@ -48,6 +60,9 @@ class SonyConnection extends ChangeNotifier {
     ChannelSonyCameraPlatform? platform,
     required this.startReceiver,
     this.stopReceiver,
+    this.pauseReceiver,
+    this.receiverEnabled,
+    this.resolveCameraNetwork,
     Stream<FtpEvent>? receiverEvents,
     FtpStatus? initialReceiverStatus,
     bool? automaticHotspot,
@@ -56,7 +71,10 @@ class SonyConnection extends ChangeNotifier {
        usePhoneHotspot = automaticHotspot ?? Platform.isAndroid {
     camera = controller ?? SonyController(this.platform);
     _cameraSub = camera.changes.listen((_) {
-      if (!camera.paired) _clearSlotApproval();
+      if (!camera.paired) {
+        _clearSlotApproval();
+        _cameraNetwork = null;
+      }
       _changed();
     });
     _ftpSub = receiverEvents?.listen(_ftpEvent);
@@ -67,6 +85,180 @@ class SonyConnection extends ChangeNotifier {
   final ChannelSonyCameraPlatform platform;
   final Future<SonyReceiverInfo> Function() startReceiver;
   final Future<void> Function()? stopReceiver;
+  final Future<void> Function()? pauseReceiver;
+  final bool Function()? receiverEnabled;
+  final Future<SonyCameraNetwork> Function()? resolveCameraNetwork;
+  Future<SonyCameraNetwork>? _resolvingNetwork;
+  int? _resolvingGeneration;
+  Future<void>? _connectingWorkflow;
+  bool _receiveEnabled = false;
+  SonyCameraNetwork? _cameraNetwork;
+  bool get connectionBusy => busy || _connectingWorkflow != null;
+  bool get networkConnected => _cameraNetwork != null || ftpAuthenticated;
+  bool get automaticReceiveEnabled =>
+      receiverEnabled?.call() ?? _receiveEnabled;
+  SonyViewfinderPhase viewfinderPhase = SonyViewfinderPhase.idle;
+  String? viewfinderError;
+  Object? _viewfinderOwner;
+
+  void reportViewfinderPhase(
+    SonyViewfinderPhase phase, {
+    Object? owner,
+    String? error,
+  }) {
+    if (phase == SonyViewfinderPhase.connecting) _viewfinderOwner = owner;
+    if (!identical(owner, _viewfinderOwner)) return;
+    viewfinderPhase = phase;
+    viewfinderError = error;
+    _changed();
+  }
+
+  void recordCameraNetwork(String peer, String source) {
+    final local = InternetAddress.tryParse(source);
+    final remote = InternetAddress.tryParse(peer);
+    if (local == null ||
+        remote == null ||
+        local.isLoopback ||
+        local.isLinkLocal ||
+        local.type != InternetAddressType.IPv4 ||
+        remote.isLoopback) {
+      return;
+    }
+    if (serverHost.isNotEmpty && serverHost != source) _authenticatedPeers.clear();
+    _cameraNetwork = SonyCameraNetwork(peer, source);
+    cameraHost = peer;
+    _changed();
+  }
+
+  Future<SonyCameraNetwork> _resolveNetwork() {
+    if (_resolvingNetwork != null && _resolvingGeneration == _generation) {
+      return _resolvingNetwork!;
+    }
+    final generation = _generation;
+    _resolvingGeneration = generation;
+    late final Future<SonyCameraNetwork> resolving;
+    resolving =
+        (() async {
+          final route =
+              await (resolveCameraNetwork?.call() ??
+                  SonyNetworkResolver(camera).resolve());
+          _check(generation);
+          return route;
+        })().whenComplete(() {
+          if (identical(_resolvingNetwork, resolving)) _resolvingNetwork = null;
+        });
+    _resolvingNetwork = resolving;
+    return resolving;
+  }
+
+  Future<void> connectAndReceive() {
+    if (_connectingWorkflow != null) return _connectingWorkflow!;
+    late final Future<void> work;
+    work =
+        (() async {
+          await initialize(reconnect: false);
+          if (!paired) {
+            if (selectedDevice == null) {
+              await scan();
+              return;
+            }
+            if (!paired) await connect(selectedDevice!, restore: true);
+            if (!paired || error != null) return;
+          }
+          await _run((generation) async {
+            if (cameraWifiInUse) {
+              throw SonyPreparationFailure('请先退出备用相机直连，再连接收图。');
+            }
+            if (!selectedSlotExists) slot = safeSlot(camera.slots);
+            if (!selectedSlotExists || slotNeedsConfirmation) {
+              throw SonyPreparationFailure('请在连接详情中选择并确认用于 Dapple 的相机服务器。');
+            }
+            _operationStage = 'network';
+            _cameraNetwork = null;
+            final network = await _resolveNetwork();
+            _check(generation);
+            recordCameraNetwork(network.cameraHost, network.sourceAddress);
+            if (_cameraNetwork == null) {
+              throw SonyPreparationFailure('相机网络地址尚未就绪，请重试。');
+            }
+            _operationStage = 'ftp';
+            configured = false;
+            final receiver = await startReceiver();
+            if (_disposed || generation != _generation) {
+              if (receiver.newlyStarted) {
+                await (pauseReceiver ?? stopReceiver)?.call();
+              }
+              _check(generation);
+            }
+            _receiveEnabled = true;
+            await _writeReceiverSettings(
+              receiver,
+              network.sourceAddress,
+              generation,
+            );
+            configured = true;
+            _autoReconnect = true;
+            receiverPausedForViewfinder = false;
+            await _save();
+          }, stage: 'network');
+        })().whenComplete(() {
+          if (identical(_connectingWorkflow, work)) _connectingWorkflow = null;
+          _changed();
+        });
+    _connectingWorkflow = work;
+    _changed();
+    return work;
+  }
+
+  Future<void> setAutomaticReceive(bool enabled) async {
+    if (enabled) {
+      await connectAndReceive();
+      return;
+    }
+    if (connectionBusy) return;
+    await stopReceiver?.call();
+    _receiveEnabled = false;
+    _changed();
+  }
+
+  Future<void> _writeReceiverSettings(
+    SonyReceiverInfo receiver,
+    String host,
+    int generation, {
+    bool force = false,
+  }) async {
+    final address = InternetAddress.tryParse(host);
+    if (address == null ||
+        address.type != InternetAddressType.IPv4 ||
+        address.isLoopback ||
+        address.isLinkLocal ||
+        address.isMulticast ||
+        address.address == '0.0.0.0') {
+      throw SonyPreparationFailure('相机网络地址尚未就绪，请重试。');
+    }
+    final profile = jsonEncode([
+      slot,
+      host,
+      receiver.port,
+      receiver.user,
+      receiver.password,
+    ]);
+    if (force || profile != _ftpProfile) {
+      await camera.configureFtp(
+        SonyFtpSettings(
+          slot: slot!,
+          host: host,
+          port: receiver.port,
+          user: receiver.user,
+          password: receiver.password,
+        ),
+      );
+      _check(generation);
+      _ftpProfile = profile;
+    }
+    serverHost = host;
+  }
+
   late final SonyController camera;
   late final StreamSubscription<SonyPhase> _cameraSub;
   StreamSubscription<FtpEvent>? _ftpSub;
@@ -91,6 +283,7 @@ class SonyConnection extends ChangeNotifier {
     }
     _lostNetworkLeases.add(id);
     if (id == _nativeWifiLeaseId && _activeNetworkLost?.isCompleted == false) {
+      _cameraNetwork = null;
       _activeNetworkLost!.complete();
     }
   }
@@ -158,39 +351,14 @@ class SonyConnection extends ChangeNotifier {
             throw _lastFailure ?? SonyPreparationFailure('请唤醒相机并开启蓝牙。');
           }
         }
-        final addresses = await wait(platform.networkAddresses());
+        final route = await wait(_resolveNetwork());
         check();
-        final usable = [
-          for (final row in addresses)
-            if (row['iface'] is String && row['ip'] is String)
-              FtpAddress(
-                row['iface'] as String,
-                row['ip'] as String,
-                hotspot: row['hotspot'] as bool?,
-              ),
-        ].where((address) => address.isUsable).toList();
-        final current =
-            usable.where((address) => address.ip == serverHost).firstOrNull ??
-            preferredAddress(usable);
-        if (current == null) {
-          throw SonyPreparationFailure('当前没有可用的共同 Wi-Fi。请先让手机和相机连接同一 Wi-Fi。');
-        }
-        await wait(camera.prepareRemoteControl());
-        check();
+        recordCameraNetwork(route.cameraHost, route.sourceAddress);
         returned = true;
-        // A phone can keep upstream Wi-Fi and its own hotspot at the same time.
-        // Interface names/order cannot identify the camera's network. Unless a
-        // live authenticated peer or our owned hotspot proves the route, let
-        // SSDP use every Wi-Fi interface rather than pinning the upstream one.
-        final verifiedRoute =
-            current.ip == serverHost && (ftpAuthenticated || hotspotOwned);
         return SonyViewfinderNetworkSession(
-          sourceAddress: usable.length == 1 || verifiedRoute
-              ? current.ip
-              : null,
-          cameraHost: current.ip == serverHost && ftpAuthenticated
-              ? cameraHost
-              : null,
+          sourceAddress: route.sourceAddress,
+          cameraHost: route.cameraHost,
+          descriptionUrl: route.descriptionUrl,
           release: () => _releaseViewfinderNetwork(owner),
         );
       }
@@ -211,9 +379,10 @@ class SonyConnection extends ChangeNotifier {
         }
       }
       receiverPausedForViewfinder = true;
-      _runtimeConfigured = false;
       _autoReconnect = false;
-      await wait(stopReceiver?.call() ?? Future<void>.value());
+      await wait(
+        (pauseReceiver ?? stopReceiver)?.call() ?? Future<void>.value(),
+      );
       check();
       _authenticatedPeers.clear();
       await wait(platform.releaseHotspot());
@@ -279,9 +448,7 @@ class SonyConnection extends ChangeNotifier {
   bool usePhoneHotspot, busy = false, configured = false, hotspotOwned = false;
   bool _rememberedPair = false, _disposed = false, _autoReconnect = false;
   Future<void>? _loading;
-  Future<void>? _viewfinderPreparing;
   Completer<void>? _operationDone;
-  bool _runtimeConfigured = false;
   String _operationStage = 'bluetooth';
   SonyPreparationFailure? _lastFailure;
 
@@ -431,64 +598,6 @@ class SonyConnection extends ChangeNotifier {
     if (reconnect) await resume();
   }
 
-  Future<void> prepareViewfinder() {
-    if (_viewfinderPreparing != null) return _viewfinderPreparing!;
-    final generation = _generation;
-    late final Future<void> preparing;
-    preparing =
-        (() async {
-          var stage = 'bluetooth';
-          try {
-            await initialize(reconnect: false);
-            _check(generation);
-            await _waitForIdle(generation);
-            if (!paired) {
-              final device = selectedDevice;
-              if (device == null) throw SonyPreparationFailure('请先选择并配对相机。');
-              await connect(device, restore: true);
-              _check(generation);
-              if (!paired) {
-                throw _lastFailure ?? SonyPreparationFailure('请开启相机和蓝牙后重新连接。');
-              }
-            }
-            stage = 'network';
-            final localAddress = await _hasLocalServerAddress();
-            _check(generation);
-            if (!_runtimeConfigured ||
-                (usePhoneHotspot && !hotspotOwned) ||
-                !localAddress) {
-              await _waitForIdle(generation);
-              debugPrint(
-                'SonyConnection stage=viewfinder_network result=restoring',
-              );
-              await configure();
-              _check(generation);
-              if (!_runtimeConfigured) {
-                throw _lastFailure ?? SonyPreparationFailure('无线接收网络未能恢复。');
-              }
-            }
-            if ((usePhoneHotspot && !hotspotOwned) ||
-                !await _hasLocalServerAddress()) {
-              throw SonyPreparationFailure(
-                '当前没有可用的相机 Wi-Fi 或热点接口。请检查手机热点或共同 Wi-Fi。',
-              );
-            }
-            debugPrint('SonyConnection stage=viewfinder_network result=ready');
-            stage = 'remote';
-            await camera.prepareRemoteControl();
-            _check(generation);
-          } catch (failure) {
-            throw _safeFailure(failure, stage);
-          }
-        })().whenComplete(() {
-          if (identical(_viewfinderPreparing, preparing)) {
-            _viewfinderPreparing = null;
-          }
-        });
-    _viewfinderPreparing = preparing;
-    return preparing;
-  }
-
   Future<void> _waitForIdle(int generation) async {
     while (busy) {
       final operation = _operationDone;
@@ -499,21 +608,6 @@ class SonyConnection extends ChangeNotifier {
         throw _lastFailure ?? SonyPreparationFailure('上一次相机连接或配置未完成，请重试。');
       }
     }
-  }
-
-  Future<bool> _hasLocalServerAddress() async {
-    if (serverHost.isEmpty) return false;
-    final addresses = await platform.networkAddresses();
-    return addresses.any(
-      (entry) =>
-          entry['ip'] == serverHost &&
-          entry['iface'] is String &&
-          FtpAddress(
-            entry['iface'] as String,
-            entry['ip'] as String,
-            hotspot: entry['hotspot'] as bool?,
-          ).isUsable,
-    );
   }
 
   Future<void> _load() async {
@@ -552,7 +646,7 @@ class SonyConnection extends ChangeNotifier {
     if (_disposed ||
         _viewfinderNetworkOwner != null ||
         busy ||
-        paired ||
+        !automaticReceiveEnabled ||
         !configured ||
         !_autoReconnect ||
         selectedDevice == null) {
@@ -564,8 +658,10 @@ class SonyConnection extends ChangeNotifier {
       return;
     }
     _lastReconnect = now;
-    await connect(selectedDevice!, restore: true);
-    if (paired && !_disposed && !ftpAuthenticated) await configure();
+    if (!paired) await connect(selectedDevice!, restore: true);
+    if (paired && !_disposed && automaticReceiveEnabled) {
+      await connectAndReceive();
+    }
   }
 
   Future<void> _save() => platform.writeSecret(
@@ -635,7 +731,6 @@ class SonyConnection extends ChangeNotifier {
     generation,
   ) async {
     _clearSlotApproval();
-    _runtimeConfigured = false;
     final sameDevice = selectedDevice?.id == device.id;
     if (!sameDevice) {
       slot = null;
@@ -665,7 +760,6 @@ class SonyConnection extends ChangeNotifier {
       if (cameraWifiInUse) {
         throw SonyPreparationFailure('相机直连正在使用 Wi-Fi，请先停止取景，再恢复照片接收。');
       }
-      _runtimeConfigured = false;
       configured = false;
       if (!paired) throw SonyPreparationFailure('请先连接并配对相机。');
       if (!selectedSlotExists) throw SonyPreparationFailure('请选择一个相机上的服务器设置。');
@@ -714,39 +808,17 @@ class SonyConnection extends ChangeNotifier {
           cameraHost = '';
           _authenticatedPeers.clear();
         }
-        final host = InternetAddress.tryParse(serverHost);
-        if (host == null ||
-            host.type != InternetAddressType.IPv4 ||
-            host.isLoopback ||
-            host.isLinkLocal) {
-          throw SonyPreparationFailure('还没有可用的 Wi-Fi 或热点地址。请检查手机网络连接。');
-        }
-        final ftpProfile = jsonEncode([
-          slot,
+        await _writeReceiverSettings(
+          receiver,
           serverHost,
-          receiver.port,
-          receiver.user,
-          receiver.password,
-        ]);
-        if (force || ftpProfile != _ftpProfile) {
-          await camera.configureFtp(
-            SonyFtpSettings(
-              slot: slot!,
-              host: serverHost,
-              port: receiver.port,
-              user: receiver.user,
-              password: receiver.password,
-            ),
-          );
-          _check(generation);
-          _ftpProfile = ftpProfile;
-        }
+          generation,
+          force: force,
+        );
         _check(generation);
         configured = true;
         _autoReconnect = true;
         receiverPausedForViewfinder = false;
         await _save();
-        _runtimeConfigured = true;
       } finally {
         if (_disposed || generation != _generation) {
           if (acquiredReceiver) await stopReceiver?.call();
@@ -762,6 +834,7 @@ class SonyConnection extends ChangeNotifier {
   );
 
   Future<void> disconnect() async {
+    _cameraNetwork = null;
     _generation++;
     _clearSlotApproval();
     await camera.disconnect();
@@ -769,10 +842,11 @@ class SonyConnection extends ChangeNotifier {
   }
 
   Future<void> stop() async {
+    _cameraNetwork = null;
+    _receiveEnabled = false;
     final networkOwner = _viewfinderNetworkOwner;
     if (networkOwner != null) await _releaseViewfinderNetwork(networkOwner);
     _generation++;
-    _runtimeConfigured = false;
     _clearSlotApproval();
     _autoReconnect = false;
     try {

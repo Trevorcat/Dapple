@@ -104,6 +104,8 @@ void main() {
     final state = SonyConnection(
       platform: native,
       controller: NetworkCamera(native),
+      resolveCameraNetwork: () async =>
+          const SonyCameraNetwork('10.209.62.15', '10.209.62.184'),
       startReceiver: () async =>
           throw StateError('must not change photo reception'),
     );
@@ -113,8 +115,8 @@ void main() {
     );
     expect(
       session.sourceAddress,
-      isNull,
-      reason: 'null lets discovery send on all current Wi-Fi interfaces',
+      '10.209.62.184',
+      reason: 'the verified route comes from the shared network resolver',
     );
     expect(native.joins, 0);
     await session.close();
@@ -129,6 +131,10 @@ void main() {
         SonyConnection(
             platform: native,
             controller: camera,
+            resolveCameraNetwork: () async {
+              await camera.prepareRemoteControl();
+              return const SonyCameraNetwork('192.168.50.15', '192.168.50.139');
+            },
             automaticHotspot: true,
             startReceiver: () async => throw StateError('must not start FTP'),
           )
@@ -139,7 +145,7 @@ void main() {
       cancelled: Completer<void>().future,
     );
     expect(session.sourceAddress, '192.168.50.139');
-    expect(session.cameraHost, isNull);
+    expect(session.cameraHost, '192.168.50.15');
     expect(native.order, isEmpty);
     expect(camera.ftpWrites, 0);
     expect(camera.remoteCalls, 1);
@@ -169,7 +175,11 @@ void main() {
       expect(state.cameraWifiInUse, isTrue);
       final app = GuardedApp(state)..settings.ftpEnabled = true;
       await app.setFtpEnabled(true);
-      expect(app.settings.ftpEnabled, isFalse);
+      expect(
+        app.settings.ftpEnabled,
+        isTrue,
+        reason: 'a temporary network conflict must preserve receive preference',
+      );
       expect(app.ftpError, contains('先停止取景'));
       expect(app.ftpRunning, isFalse);
       await app.setFtpEnabled(false); // stopping is always allowed
@@ -189,6 +199,8 @@ void main() {
       final state = SonyConnection(
         platform: native,
         controller: NetworkCamera(native),
+        resolveCameraNetwork: () async =>
+            const SonyCameraNetwork('10.209.62.15', '10.209.62.184'),
         startReceiver: () async => throw StateError('must not start FTP'),
         stopReceiver: () async {},
       );
@@ -247,6 +259,8 @@ void main() {
     final state = SonyConnection(
       platform: native,
       controller: NetworkCamera(native),
+      resolveCameraNetwork: () async =>
+          const SonyCameraNetwork('10.209.62.15', '10.209.62.184'),
       startReceiver: () async => throw StateError('must not start FTP'),
       stopReceiver: () async {},
     );

@@ -209,6 +209,7 @@ class SonyPtpSession {
   bool _connectStarted = false;
   Set<int> _controlCodes = {};
   bool get connected => !_closing && _command != null && _event != null;
+  String? get localAddress => _command?.address.address;
   final _closed = StreamController<void>.broadcast();
   Stream<void> get disconnected => _closed.stream;
   Future<void> connect(String host, {int port = 15740}) async {
@@ -926,12 +927,14 @@ class SonyLiveView {
     this.identityStore,
     this.onPairingRequired,
     this.requireSavedIdentity = false,
+    this.onCameraReachable,
   });
   final Duration timeout;
   final Future<SonyTransportRoute> Function(String cameraHost)? secureTransport;
   final SonyPtpIdentityStore? identityStore;
   final void Function()? onPairingRequired;
   final bool requireSavedIdentity;
+  final void Function(String peer, String source)? onCameraReachable;
   SonyTransportRoute? _route;
   SonyPtpSession? _session;
   SonyFrameStream? _stream;
@@ -1027,6 +1030,10 @@ class SonyLiveView {
       );
       checkCancelled();
       debugPrint('SonyLiveView stage=ptp_handshake result=accepted');
+      final source = _session!.localAddress;
+      if (_route == null && source != null) {
+        onCameraReachable?.call(descriptionUrl.host, source);
+      }
       if (!_session!.connected) {
         throw StateError('Camera control session closed during initialization');
       }
@@ -1151,7 +1158,8 @@ class SonyDiscovery {
     };
   }
 
-  Future<Uri> find({String? cameraHost, String? sourceAddress}) async {
+  Future<Uri> find({String? cameraHost, String? sourceAddress, String? expectedUuid,
+    void Function(String peer, String source)? onReachable}) async {
     if (cameraHost != null) {
       SonyDescription.localUrl(Uri.parse('http://$cameraHost/'), '');
     }
@@ -1165,6 +1173,14 @@ class SonyDiscovery {
       0,
     );
     final client = HttpClient()..connectionTimeout = timeout;
+    final localAddresses = <int, String>{};
+    client.connectionFactory = (uri, proxyHost, proxyPort) async {
+      final task = await Socket.startConnect(proxyHost ?? uri.host, proxyPort ?? uri.port);
+      unawaited(task.socket.then((socket) {
+        localAddresses[socket.port] = socket.address.address;
+      }, onError: (Object _) {}));
+      return task;
+    };
     final candidates = <Uri>{};
     final found = Completer<Uri>();
     var closed = false;
@@ -1179,6 +1195,7 @@ class SonyDiscovery {
         final request = await client.getUrl(uri).timeout(timeout);
         request.followRedirects = false;
         final response = await request.close().timeout(timeout);
+        final localAddress = localAddresses[response.connectionInfo?.localPort];
         trace(stage, 'status=${response.statusCode}');
         if (response.statusCode != 200) return;
         stage = 'description_body';
@@ -1199,8 +1216,15 @@ class SonyDiscovery {
           );
         }
         SonyDescription.parse(uri, xml);
+        if (expectedUuid != null && SonyDescription.tag(xml, 'UDN')?.toLowerCase() != expectedUuid.toLowerCase()) {
+          trace(stage, 'result=other_camera');
+          return;
+        }
         trace(stage, 'result=accepted');
-        if (!found.isCompleted) found.complete(uri);
+        if (!closed && !found.isCompleted && localAddress != null) {
+          onReachable?.call(uri.host, localAddress);
+          found.complete(uri);
+        }
       } catch (error) {
         lastStage = stage;
         trace(
@@ -1210,10 +1234,7 @@ class SonyDiscovery {
       }
     }
 
-    final sub = socket.listen((event) {
-      if (event != RawSocketEvent.read) return;
-      final d = socket.receive();
-      if (d == null) return;
+    void acceptDatagram(Datagram d) {
       if (cameraHost != null && d.address.address != cameraHost) {
         trace('udp_response', 'result=other_peer');
         return;
@@ -1254,6 +1275,13 @@ class SonyDiscovery {
         }
       } catch (error) {
         trace('location', 'result=rejected error=${error.runtimeType}');
+      }
+    }
+    final sub = socket.listen((event) {
+      if (event != RawSocketEvent.read) return;
+      Datagram? datagram;
+      while ((datagram = socket.receive()) != null) {
+        acceptDatagram(datagram!);
       }
     });
     try {

@@ -145,6 +145,8 @@ class AppState extends ChangeNotifier {
       return SonyReceiverInfo(host, settings.ftpPort, settings.ftpUser, settings.ftpPass, newlyStarted: !wasRunning);
     },
     stopReceiver: () => setFtpEnabled(false),
+    pauseReceiver: () => setFtpEnabled(false, persist: false),
+    receiverEnabled: () => settings.ftpEnabled,
   );
 
   /// Camera on the USB cable (wired import); tests substitute the backend before [init].
@@ -2576,7 +2578,6 @@ class AppState extends ChangeNotifier {
 
   Future<void> setFtpEnabled(bool on, {bool persist = true}) async {
     if (on && sonyOrNull?.cameraWifiInUse == true) {
-      settings.ftpEnabled = false;
       ftpError = '相机直连正在使用 Wi-Fi，请先停止取景，再恢复照片接收。';
       showToast(ftpError!);
       notifyListeners();

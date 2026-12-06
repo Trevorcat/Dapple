@@ -8,7 +8,8 @@ import '../../services/ftp_ingest.dart';
 import '../../state/app_state.dart';
 import '../../theme/tokens.dart';
 import '../library/ftp_password_dialog.dart';
-import 'sony_setup_page.dart';
+import 'camera_flow.dart';
+import '../../widgets/controls.dart';
 
 /// Receives camera-initiated FTP uploads; it does not browse or pull a camera card.
 Future<void> openWirelessImport(BuildContext context, AppState app) =>
@@ -154,12 +155,10 @@ class _WirelessImportSheetState extends State<_WirelessImportSheet>
             children: [
               Text('从相机无线导入', style: T.body17(c.text, w: FontWeight.w600)),
               const SizedBox(height: 8),
-              OutlinedButton.icon(
+              SecondaryButton(
+                '管理相机连接',
                 key: const ValueKey('wireless-sony-setup'),
-                icon: const Icon(Icons.camera_alt_outlined),
-                label: const Text('Sony α7R V 自动连接与取景'),
-                onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(
-                  builder: (_) => SonySetupPage(connection: app.sony))),
+                onPressed: () => openCameraSetup(context, app),
               ),
               const SizedBox(height: 8),
               Text(

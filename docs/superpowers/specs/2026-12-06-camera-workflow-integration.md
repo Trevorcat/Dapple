@@ -25,3 +25,32 @@
 - 网络身份通过 BLE 相机 UUID 与设备描述相符验证；地址来自实际 HTTP/PTP socket，本机多网口不能猜 WLAN 排序。FTP 地址变化只更新必要字段；相机确认之前不能假报接收成功。
 - 所有异步操作继续有 generation/cancel 与 owner 清理，旧页面不得停止新连接；错误只给准确可执行说明，不将平台异常载荷或凭据放进 UI/日志。
 
+
+## Implementation boundaries and validation
+
+The production route is `camera_flow -> SonyConnection -> SonyNetworkResolver`.
+SonyNetworkResolver reads the paired camera's CCA2 UUID, enables the proven
+remote connection, validates the discovered description's UDN, and returns the
+actual HTTP socket source address with the description URL. Connection and
+viewfinder preparation share a generation-scoped in-flight discovery. The
+viewfinder receives that session and does not select a network independently.
+The superseded prepareViewfinder hotspot-restoration path was removed; tests
+that required that old behavior were replaced by shared-route and cancellation
+regressions.
+
+SonyConnection owns BLE provisioning, receiver configuration, and session
+lifecycle. AppState retains its existing FTP listener, preferences, ingest and
+photo navigation. One receiver-settings writer is used by explicit provisioning
+and ordinary connection. Temporary network suspension does not change the
+receive preference. Ordinary viewfinder start/stop never stops the receiver.
+Existing hotspot provisioning remains an explicit device-detail action; the
+default connection does not recreate AP records or switch phone Wi-Fi.
+
+Validation on 2026-12-06: 259 related Flutter tests passed, targeted analysis
+reported no issues, and the default Android :app:assembleDebug build succeeded.
+The package was overwritten on the connected Android phone, retaining app data.
+The current receive/preview sequence still requires a fresh physical photograph
+and active camera. At install time the previous camera IP did not respond to a
+bounded probe; no success is inferred from old photographs or BLE connection.
+The OPPO automatic fixed-hotspot limitation and uncompiled iOS build remain
+unchanged limitations.

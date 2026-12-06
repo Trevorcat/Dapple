@@ -1,8 +1,34 @@
 import 'package:dapple/services/ftp_ingest.dart';
 import 'package:dapple/state/app_state.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter/services.dart';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  setUp(() {
+    for (final channel in [
+      'dapple/sony',
+      'dapple/sony_events',
+      'dapple/ftp_events',
+    ]) {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(MethodChannel(channel), (_) async => null);
+    }
+  });
+  test(
+    'temporary viewfinder pause preserves automatic receive preference',
+    () async {
+      final app = AppState.demo();
+      addTearDown(app.dispose);
+      app.settings.ftpEnabled = true;
+      app.ftpRunning = true;
+      await app.sony.pauseReceiver!();
+      expect(app.ftpRunning, isFalse);
+      expect(app.settings.ftpEnabled, isTrue);
+      await app.sony.stopReceiver!();
+      expect(app.settings.ftpEnabled, isFalse);
+    },
+  );
   test('authentication is independent of TCP connection count', () {
     final app = AppState.demo();
     addTearDown(app.dispose);

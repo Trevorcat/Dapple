@@ -486,6 +486,14 @@ class SonyController {
     _paired = true;
     _phase(SonyPhase.paired);
   }, closeOnFailure: true);
+  Future<String> readCameraUuid() => _run((g) async {
+    if (!_paired) throw StateError('Pair the camera first');
+    final bytes = await _step(platform.read(SonyProtocol.uuid('cca2')), g);
+    if (bytes.length != 16) throw const FormatException('Invalid camera UUID length');
+    final hex = bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+    return 'uuid:${hex.substring(0, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}';
+  });
+
   Future<void> configureAccessPoint({
     required String ssid,
     required String password,
