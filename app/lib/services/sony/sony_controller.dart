@@ -55,6 +55,8 @@ class SonyController {
   bool get paired => _paired;
   bool get supportsAutoTransfer => _chars.contains(SonyProtocol.uuid('cc2d'));
   bool _paired = false, _busy = false;
+  bool _remoteControlPrepared = false;
+  Future<void>? _remotePreparing;
   bool _cleaningFailedConnect = false;
   Future<void>? _disconnecting;
   Future<void> _disconnectNative() {
@@ -78,6 +80,7 @@ class SonyController {
   void _cancel(String reason) {
     _generation++;
     _paired = false;
+    _remoteControlPrepared = false;
     for (final c in _pending.values) {
       if (!c.isCompleted) c.completeError(StateError(reason));
     }
@@ -96,6 +99,11 @@ class SonyController {
       final c = _pending[(e['uuid'] as String).toLowerCase()];
       final b = Uint8List.fromList((e['value'] as List).cast<int>());
       if (c != null && !c.isCompleted) {
+        if ((e['uuid'] as String).toLowerCase() == SonyProtocol.uuid('cc0e') &&
+            b.length >= 3 &&
+            ByteData.sublistView(b).getUint16(1) != 11) {
+          return; // Other initial-setting transactions share CC0E.
+        }
         // Pairing state updates precede the terminal result.
         if ((e['uuid'] as String).toLowerCase() == SonyProtocol.uuid('ee03') &&
             b.length >= 4 &&
@@ -108,6 +116,56 @@ class SonyController {
   }
 
   Future<List<SonyDevice>> scan() => platform.scan().timeout(timeout);
+
+  /// Temporary smartphone-control permission is owned by the BLE connection.
+  /// Viewfinder cancellation never sends OFF, so an old view cannot disable a
+  /// later attempt sharing this same connection.
+  Future<void> prepareRemoteControl() {
+    if (_paired && _remoteControlPrepared) return Future<void>.value();
+    if (_remotePreparing != null) return _remotePreparing!;
+    late final Future<void> preparing;
+    preparing =
+        _run((generation) async {
+          if (!_paired) throw StateError('Connect and pair the camera first');
+          _require(['cc0e', 'cca3']);
+          debugPrint('SonyRemoteControl stage=temporary_enable result=started');
+          await _result(
+            'cc0e',
+            generation,
+            () => _write('cca3', Uint8List.fromList([3, 0, 0, 1]), generation),
+            (bytes) {
+              if (bytes.length != 8 ||
+                  bytes[0] != 7 ||
+                  ByteData.sublistView(bytes).getUint16(1) != 11) {
+                throw const FormatException(
+                  'Invalid smartphone-control result',
+                );
+              }
+              if (bytes[3] != 1) {
+                final reason = ByteData.sublistView(bytes).getUint32(4);
+                debugPrint(
+                  'SonyRemoteControl stage=temporary_enable result=rejected reason=$reason',
+                );
+                throw StateError(
+                  'Camera refused smartphone control (reason $reason)',
+                );
+              }
+            },
+          );
+          if (generation != _generation) {
+            throw StateError('Remote preparation cancelled');
+          }
+          _remoteControlPrepared = true;
+          debugPrint(
+            'SonyRemoteControl stage=temporary_enable result=confirmed',
+          );
+        }).whenComplete(() {
+          if (identical(_remotePreparing, preparing)) _remotePreparing = null;
+        });
+    _remotePreparing = preparing;
+    return preparing;
+  }
+
   void _require(Iterable<String> ids) {
     for (final id in ids) {
       if (!_chars.contains(SonyProtocol.uuid(id))) {
@@ -202,6 +260,7 @@ class SonyController {
     bool previouslyPaired = false,
   }) => _run((g) async {
     _paired = false;
+    _remoteControlPrepared = false;
     slots = [];
     peerDeviceModel = null;
     _phase(SonyPhase.connecting);

@@ -45,13 +45,26 @@ class PairedCamera extends SonyController {
     slots = [''];
   }
   int apWrites = 0, ftpWrites = 0;
+  int connects = 0, remotePreparations = 0;
+  bool connectionPaired = true;
+  Completer<void>? remoteGate;
   @override
-  bool get paired => true;
+  bool get paired => connectionPaired;
   @override
   Future<void> connect(
     SonyDevice device, {
     bool previouslyPaired = false,
-  }) async {}
+  }) async {
+    connects++;
+    connectionPaired = true;
+  }
+
+  @override
+  Future<void> prepareRemoteControl() async {
+    remotePreparations++;
+    await remoteGate?.future;
+  }
+
   @override
   Future<void> configureAccessPoint({
     required String ssid,
@@ -67,6 +80,43 @@ class PairedCamera extends SonyController {
 }
 
 void main() {
+  test('viewfinder preparation restores BLE once and shares its permission request without touching FTP', () async {
+    final platform = MemorySonyPlatform()
+      ..saved = jsonEncode({
+        'deviceId': 'camera-1',
+        'deviceName': 'ILCE-7RM5',
+        'paired': true,
+      });
+    final camera = PairedCamera(platform)
+      ..connectionPaired = false
+      ..remoteGate = Completer<void>();
+    var receiverStarts = 0, receiverStops = 0;
+    final state = SonyConnection(
+      platform: platform,
+      controller: camera,
+      startReceiver: () async {
+        receiverStarts++;
+        return const SonyReceiverInfo('192.168.1.2', 2121, 'u', 'p');
+      },
+      stopReceiver: () async {
+        receiverStops++;
+      },
+    );
+    final first = state.prepareViewfinder(), second = state.prepareViewfinder();
+    await Future<void>.delayed(Duration.zero);
+    expect(camera.connects, 1);
+    expect(camera.remotePreparations, 1);
+    expect(receiverStarts, 0);
+    expect(receiverStops, 0);
+    expect(platform.releases, 0);
+    camera.remoteGate!.complete();
+    await Future.wait([first, second]);
+    expect(camera.apWrites, 0);
+    expect(camera.ftpWrites, 0);
+    state.dispose();
+    await Future<void>.delayed(Duration.zero);
+    await platform.source.close();
+  });
   test(
     'restored profile does not overwrite an active receiver peer snapshot',
     () async {

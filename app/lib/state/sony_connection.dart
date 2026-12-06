@@ -56,6 +56,7 @@ class SonyConnection extends ChangeNotifier {
   bool usePhoneHotspot, busy = false, configured = false, hotspotOwned = false;
   bool _rememberedPair = false, _disposed = false, _autoReconnect = false;
   Future<void>? _loading;
+  Future<void>? _viewfinderPreparing;
   DateTime? _lastReconnect;
   String? _apProfile, _ftpProfile;
   String? error;
@@ -170,6 +171,33 @@ class SonyConnection extends ChangeNotifier {
   Future<void> initialize({bool reconnect = true}) async {
     await (_loading ??= _load());
     if (reconnect) await resume();
+  }
+
+  Future<void> prepareViewfinder() {
+    if (_viewfinderPreparing != null) return _viewfinderPreparing!;
+    final generation = _generation;
+    late final Future<void> preparing;
+    preparing =
+        (() async {
+          await initialize(reconnect: false);
+          _check(generation);
+          if (!paired) {
+            final device = selectedDevice;
+            if (device == null) throw StateError('请先选择并配对相机');
+            if (busy) throw StateError('相机正在连接，请稍后重试');
+            await connect(device, restore: true);
+            _check(generation);
+            if (!paired) throw StateError('请开启相机和蓝牙后重新连接');
+          }
+          await camera.prepareRemoteControl();
+          _check(generation);
+        })().whenComplete(() {
+          if (identical(_viewfinderPreparing, preparing)) {
+            _viewfinderPreparing = null;
+          }
+        });
+    _viewfinderPreparing = preparing;
+    return preparing;
   }
 
   Future<void> _load() async {

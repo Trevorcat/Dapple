@@ -24,6 +24,45 @@ class FakeView extends SonyLiveView {
 }
 
 void main() {
+  testWidgets(
+    'stop and restart during remote preparation cannot start a stale attempt',
+    (tester) async {
+      final preparing = Completer<void>(), views = <FakeView>[];
+      var discoveries = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SonyViewfinderPage(
+            prepareRemote: () => preparing.future,
+            viewFactory: () {
+              final view = FakeView();
+              views.add(view);
+              return view;
+            },
+            findDescription: (_) async {
+              discoveries++;
+              return Uri.parse('http://192.168.1.5/dd.xml');
+            },
+          ),
+        ),
+      );
+      await tester.tap(find.text('开始取景'));
+      await tester.pump();
+      expect(discoveries, 0);
+      await tester.tap(find.text('停止取景'));
+      await tester.pump();
+      await tester.tap(find.text('开始取景'));
+      await tester.pump();
+      preparing.complete();
+      await tester.pump();
+      await tester.pump();
+      expect(discoveries, 1);
+      expect(views[0].starts, 0);
+      expect(views[1].starts, 1);
+      expect(views[1].stops, 0);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+    },
+  );
   testWidgets('a stale discovery completion cannot stop a newer viewfinder', (
     tester,
   ) async {

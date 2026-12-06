@@ -16,12 +16,14 @@ class SonyViewfinderPage extends StatefulWidget {
     this.platform,
     this.viewFactory,
     this.findDescription,
+    this.prepareRemote,
   });
   final String initialHost;
   final String? sourceAddress;
   final SonyGatt? platform;
   final SonyLiveView Function()? viewFactory;
   final Future<Uri> Function(String? host)? findDescription;
+  final Future<void> Function()? prepareRemote;
   @override
   State<SonyViewfinderPage> createState() => _SonyViewfinderPageState();
 }
@@ -106,8 +108,23 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
       _frame = null;
       _status = '正在查找相机并建立取景连接…';
     });
-    var stage = 'discovery';
+    var stage = widget.prepareRemote == null ? 'discovery' : 'prepare_remote';
     try {
+      if (widget.prepareRemote != null) {
+        setState(() => _status = '正在准备相机手机遥控…');
+        await Future.any<void>([
+          widget.prepareRemote!(),
+          cancelled.future.then<void>(
+            (_) => throw StateError('Viewfinder preparation cancelled'),
+          ),
+        ]);
+        if (!mounted || generation != _generation) {
+          await attempt.close();
+          return;
+        }
+        stage = 'discovery';
+        setState(() => _status = '正在查找相机并建立取景连接…');
+      }
       final host = _host.text.trim();
       Uri description;
       if (host.contains('://')) {
@@ -141,7 +158,9 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
       if (mounted && generation == _generation) {
         setState(() {
           _running = false;
-          _status = stage == 'discovery'
+          _status = stage == 'prepare_remote'
+              ? '未能准备手机遥控。请开启相机和蓝牙后重试。'
+              : stage == 'discovery'
               ? '未能发现相机。请确认连接模式，或输入相机设备描述地址重试。'
               : '未能建立取景会话。请检查相机连接模式后重试。';
         });

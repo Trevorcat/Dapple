@@ -12,6 +12,9 @@ class FakeGatt implements SonyGatt {
   final reads = <String>[];
   bool rejectEe04 = false;
   bool includePairingCharacteristics = true;
+  bool remoteControlSupported = true;
+  List<int> remoteResult = [7, 0, 11, 1, 0, 0, 0, 0];
+  final transactions = <String>[];
   String? connectionModel;
   int pairingRequests = 0;
   bool respond = true;
@@ -37,6 +40,7 @@ class FakeGatt implements SonyGatt {
   Future<List<String>> characteristics() async => [
     if (includePairingCharacteristics) ...['ee01', 'ee03', 'ee04'],
     'cc0b',
+    if (remoteControlSupported) ...['cc0e', 'cca3'],
     'cc40',
     'cc21',
     'cc22',
@@ -84,12 +88,28 @@ class FakeGatt implements SonyGatt {
   }
 
   @override
-  Future<void> notify(String uuid, bool enabled) async {}
+  Future<void> notify(String uuid, bool enabled) async {
+    transactions.add('notify:$uuid:$enabled');
+  }
+
   @override
   Future<void> write(String uuid, Uint8List b) async {
     writes.add(uuid);
     writeValues.add(Uint8List.fromList(b));
+    transactions.add('write:$uuid');
     if (!respond) return;
+    if (uuid == SonyProtocol.uuid('cca3')) {
+      bus.add({
+        'type': 'notification',
+        'uuid': SonyProtocol.uuid('cc0e'),
+        'value': [7, 0, 4, 1, 0, 0, 0, 0],
+      });
+      bus.add({
+        'type': 'notification',
+        'uuid': SonyProtocol.uuid('cc0e'),
+        'value': remoteResult,
+      });
+    }
     if (uuid == SonyProtocol.uuid('ee01')) {
       bus.add({
         'type': 'notification',
@@ -122,6 +142,58 @@ class FakeGatt implements SonyGatt {
 }
 
 void main() {
+  test('smartphone remote preparation confirms CC0E before caching per BLE connection', () async {
+    final f = FakeGatt();
+    final camera = SonyController(f);
+    await camera.connect(const SonyDevice('1', 'Sony'), previouslyPaired: true);
+    await Future.wait([
+      camera.prepareRemoteControl(),
+      camera.prepareRemoteControl(),
+    ]);
+    await camera.prepareRemoteControl();
+    expect(
+      f.writes.where((uuid) => uuid == SonyProtocol.uuid('cca3')).length,
+      1,
+    );
+    expect(f.writeValues.last, [3, 0, 0, 1]);
+    expect(f.transactions, [
+      'notify:${SonyProtocol.uuid('cc0e')}:true',
+      'write:${SonyProtocol.uuid('cca3')}',
+      'notify:${SonyProtocol.uuid('cc0e')}:false',
+    ]);
+    await camera.disconnect();
+    await camera.connect(const SonyDevice('1', 'Sony'), previouslyPaired: true);
+    await camera.prepareRemoteControl();
+    expect(
+      f.writes.where((uuid) => uuid == SonyProtocol.uuid('cca3')).length,
+      2,
+    );
+    await camera.dispose();
+    await f.bus.close();
+  });
+  test('remote preparation rejects missing capability, refusal, and timeout without caching success', () async {
+    final f = FakeGatt()..remoteControlSupported = false;
+    final camera = SonyController(f, timeout: const Duration(milliseconds: 50));
+    await camera.connect(const SonyDevice('1', 'Sony'), previouslyPaired: true);
+    await expectLater(camera.prepareRemoteControl(), throwsUnsupportedError);
+    expect(f.writes, isEmpty);
+    await camera.disconnect();
+    f.remoteControlSupported = true;
+    await camera.connect(const SonyDevice('1', 'Sony'), previouslyPaired: true);
+    f.remoteResult = [7, 0, 11, 0, 0, 0, 0, 1];
+    await expectLater(camera.prepareRemoteControl(), throwsStateError);
+    f.respond = false;
+    await expectLater(
+      camera.prepareRemoteControl(),
+      throwsA(isA<TimeoutException>()),
+    );
+    f.respond = true;
+    f.remoteResult = [7, 0, 11, 1, 0, 0, 0, 0];
+    await camera.prepareRemoteControl();
+    expect(f.writes.length, 3);
+    await camera.dispose();
+    await f.bus.close();
+  });
   for (final port in [21, 2121, 65535]) {
     test(
       'FTP port $port uses UTF8 text while numeric selectors keep digit bytes',
