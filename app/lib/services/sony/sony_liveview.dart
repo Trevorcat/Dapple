@@ -675,14 +675,35 @@ class SonyLiveView {
 }
 
 class SonyDiscovery {
-  SonyDiscovery({this.timeout = const Duration(seconds: 5)});
+  SonyDiscovery({this.timeout = const Duration(seconds: 5), this.port = 1900});
   final Duration timeout;
+  final int port;
   Future<Uri> find({String? cameraHost}) async {
     if (cameraHost != null) {
       SonyDescription.localUrl(Uri.parse('http://$cameraHost/'), '');
     }
     final socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+    final client = HttpClient()..connectionTimeout = timeout;
+    final candidates = <Uri>{};
     final found = Completer<Uri>();
+    Future<void> probe(Uri uri) async {
+      try {
+        final request = await client.getUrl(uri).timeout(timeout);
+        request.followRedirects = false;
+        final response = await request.close().timeout(timeout);
+        if (response.statusCode != 200) return;
+        final bytes = BytesBuilder();
+        await for (final chunk in response.timeout(timeout)) {
+          if (bytes.length + chunk.length > 1024 * 1024) {
+            throw const FormatException('Discovery description limit');
+          }
+          bytes.add(chunk);
+        }
+        SonyDescription.parse(uri, utf8.decode(bytes.takeBytes()));
+        if (!found.isCompleted) found.complete(uri);
+      } catch (_) {}
+    }
+
     final sub = socket.listen((event) {
       if (event != RawSocketEvent.read) return;
       final d = socket.receive();
@@ -701,14 +722,18 @@ class SonyDiscovery {
           Uri.parse('http://${d.address.address}/'),
           uri.toString(),
         );
-        if (!found.isCompleted) found.complete(uri);
+        if (!found.isCompleted &&
+            candidates.length < 16 &&
+            candidates.add(uri)) {
+          unawaited(probe(uri));
+        }
       } catch (_) {}
     });
     try {
       final host = cameraHost ?? '239.255.255.250';
       final message =
-          'M-SEARCH * HTTP/1.1\r\nHOST: $host:1900\r\nMAN: "ssdp:discover"\r\nMX: 2\r\nST: urn:schemas-sony-com:service:DigitalImaging:1\r\n\r\n';
-      socket.send(utf8.encode(message), InternetAddress(host), 1900);
+          'M-SEARCH * HTTP/1.1\r\nHOST: $host:$port\r\nMAN: "ssdp:discover"\r\nMX: 2\r\nST: ssdp:all\r\n\r\n';
+      socket.send(utf8.encode(message), InternetAddress(host), port);
       return await found.future.timeout(
         timeout,
         onTimeout: () => throw TimeoutException(
@@ -718,6 +743,7 @@ class SonyDiscovery {
     } finally {
       await sub.cancel();
       socket.close();
+      client.close(force: true);
     }
   }
 }
