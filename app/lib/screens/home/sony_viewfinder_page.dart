@@ -200,7 +200,6 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
         SonyLiveView(
           timeout: const Duration(seconds: 30),
           requireSavedIdentity: diagnostic,
-          onCameraReachable: widget.connection?.recordCameraNetwork,
           onPairingRequired: () {
             if (mounted && generation == _generation) {
               setState(() => _status = '正在进行无线配对，如相机提示请确认 Dapple 的连接请求');

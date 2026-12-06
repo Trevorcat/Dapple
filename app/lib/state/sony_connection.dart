@@ -31,10 +31,14 @@ class SonyReceiverInfo {
     this.user,
     this.password, {
     this.newlyStarted = false,
+    this.localAddresses = const [],
   });
   final String host, user, password;
   final int port;
   final bool newlyStarted;
+
+  /// Addresses this device actually holds, as reported by the running receiver.
+  final List<String> localAddresses;
 }
 
 class SonyViewfinderNetworkSession {
@@ -121,7 +125,9 @@ class SonyConnection extends ChangeNotifier {
         local.isLoopback ||
         local.isLinkLocal ||
         local.type != InternetAddressType.IPv4 ||
-        remote.isLoopback) {
+        remote.isLoopback ||
+        // The camera's own address is never a local source address.
+        local.address == remote.address) {
       return;
     }
     if (serverHost.isNotEmpty && serverHost != source) _authenticatedPeers.clear();
@@ -179,7 +185,16 @@ class SonyConnection extends ChangeNotifier {
             _check(generation);
             recordCameraNetwork(network.cameraHost, network.sourceAddress);
             if (_cameraNetwork == null) {
-              throw SonyPreparationFailure('相机网络地址尚未就绪，请重试。');
+              // The camera answered, but its reported source address is unusable.
+              // Keep the proven peer so the receiver's own local address can be
+              // used instead of failing the whole reception workflow.
+              final peer = InternetAddress.tryParse(network.cameraHost);
+              if (peer == null ||
+                  peer.type != InternetAddressType.IPv4 ||
+                  peer.isLoopback) {
+                throw SonyPreparationFailure('相机网络地址尚未就绪，请重试。');
+              }
+              cameraHost = peer.address;
             }
             _operationStage = 'ftp';
             configured = false;
@@ -227,15 +242,11 @@ class SonyConnection extends ChangeNotifier {
     int generation, {
     bool force = false,
   }) async {
-    final address = InternetAddress.tryParse(host);
-    if (address == null ||
-        address.type != InternetAddressType.IPv4 ||
-        address.isLoopback ||
-        address.isLinkLocal ||
-        address.isMulticast ||
-        address.address == '0.0.0.0') {
-      throw SonyPreparationFailure('相机网络地址尚未就绪，请重试。');
+    final verified = _localServerAddress(host, receiver);
+    if (verified == null) {
+      throw SonyPreparationFailure('没有找到手机在相机网络中的地址，请重新连接相机。');
     }
+    host = verified;
     final profile = jsonEncode([
       slot,
       host,
@@ -257,6 +268,48 @@ class SonyConnection extends ChangeNotifier {
       _ftpProfile = profile;
     }
     serverHost = host;
+  }
+
+  /// Only an address that belongs to this device may be written into the camera
+  /// as its FTP server. A discovered peer can never be that address, so an
+  /// unusable [candidate] falls back to an address the running receiver itself
+  /// reports on the camera's subnet instead of configuring the camera to itself.
+  String? _localServerAddress(String candidate, SonyReceiverInfo receiver) {
+    final cameraHost = _cameraNetwork?.cameraHost ?? this.cameraHost;
+    final remote = InternetAddress.tryParse(cameraHost);
+    bool usable(String? ip) {
+      if (ip == null || ip.isEmpty) return false;
+      final address = InternetAddress.tryParse(ip);
+      if (address == null ||
+          address.type != InternetAddressType.IPv4 ||
+          address.isLoopback ||
+          address.isLinkLocal ||
+          address.isMulticast ||
+          address.address == '0.0.0.0') {
+        return false;
+      }
+      return remote == null || address.address != remote.address;
+    }
+
+    if (usable(candidate)) return candidate;
+    final known = <String>[
+      ...receiver.localAddresses,
+      if (receiver.host.isNotEmpty) receiver.host,
+    ].where(usable).toList();
+    if (remote != null) {
+      for (final ip in known) {
+        final address = InternetAddress(ip);
+        final x = address.rawAddress, y = remote.rawAddress;
+        if (x.length == 4 &&
+            y.length == 4 &&
+            x[0] == y[0] &&
+            x[1] == y[1] &&
+            x[2] == y[2]) {
+          return ip;
+        }
+      }
+    }
+    return known.isEmpty ? null : known.first;
   }
 
   late final SonyController camera;
@@ -563,8 +616,16 @@ class SonyConnection extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
+  static bool _usablePeer(String? peer) {
+    final address = peer == null ? null : InternetAddress.tryParse(peer);
+    return address != null &&
+        address.type == InternetAddressType.IPv4 &&
+        !address.isLoopback &&
+        !address.isLinkLocal;
+  }
+
   void _ftpEvent(FtpEvent e) {
-    if (e.type == 'authenticated' && e.peer != null) {
+    if (e.type == 'authenticated' && _usablePeer(e.peer)) {
       _authenticatedPeers.update(
         e.peer!,
         (count) => count + 1,
@@ -580,16 +641,61 @@ class SonyConnection extends ChangeNotifier {
       }
     } else if (e.type == 'state' && e.running == false) {
       _authenticatedPeers.clear();
+    } else if (e.type == 'addresses') {
+      // The phone's address on the camera network can change (hotspot restart,
+      // DHCP lease); the camera keeps the address that was written last.
+      unawaited(_resyncReceiverAddress());
     }
     _changed();
+  }
+
+  DateTime? _lastAddressResync;
+  Future<void>? _addressResync;
+
+  /// Repeats the same single-slot BLE write when this device's address on the
+  /// camera network changed, instead of leaving the camera pointed at an
+  /// address that no longer exists. Bounded, quiet on failure, never during a
+  /// camera Wi-Fi lease or a running operation.
+  Future<void> _resyncReceiverAddress() {
+    if (!configured ||
+        !paired ||
+        busy ||
+        cameraWifiInUse ||
+        _viewfinderNetworkOwner != null ||
+        _ftpProfile == null) {
+      return Future<void>.value();
+    }
+    final now = DateTime.now();
+    if (_lastAddressResync != null &&
+        now.difference(_lastAddressResync!) < const Duration(seconds: 10)) {
+      return Future<void>.value();
+    }
+    return _addressResync ??= _resyncReceiverAddressOnce().whenComplete(
+      () => _addressResync = null,
+    );
+  }
+
+  Future<void> _resyncReceiverAddressOnce() async {
+    _lastAddressResync = DateTime.now();
+    final generation = _generation;
+    try {
+      final receiver = await startReceiver();
+      if (_disposed || generation != _generation || busy) return;
+      if (receiver.localAddresses.contains(serverHost)) return;
+      // The old address is gone, so it must not be reused as a candidate.
+      final host = _localServerAddress('', receiver);
+      if (host == null || host == serverHost) return;
+      await _writeReceiverSettings(receiver, host, generation, force: true);
+    } catch (_) {}
   }
 
   void receiverSnapshot(FtpStatus status) {
     _authenticatedPeers.clear();
     for (final peer in status.peers) {
+      if (!_usablePeer(peer)) continue;
       _authenticatedPeers.update(peer, (count) => count + 1, ifAbsent: () => 1);
     }
-    if (status.peers.isNotEmpty) cameraHost = status.peers.first;
+    if (_authenticatedPeers.isNotEmpty) cameraHost = _authenticatedPeers.keys.first;
     _changed();
   }
 
@@ -882,3 +988,4 @@ class SonyConnection extends ChangeNotifier {
     super.dispose();
   }
 }
+

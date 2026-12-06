@@ -32,7 +32,7 @@ void main() {
     await gatt.bus.close();
   });
 
-  test('discovery accepts paired camera only and reports real local socket IP', () async {
+  test('discovery accepts paired camera only and reports the source it bound', () async {
     final http = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final udp = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
     http.listen((r) async {
@@ -71,5 +71,46 @@ void main() {
       udp.close();
       await http.close(force: true);
     }
+  });
+
+  // Regression: the camera's own address was reported as a local source, so the
+  // camera was told to upload to itself and FTP reception stopped silently.
+  test('local source is the interface on the camera subnet, never the peer', () {
+    expect(
+      SonyDiscovery.preferredLocalAddress([
+        '192.168.50.139',
+        '10.209.62.184',
+      ], '10.209.62.15'),
+      '10.209.62.184',
+    );
+    expect(
+      SonyDiscovery.preferredLocalAddress([
+        '10.209.62.15',
+        '10.209.62.184',
+      ], '10.209.62.15'),
+      '10.209.62.184',
+    );
+    expect(
+      SonyDiscovery.preferredLocalAddress(['10.209.62.15'], '10.209.62.15'),
+      isNull,
+    );
+    expect(
+      SonyDiscovery.preferredLocalAddress(['192.168.50.139'], '10.209.62.15'),
+      isNull,
+    );
+    expect(
+      SonyDiscovery.preferredLocalAddress([
+        '10.209.62.184',
+        '10.209.62.99',
+      ], '10.209.62.15'),
+      isNull,
+    );
+    expect(
+      SonyDiscovery.preferredLocalAddress([
+        '127.0.0.1',
+        '169.254.10.20',
+      ], '10.209.62.15'),
+      isNull,
+    );
   });
 }

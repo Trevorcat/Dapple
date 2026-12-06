@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:dapple/services/ftp_ingest.dart';
 import 'package:dapple/state/sony_connection.dart';
 import 'package:dapple/services/sony/sony_controller.dart';
 
@@ -134,12 +135,20 @@ void main() {
       await state.connectAndReceive();
       expect(camera.writes, hasLength(1));
       source = '10.209.62.184';
+      platform.addresses = [
+        {'iface': 'wlan0', 'ip': '192.168.50.139'},
+        {'iface': 'wlan2', 'ip': source, 'hotspot': true},
+      ];
       await state.connectAndReceive();
       expect(camera.writes, hasLength(2));
       expect(camera.writes.last.host, source);
       expect(camera.writes.last.user, 'stable-user');
       expect(camera.writes.last.password, 'stable-secret');
     source = '10.209.62.185';
+    platform.addresses = [
+        {'iface': 'wlan0', 'ip': '192.168.50.139'},
+        {'iface': 'wlan2', 'ip': source, 'hotspot': true},
+      ];
     camera.reject = true;
     await state.connectAndReceive();
     expect(state.configured, isFalse);
@@ -148,6 +157,70 @@ void main() {
       await platform.source.close();
     },
   );
+  // Regression: before the route fix the camera was sent its own IP as the FTP
+  // server, so it uploaded to itself and no photo ever reached the phone.
+  test('camera peer address is never written as the FTP server', () async {
+    final platform = MemorySonyPlatform()
+      ..addresses = [
+        {'iface': 'wlan0', 'ip': '192.168.50.139'},
+        {'iface': 'wlan2', 'ip': '10.209.62.184', 'hotspot': true},
+      ];
+    final camera = RecordingCamera(platform);
+    final state = SonyConnection(
+      platform: platform,
+      controller: camera,
+      resolveCameraNetwork: () async =>
+          const SonyCameraNetwork('10.209.62.15', '10.209.62.15'),
+      startReceiver: () async =>
+          const SonyReceiverInfo('10.209.62.184', 2121, 'u', 'p'),
+    )..slot = 1;
+    await state.connectAndReceive();
+    expect(
+      camera.writes.where((w) => w.host == '10.209.62.15'),
+      isEmpty,
+      reason: 'the camera must never be told to upload to itself',
+    );
+    expect(camera.writes.single.host, '10.209.62.184');
+    expect(state.error, isNull);
+    state.dispose();
+    await platform.source.close();
+  });
+  // The address is resolved at run time; when the phone's own address on the
+  // camera network changes, the camera must be rewritten without a reconnect.
+  test('changed phone address is re-sent to the camera', () async {
+    final platform = MemorySonyPlatform();
+    final camera = RecordingCamera(platform);
+    final events = StreamController<FtpEvent>.broadcast();
+    var local = ['192.168.1.2'];
+    final state = SonyConnection(
+      platform: platform,
+      controller: camera,
+      receiverEvents: events.stream,
+      resolveCameraNetwork: () async =>
+          const SonyCameraNetwork('192.168.1.5', '192.168.1.2'),
+      startReceiver: () async => SonyReceiverInfo(
+        local.first,
+        2121,
+        'u',
+        'p',
+        localAddresses: local,
+      ),
+    )..slot = 1;
+    await state.connectAndReceive();
+    expect(camera.writes.single.host, '192.168.1.2');
+    local = ['192.168.1.9'];
+    platform.addresses = [
+      {'iface': 'wlan2', 'ip': '192.168.1.9', 'hotspot': true},
+    ];
+    events.add(FtpEvent('addresses'));
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    expect(camera.writes, hasLength(2));
+    expect(camera.writes.last.host, '192.168.1.9');
+    expect(state.serverHost, '192.168.1.9');
+    await events.close();
+    state.dispose();
+    await platform.source.close();
+  });
   test(
     'old viewfinder callbacks cannot stop newer attempt or receiver',
     () async {

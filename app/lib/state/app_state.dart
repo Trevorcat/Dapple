@@ -142,7 +142,14 @@ class AppState extends ChangeNotifier {
       await refreshFtpStatus();
       if (!ftpRunning) throw StateError('无法开启照片接收');
       final host = preferredAddress(ftpAddresses)?.ip ?? '';
-      return SonyReceiverInfo(host, settings.ftpPort, settings.ftpUser, settings.ftpPass, newlyStarted: !wasRunning);
+      return SonyReceiverInfo(
+        host,
+        settings.ftpPort,
+        settings.ftpUser,
+        settings.ftpPass,
+        newlyStarted: !wasRunning,
+        localAddresses: [for (final address in ftpAddresses) address.ip],
+      );
     },
     stopReceiver: () => setFtpEnabled(false),
     pauseReceiver: () => setFtpEnabled(false, persist: false),

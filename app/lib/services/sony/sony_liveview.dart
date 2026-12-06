@@ -209,7 +209,6 @@ class SonyPtpSession {
   bool _connectStarted = false;
   Set<int> _controlCodes = {};
   bool get connected => !_closing && _command != null && _event != null;
-  String? get localAddress => _command?.address.address;
   final _closed = StreamController<void>.broadcast();
   Stream<void> get disconnected => _closed.stream;
   Future<void> connect(String host, {int port = 15740}) async {
@@ -927,14 +926,12 @@ class SonyLiveView {
     this.identityStore,
     this.onPairingRequired,
     this.requireSavedIdentity = false,
-    this.onCameraReachable,
   });
   final Duration timeout;
   final Future<SonyTransportRoute> Function(String cameraHost)? secureTransport;
   final SonyPtpIdentityStore? identityStore;
   final void Function()? onPairingRequired;
   final bool requireSavedIdentity;
-  final void Function(String peer, String source)? onCameraReachable;
   SonyTransportRoute? _route;
   SonyPtpSession? _session;
   SonyFrameStream? _stream;
@@ -1030,10 +1027,6 @@ class SonyLiveView {
       );
       checkCancelled();
       debugPrint('SonyLiveView stage=ptp_handshake result=accepted');
-      final source = _session!.localAddress;
-      if (_route == null && source != null) {
-        onCameraReachable?.call(descriptionUrl.host, source);
-      }
       if (!_session!.connected) {
         throw StateError('Camera control session closed during initialization');
       }
@@ -1146,6 +1139,41 @@ class SonyDiscovery {
         iface,
   ];
 
+  /// Non-loopback IPv4 addresses of this device, Wi-Fi/AP interfaces first.
+  Future<List<String>> _localSourceAddresses() async {
+    final addresses = <String>[];
+    void add(InternetAddress address) {
+      if (address.type != InternetAddressType.IPv4 ||
+          address.isLoopback ||
+          address.isLinkLocal ||
+          address.address == '0.0.0.0' ||
+          addresses.contains(address.address)) {
+        return;
+      }
+      addresses.add(address.address);
+    }
+
+    try {
+      for (final iface in await (interfaces?.call() ?? _wifiInterfaces())) {
+        for (final address in iface.addresses) {
+          add(address);
+        }
+      }
+    } catch (_) {}
+    if (addresses.isEmpty) {
+      try {
+        for (final iface
+            in await NetworkInterface.list(type: InternetAddressType.IPv4)) {
+          if (iface.name.toLowerCase() == 'lo') continue;
+          for (final address in iface.addresses) {
+            add(address);
+          }
+        }
+      } catch (_) {}
+    }
+    return addresses;
+  }
+
   static String _parseReason(Object error) {
     if (error is! FormatException) return error.runtimeType.toString();
     return switch (error.message) {
@@ -1156,6 +1184,46 @@ class SonyDiscovery {
       'Discovery description limit' => 'description_limit',
       _ => 'invalid_description',
     };
+  }
+
+  /// Picks the local address that belongs to the same IPv4 /24 as [peer].
+  ///
+  /// Only the OS interface list is consulted, and the camera's own address is
+  /// never returned: the peer is not a local source. Ambiguous or missing
+  /// matches return null so a wrong FTP server address is never sent.
+  static String? preferredLocalAddress(List<String> candidates, String peer) {
+    final remote = InternetAddress.tryParse(peer);
+    if (remote == null || remote.type != InternetAddressType.IPv4) return null;
+    final usable = <String>[];
+    for (final candidate in candidates) {
+      final local = InternetAddress.tryParse(candidate);
+      if (local == null ||
+          local.type != InternetAddressType.IPv4 ||
+          local.isLoopback ||
+          local.isLinkLocal ||
+          local.address == '0.0.0.0' ||
+          local.address == remote.address) {
+        continue;
+      }
+      usable.add(local.address);
+    }
+    final sameSubnet = [
+      for (final address in usable)
+        if (_sameSubnet(InternetAddress(address), remote)) address,
+    ];
+    if (sameSubnet.length == 1) return sameSubnet.single;
+    // Missing or ambiguous subnet match: reporting a guess could point the
+    // camera's FTP client at an address that never answers.
+    return null;
+  }
+
+  static bool _sameSubnet(InternetAddress a, InternetAddress b) {
+    final x = a.rawAddress, y = b.rawAddress;
+    return x.length == 4 &&
+        y.length == 4 &&
+        x[0] == y[0] &&
+        x[1] == y[1] &&
+        x[2] == y[2];
   }
 
   Future<Uri> find({String? cameraHost, String? sourceAddress, String? expectedUuid,
@@ -1173,14 +1241,15 @@ class SonyDiscovery {
       0,
     );
     final client = HttpClient()..connectionTimeout = timeout;
-    final localAddresses = <int, String>{};
-    client.connectionFactory = (uri, proxyHost, proxyPort) async {
-      final task = await Socket.startConnect(proxyHost ?? uri.host, proxyPort ?? uri.port);
-      unawaited(task.socket.then((socket) {
-        localAddresses[socket.port] = socket.address.address;
-      }, onError: (Object _) {}));
-      return task;
-    };
+    // Local interface addresses, resolved once per discovery.
+    List<String>? localSources;
+    Future<String?> localAddressFor(String peer) async {
+      if (sourceAddress != null && sourceAddress.isNotEmpty) {
+        return sourceAddress;
+      }
+      localSources ??= await _localSourceAddresses();
+      return preferredLocalAddress(localSources!, peer);
+    }
     final candidates = <Uri>{};
     final found = Completer<Uri>();
     var closed = false;
@@ -1195,7 +1264,6 @@ class SonyDiscovery {
         final request = await client.getUrl(uri).timeout(timeout);
         request.followRedirects = false;
         final response = await request.close().timeout(timeout);
-        final localAddress = localAddresses[response.connectionInfo?.localPort];
         trace(stage, 'status=${response.statusCode}');
         if (response.statusCode != 200) return;
         stage = 'description_body';
@@ -1221,6 +1289,8 @@ class SonyDiscovery {
           return;
         }
         trace(stage, 'result=accepted');
+        final localAddress = await localAddressFor(uri.host);
+        trace('local_address', 'source=${localAddress ?? 'unknown'}');
         if (!closed && !found.isCompleted && localAddress != null) {
           onReachable?.call(uri.host, localAddress);
           found.complete(uri);
