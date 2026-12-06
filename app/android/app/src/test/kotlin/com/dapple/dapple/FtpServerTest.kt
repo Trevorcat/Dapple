@@ -15,6 +15,37 @@ import org.junit.rules.TemporaryFolder
 class FtpServerTest {
     @get:Rule val tmp = TemporaryFolder()
 
+    @Test fun authenticationEventsRequireSuccessfulLoginAndTrackDisconnect() {
+        val events = LinkedBlockingQueue<String>()
+        val server = FtpServer(tmp.newFolder(), 0, "camera", "secret", 0..0, object : FtpServer.Listener {
+            override fun onAuthenticated(peer: String) { events.add("in:$peer") }
+            override fun onClientDisconnected(peer: String) { events.add("out:$peer") }
+        })
+        server.start()
+        try {
+            Socket("127.0.0.1", server.boundPort).use { socket ->
+                socket.soTimeout = 4000
+                val input = socket.getInputStream().bufferedReader()
+                assertTrue(input.readLine().startsWith("220"))
+                socket.getOutputStream().write("USER camera\r\nPASS wrong\r\nQUIT\r\n".toByteArray())
+                assertTrue(input.readLine().startsWith("331"))
+                assertTrue(input.readLine().startsWith("530"))
+                assertTrue(input.readLine().startsWith("221"))
+            }
+            assertNull(events.poll(100, TimeUnit.MILLISECONDS))
+            Client(server.boundPort).use { client ->
+                assertEquals("in:127.0.0.1", events.poll(4, TimeUnit.SECONDS))
+                client.command("PASS secret", 230)
+                assertNull(events.poll(100, TimeUnit.MILLISECONDS))
+                client.command("USER camera", 331)
+                assertEquals("out:127.0.0.1", events.poll(4, TimeUnit.SECONDS))
+                client.command("PASS secret", 230)
+                assertEquals("in:127.0.0.1", events.poll(4, TimeUnit.SECONDS))
+            }
+            assertEquals("out:127.0.0.1", events.poll(4, TimeUnit.SECONDS))
+        } finally { server.stop() }
+    }
+
     private class Client(port: Int, password: String = "secret") : Closeable {
         val control = Socket("127.0.0.1", port).apply { soTimeout = 4000 }
         private val input = control.getInputStream().bufferedReader()

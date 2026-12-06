@@ -31,6 +31,14 @@ object FtpBus {
     @Volatile var port = 0
     @Volatile var lastError: String? = null
     @Volatile var hotspotInterfaces: Set<String>? = null
+    private val peerSessions = mutableMapOf<String, Int>()
+    @Synchronized fun authenticatedPeers(): List<String> = peerSessions.keys.toList()
+    @Synchronized fun authenticatedCount(): Int = peerSessions.values.sum()
+    @Synchronized fun authenticationChanged(peer: String, connected: Boolean) {
+        val count = (peerSessions[peer] ?: 0) + if (connected) 1 else -1
+        if (count > 0) peerSessions[peer] = count else peerSessions.remove(peer)
+        emit(mapOf("type" to if (connected) "authenticated" else "clientDisconnected", "peer" to peer))
+    }
 
     fun emit(event: Map<String, Any?>) {
         val s = sink ?: return
@@ -113,6 +121,8 @@ class FtpService : Service() {
         server?.stop()
         try {
             val s = FtpServer(root, port, user, pass, PASSIVE_FIRST..PASSIVE_LAST, object : FtpServer.Listener {
+                override fun onAuthenticated(peer: String) { FtpBus.authenticationChanged(peer, true) }
+                override fun onClientDisconnected(peer: String) { FtpBus.authenticationChanged(peer, false) }
                 override fun onClients(count: Int) {
                     FtpBus.clients = count
                     FtpBus.emit(mapOf("type" to "clients", "count" to count))

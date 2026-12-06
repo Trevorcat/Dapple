@@ -36,6 +36,18 @@ class MainActivity : FlutterActivity() {
     private var mediaDelete: MediaDeletePlugin? = null
     private var usbPlugin: UsbCameraPlugin? = null
     private var memoryPlugin: MemoryPlugin? = null
+    private var sonyPlugin: SonyPlugin? = null
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        if (sonyPlugin?.onRequestPermissionsResult(requestCode, grantResults) == true) return
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        sonyPlugin?.dispose()
+        sonyPlugin = null
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
 
     private val extensions = listOf("arw", "raf", "dng", "jpg", "jpeg")
 
@@ -53,6 +65,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        sonyPlugin?.dispose()
+        sonyPlugin = null
         mediaDelete?.dispose()
         usbPlugin?.dispose()
         memoryPlugin?.dispose()
@@ -62,6 +76,8 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
+        sonyPlugin?.dispose()
+        sonyPlugin = SonyPlugin(this, messenger)
 
         // GPU executor: self-test on a background thread, on by default when it passes (GpuProbe.kt); frames are CPU frames until then
         GpuProbe.start(applicationContext)
@@ -270,6 +286,7 @@ class MainActivity : FlutterActivity() {
                 "status" -> result.success(
                     mapOf(
                         "running" to FtpBus.running, "clients" to FtpBus.clients, "port" to FtpBus.port,
+                        "authenticated" to FtpBus.authenticatedCount(), "peers" to FtpBus.authenticatedPeers(),
                         "error" to FtpBus.lastError, "root" to ftpRoot().path, "addresses" to FtpBus.addresses(),
                     )
                 )

@@ -1,0 +1,356 @@
+package com.dapple.dapple
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.bluetooth.*
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanResult
+import android.content.Context
+import android.content.BroadcastReceiver
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import io.flutter.plugin.common.*
+import java.security.KeyStore
+import java.util.UUID
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+/** Platform transport only. Sony pairing and configuration state machines live in Dart. */
+@SuppressLint("MissingPermission")
+class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : MethodChannel.MethodCallHandler, EventChannel.StreamHandler {
+    private val channel = MethodChannel(messenger, "dapple/sony")
+    private val events = EventChannel(messenger, "dapple/sony_events")
+    private val main = Handler(Looper.getMainLooper())
+    private val adapter get() = activity.getSystemService(BluetoothManager::class.java)?.adapter
+    private val wifi = activity.applicationContext.getSystemService(WifiManager::class.java)
+    private var sink: EventChannel.EventSink? = null
+    private var gatt: BluetoothGatt? = null
+    private var mtu = 23
+    private var pending: MethodChannel.Result? = null
+    private var operation = ""
+    private var target: UUID? = null
+    private var timeout: Runnable? = null
+    private var scan: ScanCallback? = null
+    private var permissionContinuation: (() -> Unit)? = null
+    private var permissionResult: MethodChannel.Result? = null
+    private var hotspot: WifiManager.LocalOnlyHotspotReservation? = null
+    private var hotspotResult: MethodChannel.Result? = null
+    private var hotspotGeneration = 0
+    private var hotspotInfo: Map<String, String>? = null
+    private var disposed = false
+    private var bondReceiver: BroadcastReceiver? = null
+
+    init { channel.setMethodCallHandler(this); events.setStreamHandler(this) }
+    override fun onListen(arguments: Any?, eventSink: EventChannel.EventSink) { sink = eventSink }
+    override fun onCancel(arguments: Any?) { sink = null }
+
+    override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
+        if (disposed) { result.error("disposed", "Sony transport is closed", null); return }
+        try {
+            when (call.method) {
+                "scan", "connect", "characteristics", "read", "write", "notify", "disconnect", "beginPairing" -> permissions(false, result) { ble(call, result) }
+                "createHotspot" -> permissions(true, result) { createHotspot(result) }
+                "releaseHotspot" -> { releaseHotspot(); result.success(null) }
+                "networkAddresses" -> result.success(FtpBus.addresses())
+                "readSecret" -> result.success(readSecret(required(call, "key")))
+                "writeSecret" -> { writeSecret(required(call, "key"), required(call, "value")); result.success(null) }
+                "deleteSecret" -> { secrets.edit().remove(required(call, "key")).commit().also { check(it) }; result.success(null) }
+                else -> result.notImplemented()
+            }
+        } catch (e: SecurityException) { methodFailure(result, "permission", "Platform denied permission for ${call.method}") }
+        catch (e: Exception) { methodFailure(result, "sony", "${call.method}: ${e.javaClass.simpleName}") }
+    }
+
+    private fun methodFailure(result: MethodChannel.Result, code: String, message: String) {
+        when {
+            pending === result -> { fail(code, message); closeGatt("operation failed") }
+            hotspotResult === result -> hotspotFailure(message)
+            permissionResult === result -> { permissionResult = null; permissionContinuation = null; result.error(code, message, null) }
+            else -> result.error(code, message, null)
+        }
+    }
+
+    private fun required(call: MethodCall, key: String): String = requireNotNull(call.argument<String>(key)) { "$key is required" }
+    private fun permissions(forWifi: Boolean, result: MethodChannel.Result, action: () -> Unit) {
+        val needed = if (forWifi) {
+            if (Build.VERSION.SDK_INT >= 33) listOf(Manifest.permission.NEARBY_WIFI_DEVICES) else listOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        } else if (Build.VERSION.SDK_INT >= 31) listOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+        else listOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        val missing = needed.filter { activity.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isEmpty()) { action(); return }
+        if (permissionResult != null) { result.error("busy", "Permission request already pending", null); return }
+        permissionResult = result
+        permissionContinuation = action
+        activity.requestPermissions(missing.toTypedArray(), PERMISSION_REQUEST)
+    }
+
+    fun onRequestPermissionsResult(requestCode: Int, grantResults: IntArray): Boolean {
+        if (requestCode != PERMISSION_REQUEST) return false
+        val result = permissionResult
+        val action = permissionContinuation
+        permissionResult = null; permissionContinuation = null
+        if (grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) {
+            try { action?.invoke() } catch (_: SecurityException) { if (result != null) methodFailure(result, "permission", "Platform denied Bluetooth or Wi-Fi permission") }
+            catch (e: Exception) { if (result != null) methodFailure(result, "sony", e.javaClass.simpleName) }
+        } else result?.error("permission", "Bluetooth or nearby Wi-Fi permission denied", null)
+        return true
+    }
+
+    private fun begin(result: MethodChannel.Result, name: String, uuid: UUID? = null): Boolean {
+        if (pending != null) { result.error("busy", "A Bluetooth operation is pending", null); return false }
+        pending = result; operation = name; target = uuid
+        timeout = Runnable {
+            fail("timeout", "$name timed out")
+            closeGatt("timeout") // Late callbacks must never complete a newer operation.
+        }.also { main.postDelayed(it, if (name == "connect") 45_000 else 30_000) }
+        return true
+    }
+    private fun finish(value: Any? = null) {
+        timeout?.let(main::removeCallbacks); timeout = null
+        val result = pending; pending = null; operation = ""; target = null
+        result?.success(value)
+    }
+    private fun fail(code: String, message: String) {
+        timeout?.let(main::removeCallbacks); timeout = null
+        val result = pending; pending = null; operation = ""; target = null
+        result?.error(code, message, null)
+    }
+    private fun ble(call: MethodCall, result: MethodChannel.Result) {
+        if (call.method == "disconnect") { stopScan(); fail("cancelled", "Bluetooth disconnected"); closeGatt("requested"); result.success(null); return }
+        val bt = adapter
+        if (bt == null || !bt.isEnabled) { result.error("bluetooth", "Enable Bluetooth before connecting", null); return }
+        if (call.method == "scan") { startScan(result); return }
+        if (call.method == "connect") {
+            if (!begin(result, "connect")) return
+            closeGatt("replaced", cancel = false)
+            mtu = 23
+            gatt = bt.getRemoteDevice(required(call, "id")).connectGatt(activity, false, callback, BluetoothDevice.TRANSPORT_LE)
+            if (gatt == null) fail("connect", "Could not start GATT connection")
+            return
+        }
+        val connection = gatt ?: run { result.error("disconnected", "Connect to a camera first", null); return }
+        if (call.method == "beginPairing") {
+            if (pending != null) { result.error("busy", "A Bluetooth operation is pending", null); return }
+            result.success(beginPairing(connection)); return
+        }
+        if (call.method == "characteristics") {
+            result.success(connection.services.flatMap { it.characteristics }.map { it.uuid.toString() }); return
+        }
+        val uuid = UUID.fromString(required(call, "uuid"))
+        val characteristic = connection.services.flatMap { it.characteristics }.firstOrNull { it.uuid == uuid }
+            ?: run { result.error("unsupported", "Camera characteristic $uuid is unavailable", null); return }
+        if (!begin(result, call.method, uuid)) return
+        try {
+            val started = when (call.method) {
+                "read" -> {
+                    require(characteristic.properties and BluetoothGattCharacteristic.PROPERTY_READ != 0) { "Characteristic is not readable" }
+                    connection.readCharacteristic(characteristic)
+                }
+                "write" -> {
+                    val value = requireNotNull(call.argument<ByteArray>("value"))
+                    if (!SonyGattPolicy.acceptsWrite(mtu, value.size)) {
+                        fail("mtu", "Value exceeds negotiated ATT write limit ${SonyGattPolicy.maxWriteLength(mtu)}"); return
+                    }
+                    require(characteristic.properties and BluetoothGattCharacteristic.PROPERTY_WRITE != 0) { "Characteristic does not support acknowledged writes" }
+                    if (Build.VERSION.SDK_INT >= 33) connection.writeCharacteristic(characteristic, value, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS
+                    else { characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT; characteristic.value = value; connection.writeCharacteristic(characteristic) }
+                }
+                "notify" -> {
+                    val enabled = call.argument<Boolean>("enabled") == true
+                    val descriptor = requireNotNull(characteristic.getDescriptor(CCCD)) { "CCCD unavailable" }
+                    require(connection.setCharacteristicNotification(characteristic, enabled)) { "Notification registration failed" }
+                    val value = if (!enabled) BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
+                        else if (characteristic.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY != 0) BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                        else if (characteristic.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE != 0) BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+                        else throw IllegalArgumentException("Characteristic cannot notify")
+                    if (Build.VERSION.SDK_INT >= 33) connection.writeDescriptor(descriptor, value) == BluetoothStatusCodes.SUCCESS
+                    else { descriptor.value = value; connection.writeDescriptor(descriptor) }
+                }
+                else -> { fail("unsupported", "Unknown BLE method"); return }
+            }
+            if (!started) fail("gatt", "Platform rejected ${call.method}")
+        } catch (_: SecurityException) { fail("permission", "Bluetooth permission denied") }
+        catch (e: Exception) { fail("gatt", e.javaClass.simpleName) }
+    }
+
+    private fun startScan(result: MethodChannel.Result) {
+        if (pending != null || scan != null) { result.error("busy", "A Bluetooth operation is pending", null); return }
+        val scanner = adapter?.bluetoothLeScanner ?: run { result.error("bluetooth", "BLE scanner unavailable", null); return }
+        if (!begin(result, "scan")) return
+        val devices = linkedMapOf<String, Map<String, String>>()
+        val cb = object : ScanCallback() {
+            override fun onScanResult(callbackType: Int, scanResult: ScanResult) { main.post {
+                if (scan !== this) return@post
+                val name = scanResult.scanRecord?.deviceName ?: scanResult.device.name ?: ""
+                val services = scanResult.scanRecord?.serviceUuids?.map { it.uuid.toString() }.orEmpty()
+                if (name.contains("ILCE", true) || name.contains("Sony", true) || services.any { it.startsWith("8000cc00") || it.startsWith("8000ee00") }) {
+                    val id = scanResult.device.address
+                    devices[id] = mapOf("id" to id, "name" to name.ifEmpty { "Sony camera" })
+                }
+            } }
+            override fun onScanFailed(errorCode: Int) { main.post { if (scan === this) { stopScan(); fail("scan", "BLE scan failed ($errorCode)") } } }
+        }
+        scan = cb
+        try { scanner.startScan(cb) } catch (e: Exception) { stopScan(); fail("scan", e.javaClass.simpleName); return }
+        main.postDelayed({ if (scan === cb) { stopScan(); finish(devices.values.toList()) } }, 5000)
+    }
+    private fun stopScan() { val cb = scan; scan = null; try { if (cb != null) adapter?.bluetoothLeScanner?.stopScan(cb) } catch (_: Exception) {} }
+    private fun closeGatt(reason: String, cancel: Boolean = true) {
+        clearBondReceiver()
+        if (cancel) fail("disconnected", reason)
+        val old = gatt; gatt = null; mtu = 23
+        try { old?.disconnect() } catch (_: Exception) {}
+        try { old?.close() } catch (_: Exception) {}
+        if (old != null) sink?.success(mapOf("type" to "disconnected", "reason" to reason))
+    }
+    private fun status(g: BluetoothGatt, expected: String, uuid: UUID?, code: Int, value: Any? = null) {
+        if (g !== gatt || operation != expected || target != uuid) return
+        if (code == BluetoothGatt.GATT_SUCCESS) finish(value)
+        else fail(if (code == 5 || code == 15) "authentication" else "gatt", "$expected failed (GATT $code); accept platform pairing if requested")
+    }
+    private val callback = object : BluetoothGattCallback() {
+        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) { main.post {
+            if (g !== gatt) return@post
+            if (status != BluetoothGatt.GATT_SUCCESS || newState == BluetoothProfile.STATE_DISCONNECTED) { closeGatt("GATT $status disconnected"); return@post }
+            if (newState == BluetoothProfile.STATE_CONNECTED) {
+                // Trigger Android's normal bond flow; never suppress platform/camera confirmation.
+                if (!g.requestMtu(158) && !g.discoverServices()) {
+                    fail("gatt", "Service discovery could not start"); closeGatt("discovery failed")
+                }
+            }
+        } }
+        override fun onMtuChanged(g: BluetoothGatt, value: Int, status: Int) { main.post {
+            if (g !== gatt || operation != "connect") return@post
+            mtu = if (status == BluetoothGatt.GATT_SUCCESS) value.coerceAtLeast(23) else 23
+            if (!g.discoverServices()) { fail("gatt", "Service discovery could not start"); closeGatt("discovery failed") }
+        } }
+        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) { main.post {
+            status(g, "connect", null, status, mapOf("mtu" to mtu, "maxWriteLength" to SonyGattPolicy.maxWriteLength(mtu)))
+        } }
+        @Deprecated("Legacy Android callback")
+        override fun onCharacteristicRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) { val value = c.value?.clone() ?: byteArrayOf(); main.post { status(g, "read", c.uuid, status, value) } }
+        override fun onCharacteristicRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray, status: Int) { main.post { status(g, "read", c.uuid, status, value.clone()) } }
+        override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) { main.post { status(g, "write", c.uuid, status) } }
+        override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) { main.post { status(g, "notify", d.characteristic.uuid, status) } }
+        @Deprecated("Legacy Android callback")
+        override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) { notification(g, c.uuid, c.value?.clone() ?: byteArrayOf()) }
+        override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) { notification(g, c.uuid, value.clone()) }
+    }
+    private fun clearBondReceiver() {
+        bondReceiver?.let { try { activity.unregisterReceiver(it) } catch (_: Exception) {} }
+        bondReceiver = null
+    }
+    private fun beginPairing(g: BluetoothGatt): Boolean {
+        val maker = Build.MANUFACTURER.lowercase(java.util.Locale.ROOT)
+        val workaround = Build.VERSION.SDK_INT >= 37 || listOf("oppo", "oneplus", "realme").any { maker.contains(it) }
+        if (!workaround || g.device.bondState == BluetoothDevice.BOND_BONDED) return false
+        clearBondReceiver()
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                @Suppress("DEPRECATION") val device = intent?.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
+                if (device?.address != g.device.address || g !== gatt) return
+                when (intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE)) {
+                    BluetoothDevice.BOND_BONDED -> clearBondReceiver()
+                    BluetoothDevice.BOND_NONE -> { fail("authentication", "Platform pairing was rejected or cancelled"); closeGatt("pairing failed") }
+                }
+            }
+        }
+        bondReceiver = receiver
+        val filter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+        if (Build.VERSION.SDK_INT >= 33) activity.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+        else activity.registerReceiver(receiver, filter)
+        if (g.device.bondState == BluetoothDevice.BOND_NONE && !g.device.createBond()) {
+            clearBondReceiver()
+            throw IllegalStateException("Platform pairing could not start")
+        }
+        main.postDelayed({ if (bondReceiver === receiver) closeGatt("Platform pairing timed out") }, 45_000)
+        return true
+    }
+    private fun notification(g: BluetoothGatt, uuid: UUID, value: ByteArray) { main.post { if (g === gatt) sink?.success(mapOf("type" to "notification", "uuid" to uuid.toString(), "value" to value)) } }
+
+    private fun createHotspot(result: MethodChannel.Result) {
+        hotspotInfo?.let { result.success(it); return }
+        if (hotspotResult != null || hotspot != null) { result.error("busy", "Hotspot is starting", null); return }
+        hotspotResult = result
+        val generation = ++hotspotGeneration
+        val before = FtpBus.addresses().map { "${it["iface"]}/${it["ip"]}" }.toSet()
+        wifi.startLocalOnlyHotspot(object : WifiManager.LocalOnlyHotspotCallback() {
+            override fun onStarted(reservation: WifiManager.LocalOnlyHotspotReservation) {
+                if (disposed || generation != hotspotGeneration) { reservation.close(); return }
+                hotspot = reservation
+                val ssid: String?
+                val password: String?
+                if (Build.VERSION.SDK_INT >= 30) { ssid = reservation.softApConfiguration.ssid; password = reservation.softApConfiguration.passphrase }
+                else { ssid = reservation.wifiConfiguration?.SSID?.removeSurrounding("\""); password = reservation.wifiConfiguration?.preSharedKey?.removeSurrounding("\"") }
+                if (ssid.isNullOrEmpty() || password.isNullOrEmpty()) { hotspotFailure("Hotspot credentials unavailable"); return }
+                val deadline = android.os.SystemClock.elapsedRealtime() + 15_000
+                fun poll() {
+                    if (generation != hotspotGeneration || hotspotResult == null) return
+                    val ip = SonyGattPolicy.hotspotAddress(FtpBus.addresses(), before)
+                    if (ip != null) {
+                        hotspotInfo = mapOf("ssid" to ssid, "password" to password, "ip" to ip)
+                        val result = hotspotResult; hotspotResult = null; result?.success(hotspotInfo)
+                    } else if (android.os.SystemClock.elapsedRealtime() >= deadline) hotspotFailure("Hotspot started but its local IPv4 address is unavailable")
+                    else main.postDelayed({ poll() }, 250)
+                }
+                poll()
+            }
+            override fun onFailed(reason: Int) { if (generation == hotspotGeneration) hotspotFailure("Local hotspot failed ($reason)") }
+            override fun onStopped() { if (generation == hotspotGeneration) { hotspotInfo = null; hotspot = null; hotspotFailure("Local hotspot stopped") } }
+        }, main)
+        main.postDelayed({ if (generation == hotspotGeneration && hotspotResult != null) hotspotFailure("Hotspot start timed out") }, 30_000)
+    }
+    private fun hotspotFailure(message: String) { val result = hotspotResult; hotspotResult = null; releaseHotspot(); result?.error("hotspot", message, null) }
+    private fun releaseHotspot() {
+        hotspotGeneration++
+        val result = hotspotResult; hotspotResult = null
+        result?.error("cancelled", "Hotspot released", null)
+        hotspotInfo = null; val old = hotspot; hotspot = null; try { old?.close() } catch (_: Exception) {}
+    }
+
+    private val secrets get() = activity.getSharedPreferences("sony_encrypted_secrets", Context.MODE_PRIVATE)
+    private fun secretKey(): SecretKey {
+        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (store.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
+        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
+            init(KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
+        }.generateKey()
+    }
+    private fun writeSecret(key: String, value: String) {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, secretKey()); updateAAD(key.toByteArray(Charsets.UTF_8)) }
+        val encrypted = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
+        check(secrets.edit().putString(key, Base64.encodeToString(cipher.iv + encrypted, Base64.NO_WRAP)).commit())
+    }
+    private fun readSecret(key: String): String? {
+        val stored = secrets.getString(key, null) ?: return null
+        val bytes = Base64.decode(stored, Base64.NO_WRAP)
+        require(bytes.size >= 28)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
+            init(Cipher.DECRYPT_MODE, secretKey(), GCMParameterSpec(128, bytes.copyOfRange(0, 12))); updateAAD(key.toByteArray(Charsets.UTF_8))
+        }
+        return String(cipher.doFinal(bytes.copyOfRange(12, bytes.size)), Charsets.UTF_8)
+    }
+    fun dispose() {
+        disposed = true; stopScan(); closeGatt("disposed"); releaseHotspot()
+        permissionResult?.error("cancelled", "Sony transport disposed", null); permissionResult = null; permissionContinuation = null
+        main.removeCallbacksAndMessages(null); sink = null
+        channel.setMethodCallHandler(null); events.setStreamHandler(null)
+    }
+    companion object {
+        private const val PERMISSION_REQUEST = 7513
+        private const val KEY_ALIAS = "dapple.sony.secrets.v1"
+        private val CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+    }
+}

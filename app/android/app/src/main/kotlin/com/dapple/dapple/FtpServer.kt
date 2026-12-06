@@ -40,6 +40,8 @@ class FtpServer(
 ) {
     interface Listener {
         fun onClients(count: Int) {}
+        fun onAuthenticated(peer: String) {}
+        fun onClientDisconnected(peer: String) {}
         fun onUploadStart(name: String) {}
         fun onUploadProgress(name: String, bytes: Long) {}
         fun onUploadDone(file: File) {}
@@ -139,22 +141,31 @@ class FtpServer(
                     listener.onLog("${ctl.remoteSocketAddress} <- $cmd")
                     if (!dispatch(cmd, arg)) return
                 }
-            } finally { closeData() }
+            } finally { revokeAuthentication(); closeData() }
+        }
+
+        private fun revokeAuthentication() {
+            if (authed) {
+                authed = false
+                listener.onClientDisconnected(ctl.inetAddress.hostAddress ?: "")
+            }
         }
 
         private fun dispatch(cmd: String, arg: String): Boolean {
             when (cmd) {
                 "USER" -> {
                     userOk = arg == user
-                    authed = false
+                    revokeAuthentication()
                     reply("331 Password required")
                 }
                 "PASS" -> {
                     if (userOk && arg == pass) {
-                        authed = true
+                        val wasAuthenticated = authed
                         reply("230 Logged in")
+                        authed = true
+                        if (!wasAuthenticated) listener.onAuthenticated(ctl.inetAddress.hostAddress ?: "")
                     } else {
-                        authed = false
+                        revokeAuthentication()
                         failedLogins++
                         try { Thread.sleep(800L * failedLogins) } catch (_: InterruptedException) {}
                         reply("530 Login incorrect")
