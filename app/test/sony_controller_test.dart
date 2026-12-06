@@ -11,12 +11,21 @@ class FakeGatt implements SonyGatt {
   final writes = <String>[];
   bool respond = true;
   int limit = 155;
+  bool connected = false;
+  int disconnects = 0;
+  String modelName = 'ILCE-7RM5';
+  Completer<void>? disconnectGate;
   @override
   Stream<Map<dynamic, dynamic>> get events => bus.stream;
   @override
   Future<List<SonyDevice>> scan() async => [];
   @override
-  Future<int> connect(String id) async => limit;
+  Future<int> connect(String id) async {
+    if (connected) throw StateError('Native busy');
+    connected = true;
+    return limit;
+  }
+
   @override
   Future<List<String>> characteristics() async => [
     'ee01',
@@ -47,7 +56,15 @@ class FakeGatt implements SonyGatt {
   @override
   Future<Uint8List> read(String uuid) async => Uint8List.fromList(
     uuid == SonyProtocol.uuid('ee04')
-        ? [20, 0, 0, 3, ...ascii.encode('1.0'), 9, ...ascii.encode('ILCE-7RM5')]
+        ? [
+            20,
+            0,
+            0,
+            3,
+            ...ascii.encode('1.0'),
+            modelName.length,
+            ...ascii.encode(modelName),
+          ]
         : [0, 0, 0, ...utf8.encode('Existing\nDapple\n')],
   );
   @override
@@ -75,10 +92,66 @@ class FakeGatt implements SonyGatt {
   @override
   Future<bool> beginPairing() async => false;
   @override
-  Future<void> disconnect() async {}
+  Future<void> disconnect() async {
+    disconnects++;
+    connected = false;
+    await (disconnectGate?.future ?? Future<void>.delayed(Duration.zero));
+    bus.add({'type': 'disconnected', 'reason': 'closed'});
+  }
 }
 
 void main() {
+  test('explicit disconnect coalesces failed-connect cleanup and preserves cancelled phase', () async {
+    final gate = Completer<void>();
+    final f = FakeGatt()
+      ..respond = false
+      ..disconnectGate = gate;
+    final c = SonyController(f, timeout: const Duration(milliseconds: 100));
+    final pairing = c.connect(const SonyDevice('1', 'Sony'));
+    final failure = expectLater(pairing, throwsA(isA<TimeoutException>()));
+    while (f.disconnects == 0) {
+      await Future<void>.delayed(const Duration(milliseconds: 1));
+    }
+    final cancel = c.disconnect();
+    expect(f.disconnects, 1);
+    gate.complete();
+    await cancel;
+    await failure;
+    expect(c.phase, SonyPhase.disconnected);
+    f.disconnectGate = null;
+    await c.dispose();
+  });
+  test('failed pairing closes native GATT before retry and ignores its cleanup event', () async {
+    final f = FakeGatt()..respond = false;
+    final c = SonyController(f, timeout: const Duration(milliseconds: 20));
+    await expectLater(
+      c.connect(const SonyDevice('1', 'Sony')),
+      throwsA(isA<TimeoutException>()),
+    );
+    expect(f.disconnects, 1);
+    expect(c.phase, SonyPhase.failed);
+    expect(c.paired, false);
+    f.respond = true;
+    await c.connect(const SonyDevice('1', 'Sony'));
+    expect(c.phase, SonyPhase.paired);
+    await c.dispose();
+  });
+  test(
+    'wrong model closes native GATT and a later supported camera can connect',
+    () async {
+      final f = FakeGatt()..modelName = 'ILCE-1';
+      final c = SonyController(f);
+      await expectLater(
+        c.connect(const SonyDevice('1', 'Sony')),
+        throwsUnsupportedError,
+      );
+      expect(f.disconnects, 1);
+      f.modelName = 'ILCE-7RM5';
+      await c.connect(const SonyDevice('2', 'Sony'));
+      expect(c.paired, true);
+      await c.dispose();
+    },
+  );
   test('disconnect cancels pairing without a stale failed phase replacing disconnected', () async {
     final f = FakeGatt()..respond = false;
     final c = SonyController(f);

@@ -53,6 +53,18 @@ class SonyController {
   bool get paired => _paired;
   bool get supportsAutoTransfer => _chars.contains(SonyProtocol.uuid('cc2d'));
   bool _paired = false, _busy = false;
+  bool _cleaningFailedConnect = false;
+  Future<void>? _disconnecting;
+  Future<void> _disconnectNative() {
+    if (_disconnecting != null) return _disconnecting!;
+    late final Future<void> task;
+    task = platform.disconnect().timeout(timeout).whenComplete(() {
+      if (identical(_disconnecting, task)) _disconnecting = null;
+    });
+    _disconnecting = task;
+    return task;
+  }
+
   int _generation = 0, _maxWrite = 20;
   Set<String> _chars = {};
   List<String> slots = [];
@@ -74,6 +86,7 @@ class SonyController {
 
   void _event(Map<dynamic, dynamic> e) {
     if (e['type'] == 'disconnected') {
+      if (_cleaningFailedConnect) return;
       _cancel('Camera disconnected');
       return;
     }
@@ -103,7 +116,10 @@ class SonyController {
     }
   }
 
-  Future<T> _run<T>(Future<T> Function(int generation) body) async {
+  Future<T> _run<T>(
+    Future<T> Function(int generation) body, {
+    bool closeOnFailure = false,
+  }) async {
     if (_busy) throw StateError('A camera operation is already running');
     _busy = true;
     final g = _generation;
@@ -112,6 +128,20 @@ class SonyController {
       return await body(g);
     } catch (e) {
       if (g == _generation) {
+        if (closeOnFailure) {
+          _paired = false;
+          _chars.clear();
+          slots = [];
+          _cleaningFailedConnect = true;
+          try {
+            await _disconnectNative();
+          } catch (_) {
+            /* Preserve the original pairing error. */
+          } finally {
+            _cleaningFailedConnect = false;
+          }
+        }
+        if (g != _generation) rethrow;
         error = e is TimeoutException
             ? 'Camera operation timed out'
             : e.toString();
@@ -169,6 +199,9 @@ class SonyController {
     SonyDevice device, {
     bool previouslyPaired = false,
   }) => _run((g) async {
+    _paired = false;
+    slots = [];
+    peerDeviceModel = null;
     _phase(SonyPhase.connecting);
     _maxWrite = await _step(platform.connect(device.id), g);
     _chars = (await _step(
@@ -213,7 +246,7 @@ class SonyController {
     slots = utf8.decode(list.sublist(3)).split('\n');
     _paired = true;
     _phase(SonyPhase.paired);
-  });
+  }, closeOnFailure: true);
   Future<void> configureAccessPoint({
     required String ssid,
     required String password,
@@ -291,7 +324,7 @@ class SonyController {
   });
   Future<void> disconnect() async {
     _cancel('Disconnected');
-    await platform.disconnect().timeout(timeout);
+    await _disconnectNative();
   }
 
   Future<void> dispose() async {
