@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart';
 import '../../platform/sony_camera.dart';
 import '../../services/sony/sony_liveview.dart';
 import '../../services/sony/sony_control.dart';
+import '../../services/sony/sony_discovery.dart' show SonyDiscoveryCancellation;
 import '../../services/sony/sony_frame_metadata.dart';
 import '../../services/sony/sony_ssh.dart';
 import '../../state/sony_connection.dart'
@@ -63,6 +64,7 @@ class _Attempt {
   _Attempt(this.view, this.cancelled);
   final SonyLiveView view;
   final Completer<void> cancelled;
+  final discoveryCancellation = SonyDiscoveryCancellation();
   StreamSubscription<SonyLiveViewFrame>? subscription;
   SonyViewfinderNetworkSession? network;
   StreamSubscription<void>? networkLost;
@@ -77,7 +79,10 @@ class _Attempt {
   bool get controlBusy => _pendingControls > 0;
   Future<void> _controls = Future<void>.value();
 
+  bool lastControlRejected = false;
+
   Future<bool> send(SonyControlCommand command) async {
+    lastControlRejected = false;
     var success = false;
     try {
       if (kDebugMode) {
@@ -86,6 +91,9 @@ class _Attempt {
       await view.control(command);
       success = true;
     } catch (error) {
+      // Only explicit protocol rejection proves the press was refused. Transport,
+      // timeout and generic failures leave the exposure result unknown.
+      lastControlRejected = error is SonyControlRejected;
       // Control failures never disclose transport payloads or credentials.
       if (kDebugMode) {
         debugPrint(
@@ -124,6 +132,7 @@ class _Attempt {
   Future<void> close() => _closing ??= _close();
   Future<void> _close() async {
     closing = true;
+    discoveryCancellation.cancel();
     ready = false;
     releaseFocus();
     pendingFrame = null;
@@ -408,6 +417,7 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
                   SonyDiscovery().find(
                     cameraHost: currentHost.isEmpty ? null : currentHost,
                     sourceAddress: sourceAddress,
+                    cancellation: attempt.discoveryCancellation,
                   ));
         }
       }
@@ -492,8 +502,10 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
     if (attempt == null || !_canControl(attempt)) return;
     setState(() => attempt.shutterBusy = true);
     var success = true;
+    var rejected = false;
     await attempt.enqueue(() async {
       success = await attempt.send(SonyControlCommand.pressS2());
+      rejected = !success && attempt.lastControlRejected;
       // Keep release in the same serialized operation, including on failure.
       await Future<void>.delayed(const Duration(milliseconds: 120));
       final released = await attempt.send(SonyControlCommand.releaseS2());
@@ -504,7 +516,9 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
     setState(() {});
     if (!success) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('快门操作失败，请重试')),
+        SnackBar(content: Text(rejected
+            ? '相机明确拒绝了快门指令，请检查相机状态。'
+            : '快门结果未知。请先核对相机是否已拍摄，并重新连接；不要直接重拍。')),
       );
     }
   }

@@ -6,9 +6,11 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show PlatformException;
 
 import '../services/ftp_ingest.dart';
+import 'app_state.dart' show ProductionSonyNetworkPorts;
 import '../services/sony/sony_controller.dart';
 import '../services/sony/sony_protocol.dart';
 import '../services/sony/sony_network.dart';
+import '../services/sony/sony_discovery.dart';
 export '../services/sony/sony_network.dart' show SonyCameraNetwork;
 
 enum SonyViewfinderPhase {
@@ -67,6 +69,8 @@ class SonyConnection extends ChangeNotifier {
     this.pauseReceiver,
     this.receiverEnabled,
     this.resolveCameraNetwork,
+    SonyNetworkService? networkService,
+    this.manualHost,
     Stream<FtpEvent>? receiverEvents,
     FtpStatus? initialReceiverStatus,
     bool? automaticHotspot,
@@ -74,6 +78,12 @@ class SonyConnection extends ChangeNotifier {
   }) : platform = platform ?? const ChannelSonyCameraPlatform(),
        usePhoneHotspot = automaticHotspot ?? Platform.isAndroid {
     camera = controller ?? SonyController(this.platform);
+    this.networkService = networkService ?? SonyNetworkService(
+      ports: ProductionSonyNetworkPorts(
+        platform: this.platform,
+        rememberRoute: rememberCameraRoute,
+      ),
+    );
     _cameraSub = camera.changes.listen((_) {
       if (!camera.paired) {
         _clearSlotApproval();
@@ -92,11 +102,13 @@ class SonyConnection extends ChangeNotifier {
   final Future<void> Function()? pauseReceiver;
   final bool Function()? receiverEnabled;
   final Future<SonyCameraNetwork> Function()? resolveCameraNetwork;
-  Future<SonyCameraNetwork>? _resolvingNetwork;
+  late final SonyNetworkService networkService;
+  String? manualHost;
+  Future<SonyCameraRoute>? _resolvingNetwork;
   int? _resolvingGeneration;
   Future<void>? _connectingWorkflow;
   bool _receiveEnabled = false;
-  SonyCameraNetwork? _cameraNetwork;
+  SonyCameraRoute? _cameraNetwork;
   bool get connectionBusy => busy || _connectingWorkflow != null;
   bool get networkConnected => _cameraNetwork != null || ftpAuthenticated;
   bool get automaticReceiveEnabled =>
@@ -131,26 +143,85 @@ class SonyConnection extends ChangeNotifier {
       return;
     }
     if (serverHost.isNotEmpty && serverHost != source) _authenticatedPeers.clear();
-    _cameraNetwork = SonyCameraNetwork(peer, source);
+    // A legacy reachability callback cannot replace a service-verified route.
+    _cameraNetwork ??= SonyCameraRoute(
+      cameraHost: peer,
+      localAddress: source,
+      descriptionUrl: Uri.parse('http://$peer:64321/dd.xml'),
+      source: SonyRouteSource.ssdp,
+    );
     cameraHost = peer;
     _changed();
   }
 
-  Future<SonyCameraNetwork> _resolveNetwork() {
+  Future<void> rememberCameraRoute(SonyCameraRoute route) async {
+    final generation = _generation;
+    final deviceId = selectedDevice?.id;
+    await initialize(reconnect: false);
+    _check(generation);
+    if (selectedDevice?.id != deviceId) throw StateError('相机已更换');
+    cameraHost = route.cameraHost;
+    await _save();
+  }
+
+  void _recordRoute(SonyCameraRoute route) {
+    if (serverHost.isNotEmpty && serverHost != route.localAddress) {
+      _authenticatedPeers.clear();
+    }
+    _cameraNetwork = route;
+    cameraHost = route.cameraHost;
+    _changed();
+  }
+
+  SonyDiscoveryCancellation? _networkCancellation;
+
+  Future<SonyCameraRoute> _resolveNetwork() {
     if (_resolvingNetwork != null && _resolvingGeneration == _generation) {
       return _resolvingNetwork!;
     }
     final generation = _generation;
+    final deviceId = selectedDevice?.id;
+    void checkValid() {
+      _check(generation);
+      if (selectedDevice?.id != deviceId) throw StateError('相机已更换');
+    }
     _resolvingGeneration = generation;
-    late final Future<SonyCameraNetwork> resolving;
+    _networkCancellation?.cancel();
+    final cancellation = SonyDiscoveryCancellation();
+    _networkCancellation = cancellation;
+    late final Future<SonyCameraRoute> resolving;
     resolving =
         (() async {
-          final route =
-              await (resolveCameraNetwork?.call() ??
-                  SonyNetworkResolver(camera).resolve());
+          // Retain the old callback for callers migrating to service injection.
+          final legacy = resolveCameraNetwork;
+          if (legacy != null) {
+            final network = await legacy();
+            _check(generation);
+            return SonyCameraRoute(
+              cameraHost: network.cameraHost,
+              localAddress: network.sourceAddress,
+              descriptionUrl: network.descriptionUrl ??
+                  Uri.parse('http://${network.cameraHost}:64321/dd.xml'),
+              source: SonyRouteSource.ssdp,
+            );
+          }
+          final uuid = await camera.readCameraUuid();
           _check(generation);
+          await camera.prepareRemoteControl();
+          _check(generation);
+          final route = await networkService.resolve(
+            expectedUdn: uuid,
+            manualHost: manualHost,
+            checkValid: checkValid,
+            cancellation: cancellation,
+          );
+          checkValid();
           return route;
         })().whenComplete(() {
+          cancellation.cancel();
+          if (identical(_networkCancellation, cancellation)) {
+            _networkCancellation = null;
+          }
           if (identical(_resolvingNetwork, resolving)) _resolvingNetwork = null;
         });
     _resolvingNetwork = resolving;
@@ -183,19 +254,7 @@ class SonyConnection extends ChangeNotifier {
             _cameraNetwork = null;
             final network = await _resolveNetwork();
             _check(generation);
-            recordCameraNetwork(network.cameraHost, network.sourceAddress);
-            if (_cameraNetwork == null) {
-              // The camera answered, but its reported source address is unusable.
-              // Keep the proven peer so the receiver's own local address can be
-              // used instead of failing the whole reception workflow.
-              final peer = InternetAddress.tryParse(network.cameraHost);
-              if (peer == null ||
-                  peer.type != InternetAddressType.IPv4 ||
-                  peer.isLoopback) {
-                throw SonyPreparationFailure('相机网络地址尚未就绪，请重试。');
-              }
-              cameraHost = peer.address;
-            }
+            _recordRoute(network);
             _operationStage = 'ftp';
             configured = false;
             final receiver = await startReceiver();
@@ -208,7 +267,7 @@ class SonyConnection extends ChangeNotifier {
             _receiveEnabled = true;
             await _writeReceiverSettings(
               receiver,
-              network.sourceAddress,
+              network.localAddress,
               generation,
             );
             configured = true;
@@ -242,7 +301,33 @@ class SonyConnection extends ChangeNotifier {
     int generation, {
     bool force = false,
   }) async {
-    final verified = _localServerAddress(host, receiver);
+    final route = _cameraNetwork;
+    String? verified;
+    if (route != null) {
+      // Identity-verified route: the network module re-selects the unique
+      // address on the camera's sub-network right at the write boundary.
+      final current = await networkService.refreshLocalAddress(route);
+      _check(generation);
+      verified = _localServerAddress(current.localAddress, receiver);
+    } else {
+      // Setup can run before a camera route exists. Then the only safe claim
+      // is "this address belongs to this device"; the camera-subnet uniqueness
+      // check is repeated on the first verified connection.
+      final locals = await networkService.localAddresses();
+      _check(generation);
+      final candidate = host.isNotEmpty ? host : receiver.host;
+      final address = InternetAddress.tryParse(candidate);
+      final allowed = address != null &&
+          address.type == InternetAddressType.IPv4 &&
+          !address.isLoopback &&
+          !address.isLinkLocal &&
+          !address.isMulticast &&
+          address.address != '0.0.0.0' &&
+          locals.contains(address.address) &&
+          (receiver.localAddresses.isEmpty ||
+              receiver.localAddresses.contains(address.address));
+      verified = allowed ? address.address : null;
+    }
     if (verified == null) {
       throw SonyPreparationFailure('没有找到手机在相机网络中的地址，请重新连接相机。');
     }
@@ -291,25 +376,16 @@ class SonyConnection extends ChangeNotifier {
       return remote == null || address.address != remote.address;
     }
 
-    if (usable(candidate)) return candidate;
-    final known = <String>[
-      ...receiver.localAddresses,
-      if (receiver.host.isNotEmpty) receiver.host,
-    ].where(usable).toList();
-    if (remote != null) {
-      for (final ip in known) {
-        final address = InternetAddress(ip);
-        final x = address.rawAddress, y = remote.rawAddress;
-        if (x.length == 4 &&
-            y.length == 4 &&
-            x[0] == y[0] &&
-            x[1] == y[1] &&
-            x[2] == y[2]) {
-          return ip;
-        }
-      }
+    final receiverAddress = SonyDiscovery.preferredLocalAddress(
+      receiver.localAddresses, cameraHost);
+    // The network module already proved the candidate is this device's unique
+    // address on the camera sub-network. Some platforms do not report the
+    // receiver's own address list, so only cross-check when it is present.
+    if (receiver.localAddresses.isEmpty) {
+      return usable(candidate) ? candidate : null;
     }
-    return known.isEmpty ? null : known.first;
+    if (usable(candidate) && receiverAddress == candidate) return candidate;
+    return null;
   }
 
   late final SonyController camera;
@@ -406,10 +482,10 @@ class SonyConnection extends ChangeNotifier {
         }
         final route = await wait(_resolveNetwork());
         check();
-        recordCameraNetwork(route.cameraHost, route.sourceAddress);
+        _recordRoute(route);
         returned = true;
         return SonyViewfinderNetworkSession(
-          sourceAddress: route.sourceAddress,
+          sourceAddress: route.localAddress,
           cameraHost: route.cameraHost,
           descriptionUrl: route.descriptionUrl,
           release: () => _releaseViewfinderNetwork(owner),
@@ -493,7 +569,7 @@ class SonyConnection extends ChangeNotifier {
     }
   }
 
-  static const _profileKey = 'sony.alpha7rv.profile.v1';
+  static const profileKey = 'sony.alpha7rv.profile.v1';
   final List<SonyDevice> devices = [];
   SonyDevice? selectedDevice;
   int? slot;
@@ -681,12 +757,26 @@ class SonyConnection extends ChangeNotifier {
     try {
       final receiver = await startReceiver();
       if (_disposed || generation != _generation || busy) return;
-      if (receiver.localAddresses.contains(serverHost)) return;
-      // The old address is gone, so it must not be reused as a candidate.
-      final host = _localServerAddress('', receiver);
-      if (host == null || host == serverHost) return;
-      await _writeReceiverSettings(receiver, host, generation, force: true);
-    } catch (_) {}
+
+      final verifiedRoute = _cameraNetwork;
+      if (verifiedRoute == null) throw StateError('没有已验证的相机网络');
+      final route = await networkService.refreshLocalAddress(verifiedRoute);
+      _check(generation);
+      if (busy || cameraWifiInUse || _viewfinderNetworkOwner != null) return;
+      _recordRoute(route);
+      if (_localServerAddress(route.localAddress, receiver) == null) {
+        throw StateError('接收器地址与当前相机路由冲突');
+      }
+      if (route.localAddress == serverHost) return;
+      await _writeReceiverSettings(
+        receiver, route.localAddress, generation, force: true,
+      );
+    } catch (_) {
+      if (!_disposed && generation == _generation) {
+        error = '手机在相机网段中的地址缺失或不唯一，请检查网络后重试。';
+        _changed();
+      }
+    }
   }
 
   void receiverSnapshot(FtpStatus status) {
@@ -718,7 +808,7 @@ class SonyConnection extends ChangeNotifier {
 
   Future<void> _load() async {
     try {
-      final raw = await platform.readSecret(_profileKey);
+      final raw = await platform.readSecret(profileKey);
       if (raw != null) {
         final m = jsonDecode(raw) as Map<String, dynamic>;
         if (m['deviceId'] is String && m['deviceName'] is String) {
@@ -771,7 +861,7 @@ class SonyConnection extends ChangeNotifier {
   }
 
   Future<void> _save() => platform.writeSecret(
-    _profileKey,
+    profileKey,
     jsonEncode({
       'deviceId': selectedDevice?.id,
       'deviceName': selectedDevice?.name,
@@ -809,6 +899,7 @@ class SonyConnection extends ChangeNotifier {
     } catch (e) {
       if (!_disposed && generation == _generation) {
         if (invalidateConfiguration) configured = false;
+        debugPrint('SonyFtp stage=failed stage=$_operationStage error=$e');
         _lastFailure = _safeFailure(e, _operationStage);
         error = _lastFailure!.userMessage;
       }
@@ -904,19 +995,26 @@ class SonyConnection extends ChangeNotifier {
           await _save();
         }
         _check(generation);
+        _operationStage = 'network';
+        SonyCameraRoute? route;
+        try {
+          route = await _resolveNetwork();
+          _check(generation);
+          _recordRoute(route);
+        } on Object {
+          // Setup may run before the camera's Wi-Fi route can be proven (the
+          // hotspot can still be starting). The write below then falls back to
+          // a local-address membership check; the camera-subnet uniqueness is
+          // re-applied on the first verified connection.
+          route = null;
+        }
         _operationStage = 'ftp';
         final receiver = await startReceiver();
         acquiredReceiver = receiver.newlyStarted;
         _check(generation);
-        if (!usePhoneHotspot || serverHost.isEmpty) serverHost = receiver.host;
-        if (serverHost != previousServerHost &&
-            cameraHost == previousCameraHost) {
-          cameraHost = '';
-          _authenticatedPeers.clear();
-        }
         await _writeReceiverSettings(
           receiver,
-          serverHost,
+          route?.localAddress ?? '',
           generation,
           force: force,
         );
@@ -941,6 +1039,7 @@ class SonyConnection extends ChangeNotifier {
 
   Future<void> disconnect() async {
     _cameraNetwork = null;
+    _networkCancellation?.cancel();
     _generation++;
     _clearSlotApproval();
     await camera.disconnect();
@@ -952,6 +1051,7 @@ class SonyConnection extends ChangeNotifier {
     _receiveEnabled = false;
     final networkOwner = _viewfinderNetworkOwner;
     if (networkOwner != null) await _releaseViewfinderNetwork(networkOwner);
+    _networkCancellation?.cancel();
     _generation++;
     _clearSlotApproval();
     _autoReconnect = false;
@@ -973,6 +1073,7 @@ class SonyConnection extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _networkCancellation?.cancel();
     _generation++;
     unawaited(_cameraSub.cancel());
     unawaited(_ftpSub?.cancel());

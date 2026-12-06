@@ -256,7 +256,7 @@ void main() {
     });
     try {
       expect(
-        await SonyDiscovery(port: udp.port)
+        await SonyDiscovery(port: udp.port, allowLoopback: true)
             .find(cameraHost: '127.0.0.1', sourceAddress: '127.0.0.1'),
         camera.description,
       );
@@ -615,11 +615,13 @@ Future<void> checkDiscoveryFailure({
   try {
     await expectLater(
       SonyDiscovery(
+        allowLoopback: true,
+        retries: 0,
         port: udp.port,
         timeout: const Duration(seconds: 2),
         onDiagnostic: diagnostics.add,
         interfaces: () async => [],
-      ).find(cameraHost: '127.0.0.1'),
+      ).find(cameraHost: '127.0.0.1', sourceAddress: '127.0.0.1'),
       throwsA(isA<TimeoutException>()),
     );
     final log = diagnostics.join('\n');

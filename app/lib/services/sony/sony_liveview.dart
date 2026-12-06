@@ -5,13 +5,15 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
-import 'package:xml/xml.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../../platform/sony_camera.dart';
 import 'sony_control.dart';
+import 'sony_discovery.dart';
 import 'sony_frame_metadata.dart';
 import 'sony_properties.dart';
+
+export 'sony_discovery.dart' show SonyDiscovery, SonyDescription;
 
 /// The initiator belongs to this app installation, across cameras and pages.
 /// Serialize first access so concurrent views cannot register different IDs.
@@ -62,6 +64,22 @@ class SonyPtpIdentityStore {
     }
     return identity;
   }
+}
+
+/// The camera's reply cannot be attributed to this command, so the physical
+/// outcome (for example whether a shutter fired) is unknown. Never retry.
+class SonyControlUnknownResult implements Exception {
+  const SonyControlUnknownResult(this.reason);
+  final String reason;
+  @override
+  String toString() => 'SonyControlUnknownResult($reason)';
+}
+
+/// The camera explicitly rejected this exact command; retrying is meaningful.
+class SonyControlRejected implements Exception {
+  const SonyControlRejected();
+  @override
+  String toString() => 'SonyControlRejected';
 }
 
 class SonyPtpPairingException implements Exception {
@@ -211,6 +229,10 @@ class SonyPtpSession {
   Future<void>? _closeFuture;
   bool _connectStarted = false;
   Set<int> _controlCodes = {};
+  int? _vendorCodeVersion1;
+  List<int> _responseParameters = [];
+  Completer<int?>? _controlEvent;
+  int? _waitingControlCode;
   SonyPropertyDataset? _properties;
   Future<SonyPropertyDataset>? _propertiesRequest;
   Uint8List? _propertyBytes;
@@ -287,7 +309,16 @@ class SonyPtpSession {
       _sessionOpened = true;
       await operation(0x9201, [1, 0, 0]);
       await operation(0x9201, [2, 0, 0]);
-      final ext = await operation(0x9202, [300]);
+      if (supported.contains(0x9216)) {
+        await operation(0x9216, []);
+        if (_responseParameters.isNotEmpty) {
+          _vendorCodeVersion1 = _responseParameters.first;
+        }
+      }
+      debugPrint(
+        'SonyLiveView stage=vendor_version version=${_vendorCodeVersion1 ?? 'unknown'} enable=${(_vendorCodeVersion1 ?? 0) >= 310}',
+      );
+      final ext = await operation(0x9202, [300, if ((_vendorCodeVersion1 ?? 0) >= 310) 1]);
       if (ext.isEmpty) {
         throw const FormatException('Missing Sony extended device information');
       }
@@ -419,11 +450,14 @@ class SonyPtpSession {
   static List<Uint8List> controlPackets(SonyControlCommand command, int tx) {
     final parameters = command.parameters;
     final request = ByteData(10 + parameters.length * 4)
-      ..setUint32(0, command.dataPhase, Endian.little)
+      ..setUint32(0, command.data.isEmpty ? 1 : 2, Endian.little)
       ..setUint16(4, command.opcode, Endian.little)
       ..setUint32(6, tx, Endian.little);
     for (var i = 0; i < parameters.length; i++) {
       request.setUint32(10 + i * 4, parameters[i], Endian.little);
+    }
+    if (command.data.isEmpty) {
+      return [SonyPtpPacket(6, request.buffer.asUint8List()).encode()];
     }
     final start = ByteData(12)
       ..setUint32(0, tx, Endian.little)
@@ -434,10 +468,9 @@ class SonyPtpSession {
       SonyPtpPacket(6, request.buffer.asUint8List()).encode(),
       SonyPtpPacket(9, start.buffer.asUint8List()).encode(),
       SonyPtpPacket(
-        10,
+        12,
         Uint8List.fromList([...transaction, ...command.data]),
       ).encode(),
-      SonyPtpPacket(11, transaction).encode(),
     ];
   }
 
@@ -449,30 +482,88 @@ class SonyPtpSession {
       throw StateError('PTP command session is closed');
     }
     _operationActive = true;
+    Timer? eventTimer;
     try {
       final tx = ++_tx;
-      final packets = controlPackets(command, tx);
+      final effective = SonyControlCommand(
+        command.code,
+        value: command.data.asMap().entries.fold<int>(
+          0,
+          (v, e) => v | (e.value << (8 * e.key)),
+        ),
+        flag: (_vendorCodeVersion1 ?? 0) >= 310 ? 1 : null,
+      );
+      final needsEvent =
+          command.code == SonyControlCode.requestOneShooting ||
+          ((command.code == SonyControlCode.s1Button ||
+                  command.code == SonyControlCode.s2Button) &&
+              command.data.isNotEmpty &&
+              command.data.first == 2);
+      final event = needsEvent ? Completer<int?>() : null;
+      _controlEvent = event;
+      _waitingControlCode = needsEvent ? command.code : null;
+      if (event != null) {
+        eventTimer = Timer(const Duration(seconds: 1), () {
+          if (!event.isCompleted) event.complete(null);
+        });
+      }
+      final deadline = DateTime.now().add(const Duration(seconds: 1));
+      final packets = controlPackets(effective, tx);
       debugPrint(
         'SonyLiveView stage=control_tx tx=$tx opcode=0x${command.opcode.toRadixString(16)} '
-        'params=${command.parameters} data=${command.data} frames=${packets.length}',
+        'params=${effective.parameters} data=${command.data} frames=${packets.length}',
       );
       for (final packet in packets) {
         _command!.add(packet);
       }
-      final response = await _reader!.packet().timeout(timeout);
+      final bound = timeout < const Duration(seconds: 3)
+          ? timeout
+          : const Duration(seconds: 3);
+      final response = await _reader!.packet().timeout(bound);
       debugPrint(
         'SonyLiveView stage=control_rx tx=$tx type=${response.type} '
         'bytes=${response.payload.length}',
       );
       if (response.type != 7 || response.payload.length < 6) {
-        throw const FormatException('Unexpected PTP control response');
+        // A non-response packet cannot be attributed to this transaction.
+        throw const SonyControlUnknownResult('unexpected_response');
       }
       final data = ByteData.sublistView(response.payload);
-      if (data.getUint32(2, Endian.little) != tx ||
-          data.getUint16(0, Endian.little) != 0x2001) {
-        throw StateError('Camera rejected PTP operation 0x9207');
+      if (data.getUint32(2, Endian.little) != tx) {
+        // Another transaction's reply: this command's outcome is unknown.
+        throw const SonyControlUnknownResult('transaction_mismatch');
       }
+      if (data.getUint16(0, Endian.little) != 0x2001) {
+        throw const SonyControlRejected();
+      }
+      if (event != null) {
+        final remaining = deadline.difference(DateTime.now());
+        if (!event.isCompleted && remaining <= Duration.zero) {
+          throw TimeoutException('Sony control event timed out');
+        }
+        final result = await event.future.timeout(
+          remaining > Duration.zero ? remaining : Duration.zero,
+        );
+        debugPrint('SonyLiveView stage=control_event tx=$tx result=$result');
+        if (result == null) {
+          throw TimeoutException('Sony control event timed out');
+        }
+        if (result != 1) {
+          throw StateError('Sony vendor control rejected: $result');
+        }
+      }
+    } catch (error) {
+      debugPrint(
+        'SonyLiveView stage=control_failed error=${error.runtimeType} recovery=reconnect',
+      );
+      // Event results have no reliable transaction correlation. Reconnect after
+      // failure rather than let a late result satisfy the next identical press.
+      await close();
+      rethrow;
     } finally {
+      eventTimer?.cancel();
+      _controlEvent = null;
+      _waitingControlCode = null;
       _operationActive = false;
     }
   }
@@ -530,7 +621,8 @@ class SonyPtpSession {
   // The Sony client recognizes built-in control descriptors as well as codes
   // announced by GetExtDeviceInfo. Those records have a reserved fixed payload,
   // not the default/current values used by device properties.
-  static const _knownControlCodes = <int>{    53953,
+  static const _knownControlCodes = <int>{
+    53953,
     53954,
     53955,
     53956,
@@ -731,6 +823,13 @@ class SonyPtpSession {
         if (expected != null && output.length != expected) {
           throw const FormatException('Incomplete PTP data');
         }
+        if ((p.payload.length - 6) % 4 != 0) {
+          throw const FormatException('Invalid PTP response parameters');
+        }
+        _responseParameters = [
+          for (var i = 6; i < p.payload.length; i += 4)
+            d.getUint32(i, Endian.little),
+        ];
         return output.takeBytes();
       }
       if (p.type != 9 && p.type != 10 && p.type != 12) {
@@ -772,7 +871,23 @@ class SonyPtpSession {
         }
         if (p.type == 13) {
           _event!.add(SonyPtpPacket(14, Uint8List(0)).encode());
-        } else if (p.type != 8 && p.type != 14) {
+        } else if (p.type == 8) {
+          if (p.payload.length < 6 || (p.payload.length - 6) % 4 != 0) {
+            throw const FormatException('Malformed PTP event');
+          }
+          final data = ByteData.sublistView(p.payload);
+          if (data.getUint16(0, Endian.little) == 0xc222 &&
+              p.payload.length >= 14) {
+            final packed = data.getUint32(6, Endian.little);
+            final waiter = _controlEvent;
+            if (packed >> 16 == 0x9207 &&
+                (packed & 0xffff) == _waitingControlCode &&
+                waiter != null &&
+                !waiter.isCompleted) {
+              waiter.complete(data.getUint32(10, Endian.little));
+            }
+          }
+        } else if (p.type != 14) {
           throw const FormatException('Invalid PTP event');
         }
       }
@@ -785,6 +900,10 @@ class SonyPtpSession {
     if (_closeFuture != null) return _closeFuture!;
     if (_closing) return Future<void>.value();
     _closing = true;
+    final waiter = _controlEvent;
+    _controlEvent = null;
+    _waitingControlCode = null;
+    if (waiter != null && !waiter.isCompleted) waiter.complete(null);
     final graceful =
         _sessionOpened &&
         !_operationActive &&
@@ -815,128 +934,6 @@ class SonyPtpSession {
     await _reader?.close();
     await _eventReader?.close();
     _closed.add(null);
-  }
-}
-
-class SonyDescription {
-  SonyDescription({required this.liveView, required this.did});
-  final Uri? liveView;
-  final Uri? did;
-  static void validateDid(
-    String xml, {
-    bool secure = false,
-    bool wifiPairing = false,
-  }) {
-    if (!secure && tag(xml, 'X_SSH_Support') == 'Enable') {
-      throw UnsupportedError(
-        'Camera advertises Sony SSH transport. Secure Wi-Fi session authentication is not implemented for this firmware.',
-      );
-    }
-    if (!secure &&
-        !wifiPairing &&
-        tag(xml, 'X_PTP_PairingNecessity') == 'Necessary') {
-      throw UnsupportedError(
-        'Camera requires Wi-Fi PTP pairing. This authentication protocol is not implemented for this firmware.',
-      );
-    }
-    if (tag(xml, 'X_PTP_RemoteControlSupport') == 'Disable') {
-      throw UnsupportedError('Camera reports wireless remote control disabled');
-    }
-  }
-
-  static Uri localUrl(Uri base, String value) {
-    final u = base.resolve(value.trim()),
-        ip = InternetAddress.tryParse(base.host);
-    if (ip == null ||
-        ip.type != InternetAddressType.IPv4 ||
-        !(ip.isLoopback ||
-            ip.rawAddress[0] == 10 ||
-            (ip.rawAddress[0] == 192 && ip.rawAddress[1] == 168) ||
-            (ip.rawAddress[0] == 172 &&
-                ip.rawAddress[1] >= 16 &&
-                ip.rawAddress[1] <= 31)) ||
-        u.host != base.host ||
-        u.scheme != 'http' ||
-        u.userInfo.isNotEmpty ||
-        u.hasFragment) {
-      throw const FormatException(
-        'Camera URL must target the same local IPv4 device',
-      );
-    }
-    return u;
-  }
-
-  static String? tag(String xml, String name) {
-    return _tag(_document(xml), name);
-  }
-
-  static String descriptionTags(String xml) => _document(xml).descendants
-      .whereType<XmlElement>()
-      .take(64)
-      .map(
-        (element) =>
-            element.name.local.substring(0, min(64, element.name.local.length)),
-      )
-      .join(',');
-
-  static String? _tag(XmlNode node, String name) {
-    final matches = node.descendants
-        .whereType<XmlElement>()
-        .where((e) => e.name.local == name)
-        .toList();
-    if (matches.length > 1) {
-      throw FormatException('Duplicate camera XML field $name');
-    }
-    if (matches.isEmpty) return null;
-    if (matches.single.childElements.isNotEmpty) {
-      throw const FormatException('Invalid nested camera XML field');
-    }
-    return matches.single.innerText.trim();
-  }
-
-  static XmlDocument _document(String xml) {
-    cleanXml(xml);
-    if (xml.length > 1024 * 1024) {
-      throw const FormatException('Camera XML limit');
-    }
-    try {
-      return XmlDocument.parse(xml);
-    } on XmlParserException {
-      throw const FormatException('Malformed camera XML');
-    }
-  }
-
-  static String cleanXml(String xml) {
-    if (RegExp(r'<!\s*(DOCTYPE|ENTITY)', caseSensitive: false).hasMatch(xml)) {
-      throw const FormatException('XML declarations are unsupported');
-    }
-    return xml.replaceAll(RegExp(r'<!--[\s\S]*?-->'), '');
-  }
-
-  static SonyDescription parse(Uri base, String xml) {
-    final document = _document(xml);
-    final live = _tag(document, 'X_ScalarWebAPI_LiveView_URL');
-    String? did;
-    for (final service in document.descendants.whereType<XmlElement>().where(
-      (e) => e.name.local == 'service',
-    )) {
-      if (_tag(service, 'serviceType') ==
-          'urn:schemas-sony-com:service:DigitalImaging:1') {
-        if (did != null) {
-          throw const FormatException('Duplicate DigitalImaging service');
-        }
-        did = _tag(service, 'SCPDURL');
-      }
-    }
-    if (did == null) {
-      throw const FormatException(
-        'Camera does not advertise a DigitalImaging description',
-      );
-    }
-    return SonyDescription(
-      liveView: live == null ? null : localUrl(base, live),
-      did: localUrl(base, did),
-    );
   }
 }
 
@@ -1000,7 +997,9 @@ class SonyFrameStream {
       final request = await _client!.getUrl(url).timeout(timeout);
       request.followRedirects = false;
       final response = await request.close().timeout(timeout);
-      debugPrint('SonyLiveView stage=liveview_http status=${response.statusCode}');
+      debugPrint(
+        'SonyLiveView stage=liveview_http status=${response.statusCode}',
+      );
       if (response.statusCode != 200) {
         throw HttpException('Live-view HTTP ${response.statusCode}');
       }
@@ -1283,320 +1282,5 @@ class SonyLiveView {
     await stop();
     await _frames.close();
     await _liveFrames.close();
-  }
-}
-
-class SonyDiscovery {
-  SonyDiscovery({
-    this.timeout = const Duration(seconds: 5),
-    this.port = 1900,
-    this.onDiagnostic,
-    this.interfaces,
-  });
-  final Duration timeout;
-  final int port;
-  final void Function(String message)? onDiagnostic;
-  final Future<List<NetworkInterface>> Function()? interfaces;
-
-  void _trace(String stage, [String detail = '']) {
-    final message =
-        'SonyDiscovery stage=$stage${detail.isEmpty ? '' : ' $detail'}';
-    if (onDiagnostic != null) {
-      onDiagnostic!(message);
-    } else {
-      debugPrint(message);
-    }
-  }
-
-  static Future<List<NetworkInterface>> _wifiInterfaces() async => [
-    for (final iface in await NetworkInterface.list(
-      type: InternetAddressType.IPv4,
-    ))
-      if ([
-        'wlan',
-        'wifi',
-        'ap',
-        'swlan',
-        'softap',
-        'eth',
-        'en',
-        'bridge',
-      ].any(iface.name.toLowerCase().startsWith))
-        iface,
-  ];
-
-  /// Non-loopback IPv4 addresses of this device, Wi-Fi/AP interfaces first.
-  Future<List<String>> _localSourceAddresses() async {
-    final addresses = <String>[];
-    void add(InternetAddress address) {
-      if (address.type != InternetAddressType.IPv4 ||
-          address.isLoopback ||
-          address.isLinkLocal ||
-          address.address == '0.0.0.0' ||
-          addresses.contains(address.address)) {
-        return;
-      }
-      addresses.add(address.address);
-    }
-
-    try {
-      for (final iface in await (interfaces?.call() ?? _wifiInterfaces())) {
-        for (final address in iface.addresses) {
-          add(address);
-        }
-      }
-    } catch (_) {}
-    if (addresses.isEmpty) {
-      try {
-        for (final iface
-            in await NetworkInterface.list(type: InternetAddressType.IPv4)) {
-          if (iface.name.toLowerCase() == 'lo') continue;
-          for (final address in iface.addresses) {
-            add(address);
-          }
-        }
-      } catch (_) {}
-    }
-    return addresses;
-  }
-
-  static String _parseReason(Object error) {
-    if (error is! FormatException) return error.runtimeType.toString();
-    return switch (error.message) {
-      'Camera does not advertise a live-view URL' => 'missing_liveview_url',
-      'Camera does not advertise a DigitalImaging description' =>
-        'missing_digital_imaging',
-      'Malformed camera XML' => 'malformed_xml',
-      'Discovery description limit' => 'description_limit',
-      _ => 'invalid_description',
-    };
-  }
-
-  /// Picks the local address that belongs to the same IPv4 /24 as [peer].
-  ///
-  /// Only the OS interface list is consulted, and the camera's own address is
-  /// never returned: the peer is not a local source. Ambiguous or missing
-  /// matches return null so a wrong FTP server address is never sent.
-  static String? preferredLocalAddress(List<String> candidates, String peer) {
-    final remote = InternetAddress.tryParse(peer);
-    if (remote == null || remote.type != InternetAddressType.IPv4) return null;
-    final usable = <String>[];
-    for (final candidate in candidates) {
-      final local = InternetAddress.tryParse(candidate);
-      if (local == null ||
-          local.type != InternetAddressType.IPv4 ||
-          local.isLoopback ||
-          local.isLinkLocal ||
-          local.address == '0.0.0.0' ||
-          local.address == remote.address) {
-        continue;
-      }
-      usable.add(local.address);
-    }
-    final sameSubnet = [
-      for (final address in usable)
-        if (_sameSubnet(InternetAddress(address), remote)) address,
-    ];
-    if (sameSubnet.length == 1) return sameSubnet.single;
-    // Missing or ambiguous subnet match: reporting a guess could point the
-    // camera's FTP client at an address that never answers.
-    return null;
-  }
-
-  static bool _sameSubnet(InternetAddress a, InternetAddress b) {
-    final x = a.rawAddress, y = b.rawAddress;
-    return x.length == 4 &&
-        y.length == 4 &&
-        x[0] == y[0] &&
-        x[1] == y[1] &&
-        x[2] == y[2];
-  }
-
-  Future<Uri> find({String? cameraHost, String? sourceAddress, String? expectedUuid,
-    void Function(String peer, String source)? onReachable}) async {
-    if (cameraHost != null) {
-      SonyDescription.localUrl(Uri.parse('http://$cameraHost/'), '');
-    }
-    InternetAddress? source;
-    if (sourceAddress != null && sourceAddress.isNotEmpty) {
-      SonyDescription.localUrl(Uri.parse('http://$sourceAddress/'), '');
-      source = InternetAddress(sourceAddress);
-    }
-    final socket = await RawDatagramSocket.bind(
-      source ?? InternetAddress.anyIPv4,
-      0,
-    );
-    final client = HttpClient()..connectionTimeout = timeout;
-    // Local interface addresses, resolved once per discovery.
-    List<String>? localSources;
-    Future<String?> localAddressFor(String peer) async {
-      if (sourceAddress != null && sourceAddress.isNotEmpty) {
-        return sourceAddress;
-      }
-      localSources ??= await _localSourceAddresses();
-      return preferredLocalAddress(localSources!, peer);
-    }
-    final candidates = <Uri>{};
-    final found = Completer<Uri>();
-    var closed = false;
-    var lastStage = 'udp_response';
-    void trace(String stage, [String detail = '']) {
-      if (!closed) _trace(stage, detail);
-    }
-
-    Future<void> probe(Uri uri) async {
-      var stage = 'description_http';
-      try {
-        final request = await client.getUrl(uri).timeout(timeout);
-        request.followRedirects = false;
-        final response = await request.close().timeout(timeout);
-        trace(stage, 'status=${response.statusCode}');
-        if (response.statusCode != 200) return;
-        stage = 'description_body';
-        final bytes = BytesBuilder();
-        await for (final chunk in response.timeout(timeout)) {
-          if (bytes.length + chunk.length > 1024 * 1024) {
-            throw const FormatException('Discovery description limit');
-          }
-          bytes.add(chunk);
-        }
-        trace(stage, 'bytes=${bytes.length}');
-        stage = 'description_parse';
-        final xml = utf8.decode(bytes.takeBytes());
-        if (kDebugMode) {
-          trace(
-            'description_tags',
-            'tags=${SonyDescription.descriptionTags(xml)}',
-          );
-        }
-        SonyDescription.parse(uri, xml);
-        if (expectedUuid != null && SonyDescription.tag(xml, 'UDN')?.toLowerCase() != expectedUuid.toLowerCase()) {
-          trace(stage, 'result=other_camera');
-          return;
-        }
-        trace(stage, 'result=accepted');
-        final localAddress = await localAddressFor(uri.host);
-        trace('local_address', 'source=${localAddress ?? 'unknown'}');
-        if (!closed && !found.isCompleted && localAddress != null) {
-          onReachable?.call(uri.host, localAddress);
-          found.complete(uri);
-        }
-      } catch (error) {
-        lastStage = stage;
-        trace(
-          stage,
-          'error=${error.runtimeType} reason=${_parseReason(error)}',
-        );
-      }
-    }
-
-    void acceptDatagram(Datagram d) {
-      if (cameraHost != null && d.address.address != cameraHost) {
-        trace('udp_response', 'result=other_peer');
-        return;
-      }
-      lastStage = 'location';
-      trace('udp_response', 'bytes=${d.data.length}');
-      try {
-        final text = utf8.decode(d.data);
-        final m = RegExp(
-          r'^location:\s*(\S+)\s*$',
-          caseSensitive: false,
-          multiLine: true,
-        ).firstMatch(text);
-        if (m == null) {
-          trace('location', 'result=absent');
-          return;
-        }
-        final uri = Uri.parse(m.group(1)!);
-        SonyDescription.localUrl(
-          Uri.parse('http://${d.address.address}/'),
-          uri.toString(),
-        );
-        if (kDebugMode) {
-          final safe = Uri(
-            scheme: uri.scheme,
-            host: uri.host,
-            port: uri.hasPort ? uri.port : null,
-            path: uri.path,
-          );
-          trace('location_url', 'url=$safe');
-        }
-        trace('location', 'result=accepted');
-        lastStage = 'description_http';
-        if (!found.isCompleted &&
-            candidates.length < 16 &&
-            candidates.add(uri)) {
-          unawaited(probe(uri));
-        }
-      } catch (error) {
-        trace('location', 'result=rejected error=${error.runtimeType}');
-      }
-    }
-    final sub = socket.listen((event) {
-      if (event != RawSocketEvent.read) return;
-      Datagram? datagram;
-      while ((datagram = socket.receive()) != null) {
-        acceptDatagram(datagram!);
-      }
-    });
-    try {
-      final message =
-          'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 2\r\nST: ssdp:all\r\n\r\n';
-      final bytes = utf8.encode(message);
-      if (cameraHost != null) {
-        final sent = socket.send(bytes, InternetAddress(cameraHost), port);
-        trace('unicast_send', 'bytes=$sent');
-      }
-      // Multicast must leave through a local Wi-Fi/AP interface, rather than
-      // Android's default cellular route. A known FTP peer remains the filter.
-      try {
-        final sources = source != null
-            ? [source]
-            : [
-                for (final iface
-                    in await (interfaces?.call() ?? _wifiInterfaces()))
-                  ...iface.addresses.where(
-                    (a) => a.type == InternetAddressType.IPv4,
-                  ),
-              ];
-        for (final address in sources) {
-          try {
-            socket.setRawOption(
-              RawSocketOption(
-                RawSocketOption.levelIPv4,
-                RawSocketOption.IPv4MulticastInterface,
-                address.rawAddress,
-              ),
-            );
-            final sent = socket.send(
-              bytes,
-              InternetAddress('239.255.255.250'),
-              port,
-            );
-            trace(
-              'multicast_send',
-              'source=${source == null ? 'wifi_interface' : 'explicit'} bytes=$sent',
-            );
-          } catch (error) {
-            trace('multicast_send', 'error=${error.runtimeType}');
-          }
-        }
-      } catch (error) {
-        trace('multicast_interfaces', 'error=${error.runtimeType}');
-      }
-      return await found.future.timeout(
-        timeout,
-        onTimeout: () {
-          trace('timeout', 'last=$lastStage');
-          throw TimeoutException('Camera discovery timed out at $lastStage');
-        },
-      );
-    } finally {
-      closed = true;
-      await sub.cancel();
-      socket.close();
-      client.close(force: true);
-    }
   }
 }

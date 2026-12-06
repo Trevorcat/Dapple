@@ -11,6 +11,11 @@ import 'package:dapple/theme/tokens.dart';
 
 class SetupPlatform extends ChannelSonyCameraPlatform {
   final source = StreamController<Map<dynamic, dynamic>>.broadcast();
+  List<Map<dynamic, dynamic>> addresses = [
+    {'iface': 'wlan2', 'ip': '192.168.1.2', 'hotspot': true},
+  ];
+  @override
+  Future<List<Map<dynamic, dynamic>>> networkAddresses() async => addresses;
   @override
   Stream<Map<dynamic, dynamic>> get events => source.stream;
   @override
@@ -192,6 +197,8 @@ void main() {
       final state = SonyConnection(
         platform: platform,
         controller: camera,
+        resolveCameraNetwork: () async =>
+            const SonyCameraNetwork('192.168.1.5', '192.168.1.2'),
         automaticHotspot: false,
         startReceiver: () async =>
             const SonyReceiverInfo('192.168.1.2', 2121, 'dapple', 'password'),

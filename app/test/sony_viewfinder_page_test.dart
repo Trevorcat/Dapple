@@ -37,6 +37,7 @@ class FakeView extends SonyLiveView {
   Completer<void>? sending;
   Completer<void>? starting;
   bool failControls = false;
+  Object? controlError;
   SonyPropertyDataset? propertyTable;
   int starts = 0, stops = 0;
   Uri? lastDescription;
@@ -53,6 +54,7 @@ class FakeView extends SonyLiveView {
     commands.add(command);
     commandTimes.add(now?.call() ?? Duration.zero);
     await sending?.future;
+    if (controlError != null) throw controlError!;
     if (failControls) throw StateError('control failed');
   }
   @override
@@ -284,6 +286,27 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  for (final rejected in [true, false]) {
+    testWidgets('shutter explicit rejection versus timeout $rejected', (tester) async {
+      final view = FakeView()..controlError = rejected
+          ? const SonyControlRejected()
+          : TimeoutException('response missing');
+      await startView(tester, view);
+      await showFrame(tester, view);
+      await tester.tap(find.text('快门'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 120));
+      await tester.pump();
+      expect(find.text(rejected
+          ? '相机明确拒绝了快门指令，请检查相机状态。'
+          : '快门结果未知。请先核对相机是否已拍摄，并重新连接；不要直接重拍。'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 1));
+      expect(controlSequence(view), [(53954, 2), (53954, 1)]);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+    });
+  }
+
   testWidgets('focus failures stay silent and shutter failure reports once without retry', (tester) async {
     final view = FakeView()..failControls = true;
     await startView(tester, view);
@@ -297,7 +320,8 @@ void main() {
     await tester.pump(const Duration(milliseconds: 120));
     await tester.pump();
     expect(controlSequence(view), [(53953, 2), (53953, 1), (53954, 2), (53954, 1)]);
-    expect(find.text('快门操作失败，请重试'), findsOneWidget);
+    expect(find.text('快门结果未知。请先核对相机是否已拍摄，并重新连接；不要直接重拍。'), findsOneWidget);
+    expect(find.text('快门操作失败，请重试'), findsNothing);
     await tester.pump(const Duration(seconds: 1));
     expect(view.commands, hasLength(4));
     await tester.pumpWidget(const SizedBox());

@@ -5,7 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:dapple/services/sony/sony_controller.dart';
 import 'package:dapple/services/sony/sony_protocol.dart';
-import 'package:dapple/services/sony/sony_liveview.dart';
+import 'package:dapple/services/sony/sony_discovery.dart';
 
 import 'sony_controller_test.dart' show FakeGatt;
 
@@ -58,7 +58,7 @@ void main() {
     });
     final routes = <String>[];
     try {
-      final url = await SonyDiscovery(port: udp.port).find(
+      final url = await SonyDiscovery(port: udp.port, allowLoopback: true).find(
         cameraHost: '127.0.0.1',
         sourceAddress: '127.0.0.1',
         expectedUuid: 'UUID:PAIRED',

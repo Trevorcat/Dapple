@@ -2,10 +2,21 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:dapple/services/ftp_ingest.dart';
+import 'package:dapple/services/sony/sony_network.dart';
+import 'package:dapple/services/sony/sony_discovery.dart';
+
 import 'package:dapple/state/sony_connection.dart';
 import 'package:dapple/services/sony/sony_controller.dart';
 
 import 'sony_connection_state_test.dart' show MemorySonyPlatform, PairedCamera;
+
+class NoSsdp extends SonySsdpDiscovery {
+  @override
+  Future<SonySsdpResult> find({required List<String> localAddresses,
+      String? unicastHost, String? expectedUdn,
+      SonyDiscoveryCancellation? cancellation}) =>
+      throw StateError('saved host must not invoke SSDP');
+}
 
 class RecordingCamera extends PairedCamera {
   RecordingCamera(super.platform);
@@ -18,7 +29,50 @@ class RecordingCamera extends PairedCamera {
   }
 }
 
+class WorkflowPorts implements SonyNetworkPorts {
+  @override
+  Future<List<String>> wifiAddresses() async => ['192.168.1.2'];
+  @override
+  Future<String?> savedCameraHost() async => '192.168.1.5';
+  final remembered = <SonyCameraRoute>[];
+  @override
+  Future<void> remember(SonyCameraRoute route) async => remembered.add(route);
+  @override
+  Future<String> httpGet(Uri url) async =>
+      '<root><device><UDN>uuid:workflow</UDN><serviceList><service>'
+      '<serviceType>urn:schemas-sony-com:service:DigitalImaging:1</serviceType>'
+      '<SCPDURL>/did.xml</SCPDURL></service></serviceList></device></root>';
+  @override
+  void trace(String stage, [String detail = '']) {}
+}
+
+class IdentityCamera extends RecordingCamera {
+  IdentityCamera(super.platform);
+  @override
+  Future<String> readCameraUuid() async => 'uuid:workflow';
+}
+
 void main() {
+  test('injected service verifies BLE identity and uses route for FTP', () async {
+    final platform = MemorySonyPlatform();
+    final camera = IdentityCamera(platform);
+    final ports = WorkflowPorts();
+    final state = SonyConnection(
+      platform: platform,
+      controller: camera,
+      networkService: SonyNetworkService(ports: ports, discovery: NoSsdp()),
+      startReceiver: () async =>
+          const SonyReceiverInfo('10.0.0.2', 2121, 'u', 'p'),
+    )..slot = 1;
+    await state.connectAndReceive();
+    expect(state.error, isNull);
+    expect(camera.remotePreparations, 1);
+    expect(camera.writes.single.host, '192.168.1.2');
+    expect(ports.remembered.single.udn, 'uuid:workflow');
+    state.dispose();
+    await platform.source.close();
+  });
+
   test(
     'cancelled late receiver acquisition is released without FTP writes',
     () async {
@@ -105,14 +159,14 @@ void main() {
     () async {
       final platform = MemorySonyPlatform();
       final camera = RecordingCamera(platform);
-      var source = '192.168.1.2', starts = 0;
+      var source = '192.168.1.2', cameraHost = '192.168.1.5', starts = 0;
       var wanted = false;
       final state = SonyConnection(
         platform: platform,
         controller: camera,
         receiverEnabled: () => wanted,
         resolveCameraNetwork: () async =>
-            SonyCameraNetwork('192.168.1.5', source),
+            SonyCameraNetwork(cameraHost, source),
         startReceiver: () async {
           starts++;
           wanted = true;
@@ -135,6 +189,7 @@ void main() {
       await state.connectAndReceive();
       expect(camera.writes, hasLength(1));
       source = '10.209.62.184';
+      cameraHost = '10.209.62.15';
       platform.addresses = [
         {'iface': 'wlan0', 'ip': '192.168.50.139'},
         {'iface': 'wlan2', 'ip': source, 'hotspot': true},
@@ -145,6 +200,7 @@ void main() {
       expect(camera.writes.last.user, 'stable-user');
       expect(camera.writes.last.password, 'stable-secret');
     source = '10.209.62.185';
+    cameraHost = '10.209.62.15';
     platform.addresses = [
         {'iface': 'wlan0', 'ip': '192.168.50.139'},
         {'iface': 'wlan2', 'ip': source, 'hotspot': true},

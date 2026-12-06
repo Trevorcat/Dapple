@@ -42,41 +42,44 @@ Uint8List _syntheticFrame({bool metadata = true}) {
 }
 
 void main() {
-  test('control packets encode DataOut request, length, payload and end', () {
-    const tx = 0x12345678;
-    for (final command in [
-      SonyControlCommand.pressS1(),
-      SonyControlCommand.releaseS2(flag: 1),
-      SonyControlCommand.remoteTouch(200, 100),
-      SonyControlCommand.shoot(),
-    ]) {
-      final packets = SonyPtpSession.controlPackets(command, tx);
-      expect(packets.length, 4);
-      final data = packets.map(ByteData.sublistView).toList();
-      for (var i = 0; i < packets.length; i++) {
-        expect(data[i].getUint32(0, Endian.little), packets[i].length);
-        expect(data[i].getUint32(4, Endian.little), [6, 9, 10, 11][i]);
-      }
-      expect(packets[0].length, 18 + command.parameters.length * 4);
-      expect(data[0].getUint32(8, Endian.little), 2);
-      expect(data[0].getUint16(12, Endian.little), 0x9207);
-      expect(data[0].getUint32(14, Endian.little), tx);
-      for (var i = 0; i < command.parameters.length; i++) {
-        expect(
-          data[0].getUint32(18 + i * 4, Endian.little),
-          command.parameters[i],
-        );
-      }
-      expect(packets[1].length, 20);
-      expect(data[1].getUint32(8, Endian.little), tx);
-      expect(data[1].getUint64(12, Endian.little), command.data.length);
-      expect(data[2].getUint32(8, Endian.little), tx);
-      expect(packets[2].sublist(12), command.data);
-      expect(packets[3].length, 12);
-      expect(data[3].getUint32(8, Endian.little), tx);
-    }
+  test('nonempty payload has independent request/start/end bytes', () {
+    expect(
+      SonyPtpSession.controlPackets(SonyControlCommand.pressS1(), 0x12345678),
+      [
+        [
+          22,
+          0,
+          0,
+          0,
+          6,
+          0,
+          0,
+          0,
+          2,
+          0,
+          0,
+          0,
+          7,
+          146,
+          120,
+          86,
+          52,
+          18,
+          193,
+          210,
+          0,
+          0,
+        ],
+        [20, 0, 0, 0, 9, 0, 0, 0, 120, 86, 52, 18, 2, 0, 0, 0, 0, 0, 0, 0],
+        [14, 0, 0, 0, 12, 0, 0, 0, 120, 86, 52, 18, 2, 0],
+      ],
+    );
   });
-
+  test('empty shooting payload sends only phase-one request', () {
+    expect(SonyPtpSession.controlPackets(SonyControlCommand.shoot(), 1), [
+      [22, 0, 0, 0, 6, 0, 0, 0, 1, 0, 0, 0, 7, 146, 1, 0, 0, 0, 199, 210, 0, 0],
+    ]);
+  });
   test('frame helper delivers JPEG with metadata from one complete frame', () {
     final bytes = _syntheticFrame();
     final frame = SonyFrameStream.parseFrame(bytes);
@@ -96,21 +99,27 @@ void main() {
     );
   });
 
-  test('property requests share a cache, including concurrent callers', () async {
-    final session = _PropertySession();
-    final results = await Future.wait([
-      session.deviceProperties(),
-      session.deviceProperties(),
-    ]);
-    expect(results.first, isA<SonyPropertyDataset>());
-    expect(identical(results.first, results.last), isTrue);
-    expect(identical(await session.deviceProperties(), results.first), isTrue);
-    expect(session.requests, 1);
-    await expectLater(session.liveViewUrl(), throwsUnsupportedError);
-    expect(session.requests, 1);
-    await session.deviceProperties(force: true);
-    expect(session.requests, 2);
-  });
+  test(
+    'property requests share a cache, including concurrent callers',
+    () async {
+      final session = _PropertySession();
+      final results = await Future.wait([
+        session.deviceProperties(),
+        session.deviceProperties(),
+      ]);
+      expect(results.first, isA<SonyPropertyDataset>());
+      expect(identical(results.first, results.last), isTrue);
+      expect(
+        identical(await session.deviceProperties(), results.first),
+        isTrue,
+      );
+      expect(session.requests, 1);
+      await expectLater(session.liveViewUrl(), throwsUnsupportedError);
+      expect(session.requests, 1);
+      await session.deviceProperties(force: true);
+      expect(session.requests, 2);
+    },
+  );
 
   test('malformed properties fail and can be retried', () async {
     final session = _PropertySession()..bytes = Uint8List(1);

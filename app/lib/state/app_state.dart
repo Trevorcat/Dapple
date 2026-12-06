@@ -30,6 +30,7 @@ import '../services/ftp_ingest.dart';
 import '../services/local_ftp_backend.dart';
 import '../platform/sony_camera.dart';
 import 'sony_connection.dart';
+import '../services/sony/sony_network.dart';
 import '../services/usb_ingest.dart';
 import '../services/ingest.dart';
 import '../services/ingest_log.dart';
@@ -41,9 +42,81 @@ import '../services/merge_check.dart';
 import '../services/merge_engine.dart';
 import '../services/ai_masks.dart' show AiMasks;
 import '../services/session_cache.dart';
+import '../services/sony/sony_discovery.dart';
 import '../services/skin_planes.dart';
 import '../services/memory_policy.dart';
 import '../services/tool_models.dart';
+
+/// Native adapters and persistence for the shared Sony network service.
+class ProductionSonyNetworkPorts implements SonyNetworkPorts {
+  ProductionSonyNetworkPorts({
+    required this.platform,
+    required this.rememberRoute,
+  });
+
+  final ChannelSonyCameraPlatform platform;
+  final Future<void> Function(SonyCameraRoute) rememberRoute;
+
+  static String? _ipv4(Object? value) {
+    if (value is! String ||
+        !RegExp(r'^\d{1,3}(\.\d{1,3}){3}$').hasMatch(value)) {
+      return null;
+    }
+    final ip = InternetAddress.tryParse(value);
+    if (ip == null || ip.type != InternetAddressType.IPv4 ||
+        ip.isLoopback || ip.isLinkLocal || ip.isMulticast ||
+        ip.rawAddress[0] == 0 || ip.rawAddress[0] >= 224) {
+      return null;
+    }
+    return ip.address;
+  }
+
+  @override
+  Future<List<String>> wifiAddresses() async {
+    final addresses = await platform.networkAddresses();
+    int priority(Map<dynamic, dynamic> address) {
+      if (address['hotspot'] == true) return 0;
+      final iface = (address['iface'] as String? ?? '').toLowerCase();
+      if (iface.startsWith('wlan') || iface.startsWith('ap') ||
+          iface.startsWith('swlan')) {
+        return 1;
+      }
+      return 2;
+    }
+    final result = <String>{};
+    for (var rank = 0; rank <= 2; rank++) {
+      for (final address in addresses) {
+        if (priority(address) != rank) continue;
+        final ip = _ipv4(address['ip']);
+        if (ip != null) result.add(ip);
+      }
+    }
+    return result.toList();
+  }
+
+  @override
+  Future<String?> savedCameraHost() async {
+    final raw = await platform.readSecret(SonyConnection.profileKey);
+    if (raw == null) return null;
+    try {
+      final profile = jsonDecode(raw);
+      return profile is Map ? _ipv4(profile['cameraHost']) : null;
+    } on FormatException {
+      return null;
+    }
+  }
+
+  @override
+  Future<void> remember(SonyCameraRoute route) => rememberRoute(route);
+
+  @override
+  Future<String> httpGet(Uri url) =>
+      sonyDescriptionHttpGet(url, timeout: const Duration(seconds: 5), trace: trace);
+
+  @override
+  void trace(String stage, [String detail = '']) =>
+      debugPrint('Sony network $stage${detail.isEmpty ? '' : ' $detail'}');
+}
 
 /// A transient message (Snackbar on Android). Single instance, newest replaces older
 /// (requirements 3.3). [actionLabel] toasts stay 8 s, plain ones 2.4 s.
@@ -133,7 +206,18 @@ class AppState extends ChangeNotifier {
   SonyConnection? _sony;
   /// Existing camera state for status widgets; reading it has no native effects.
   SonyConnection? get sonyOrNull => _sony;
-  SonyConnection get sony => _sony ??= SonyConnection(
+  SonyConnection get sony => _sony ??= _createSony();
+  SonyConnection _createSony() {
+    const platform = ChannelSonyCameraPlatform();
+    late final SonyConnection connection;
+    connection = SonyConnection(
+    platform: platform,
+    networkService: SonyNetworkService(
+      ports: ProductionSonyNetworkPorts(
+        platform: platform,
+        rememberRoute: (route) => connection.rememberCameraRoute(route),
+      ),
+    ),
     receiverEvents: ftpBackend.events,
     initialReceiverStatus: FtpStatus(running: ftpRunning, authenticated: ftpAuthenticated, peers: ftpPeers),
     startReceiver: () async {
@@ -154,7 +238,9 @@ class AppState extends ChangeNotifier {
     stopReceiver: () => setFtpEnabled(false),
     pauseReceiver: () => setFtpEnabled(false, persist: false),
     receiverEnabled: () => settings.ftpEnabled,
-  );
+    );
+    return connection;
+  }
 
   /// Camera on the USB cable (wired import); tests substitute the backend before [init].
   UsbCameraBackend usbBackend = UsbCameraBackend.forPlatform();
