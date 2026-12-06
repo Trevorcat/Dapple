@@ -7,6 +7,56 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 import 'package:xml/xml.dart';
 
+import '../../platform/sony_camera.dart';
+
+/// The initiator belongs to this app installation, across cameras and pages.
+/// Serialize first access so concurrent views cannot register different IDs.
+class SonyPtpIdentityStore {
+  SonyPtpIdentityStore({this.platform = const ChannelSonyCameraPlatform()});
+  static final shared = SonyPtpIdentityStore();
+  static const key = 'sony.ptpip.initiator.v1';
+  final ChannelSonyCameraPlatform platform;
+  Future<Uint8List>? _loading;
+  Future<Uint8List> load() {
+    if (_loading == null) {
+      late final Future<Uint8List> attempt;
+      attempt = _load().catchError((Object error, StackTrace stack) {
+        if (identical(_loading, attempt)) _loading = null;
+        Error.throwWithStackTrace(error, stack);
+      });
+      _loading = attempt;
+    }
+    return _loading!.then(Uint8List.fromList);
+  }
+
+  Future<Uint8List> _load() async {
+    final existing = await platform.readSecret(key);
+    if (existing != null) {
+      final identity = base64Decode(existing);
+      if (identity.length != 16) {
+        throw const FormatException('Invalid stored PTP identity');
+      }
+      return identity;
+    }
+    final random = Random.secure();
+    final identity = Uint8List.fromList(
+      List.generate(16, (_) => random.nextInt(256)),
+    );
+    // UUID v4 serialized as two uint64LE words, matching Sony InitCommand.
+    identity[1] = (identity[1] & 0x0f) | 0x40;
+    identity[15] = (identity[15] & 0x3f) | 0x80;
+    await platform.writeSecret(key, base64Encode(identity));
+    return identity;
+  }
+}
+
+class SonyPtpPairingException implements Exception {
+  const SonyPtpPairingException(this.reason);
+  final int reason;
+  @override
+  String toString() => 'Sony PTP initiator rejected (reason $reason)';
+}
+
 class SonyPtpPacket {
   SonyPtpPacket(this.type, this.payload);
   final int type;
@@ -109,13 +159,24 @@ class SonyByteReader {
 }
 
 class SonyPtpSession {
-  SonyPtpSession({this.timeout = const Duration(seconds: 10)});
+  SonyPtpSession({
+    this.timeout = const Duration(seconds: 10),
+    Uint8List? initiatorGuid,
+  }) : _initiatorGuid = initiatorGuid == null
+           ? null
+           : Uint8List.fromList(initiatorGuid) {
+    if (_initiatorGuid != null && _initiatorGuid.length != 16) {
+      throw ArgumentError('PTP initiator must contain 16 bytes');
+    }
+  }
   final Duration timeout;
+  final Uint8List? _initiatorGuid;
   Socket? _command, _event;
   SonyByteReader? _reader, _eventReader;
   int _tx = 0;
   bool _closing = false;
   bool _operationActive = false;
+  Set<int> _controlCodes = {};
   bool get connected => !_closing && _command != null && _event != null;
   final _closed = StreamController<void>.broadcast();
   Stream<void> get disconnected => _closed.stream;
@@ -139,7 +200,8 @@ class SonyPtpSession {
         SonyPtpPacket(
           1,
           Uint8List.fromList([
-            ...List.generate(16, (_) => random.nextInt(256)),
+            ...(_initiatorGuid ??
+                List.generate(16, (_) => random.nextInt(256))),
             ...name,
             0,
             0,
@@ -149,9 +211,21 @@ class SonyPtpSession {
         ).encode(),
       );
       final ack = await _reader!.packet();
+      if (ack.type == 5) {
+        if (ack.payload.length != 4) {
+          throw const FormatException('Malformed PTP initiator rejection');
+        }
+        final reason = ByteData.sublistView(ack.payload)
+            .getUint32(0, Endian.little);
+        debugPrint(
+          'SonyLiveView stage=wifi_pairing result=rejected reason=$reason',
+        );
+        throw SonyPtpPairingException(reason);
+      }
       if (ack.type != 2 || ack.payload.length < 24) {
         throw const FormatException('PTP command initialization rejected');
       }
+      debugPrint('SonyLiveView stage=wifi_pairing result=acknowledged');
       final connection = ack.payload.sublist(0, 4);
       final event = await Socket.connect(host, port, timeout: timeout);
       if (_closing) {
@@ -178,6 +252,16 @@ class SonyPtpSession {
         throw const FormatException('Missing Sony extended device information');
       }
       validateExtendedInfo(ext);
+      final extData = ByteData.sublistView(ext);
+      final controlOffset = 6 + extData.getUint32(2, Endian.little) * 2;
+      _controlCodes = {
+        for (
+          var i = 0;
+          i < extData.getUint32(controlOffset, Endian.little);
+          i++
+        )
+          extData.getUint16(controlOffset + 4 + i * 2, Endian.little),
+      };
       await operation(0x9201, [3, 0, 0]);
       unawaited(
         _reader!.closed.future.then((_) {
@@ -241,6 +325,124 @@ class SonyPtpSession {
     } finally {
       _operationActive = false;
     }
+  }
+
+  Future<String> liveViewUrl() async {
+    final data = await operation(0x9209, [0]);
+    debugPrint('SonyLiveView stage=property_dataset bytes=${data.length}');
+    return propertyLiveViewUrl(data, controlCodes: _controlCodes);
+  }
+
+  /// Sony SDIO_GetAllExtDevicePropInfo: a uint64LE count followed by typed
+  /// descriptors. LiveViewUrl is D278, not a fixed HTTP path.
+  static String propertyLiveViewUrl(
+    Uint8List bytes, {
+    Set<int> controlCodes = const {},
+  }) {
+    final data = ByteData.sublistView(bytes);
+    var offset = 0;
+    void require(int count) {
+      if (count < 0 || offset + count > bytes.length) {
+        throw const FormatException('Truncated Sony property dataset');
+      }
+    }
+
+    void skip(int count) {
+      require(count);
+      offset += count;
+    }
+
+    int u8() {
+      require(1);
+      return data.getUint8(offset++);
+    }
+
+    int u16() {
+      require(2);
+      final v = data.getUint16(offset, Endian.little);
+      offset += 2;
+      return v;
+    }
+
+    String? value(int type) {
+      if (type == 0xffff) {
+        final count = u8();
+        if (count == 0) return '';
+        require(count * 2);
+        final units = [
+          for (var i = 0; i < count; i++)
+            data.getUint16(offset + i * 2, Endian.little),
+        ];
+        offset += count * 2;
+        if (units.last != 0) {
+          throw const FormatException('Unterminated Sony property string');
+        }
+        return String.fromCharCodes(units.take(count - 1));
+      }
+      final width = switch (type) {
+        1 || 2 => 1,
+        3 || 4 => 2,
+        5 || 6 => 4,
+        7 || 8 => 8,
+        9 || 10 => 16,
+        _ => throw UnsupportedError('Unsupported Sony property data type'),
+      };
+      skip(width);
+      return null;
+    }
+
+    require(8);
+    final count = data.getUint64(offset, Endian.little);
+    offset += 8;
+    if (count > 4096) throw const FormatException('Sony property count limit');
+    String? result;
+    for (var i = 0; i < count; i++) {
+      final code = u16(), type = u16();
+      u8(); // get/set flag or control type
+      final enabled = u8();
+      if (controlCodes.contains(code)) {
+        skip(5);
+        continue;
+      }
+      value(type); // default
+      final current = value(type);
+      final form = u8();
+      if (form == 1) {
+        for (var j = 0; j < 3; j++) {
+          value(type);
+        }
+      } else if (form == 2) {
+        for (var set = 0; set < 2; set++) {
+          final n = u16();
+          if (n > 4096) {
+            throw const FormatException('Sony property enumeration limit');
+          }
+          for (var j = 0; j < n; j++) {
+            value(type);
+          }
+        }
+      } else if (form != 0) {
+        throw const FormatException('Unknown Sony property form');
+      }
+      if (code == 0xd278 && (enabled == 1 || enabled == 2)) {
+        if (result != null ||
+            current == null ||
+            current.isEmpty ||
+            RegExp(r'[\x00-\x1f\x7f]').hasMatch(current)) {
+          throw const FormatException('Invalid Sony live-view URL property');
+        }
+        result = current;
+      }
+    }
+    if (offset != bytes.length) {
+      throw const FormatException('Trailing Sony property data');
+    }
+    if (result == null) {
+      throw UnsupportedError(
+        'Camera does not expose an enabled live-view URL property',
+      );
+    }
+    return result;
   }
 
   Future<Uint8List> _operation(int code, List<int> parameters) async {
@@ -337,15 +539,21 @@ class SonyPtpSession {
 
 class SonyDescription {
   SonyDescription({required this.liveView, required this.did});
-  final Uri liveView;
+  final Uri? liveView;
   final Uri? did;
-  static void validateDid(String xml, {bool secure = false}) {
+  static void validateDid(
+    String xml, {
+    bool secure = false,
+    bool wifiPairing = false,
+  }) {
     if (!secure && tag(xml, 'X_SSH_Support') == 'Enable') {
       throw UnsupportedError(
         'Camera advertises Sony SSH transport. Secure Wi-Fi session authentication is not implemented for this firmware.',
       );
     }
-    if (!secure && tag(xml, 'X_PTP_PairingNecessity') == 'Necessary') {
+    if (!secure &&
+        !wifiPairing &&
+        tag(xml, 'X_PTP_PairingNecessity') == 'Necessary') {
       throw UnsupportedError(
         'Camera requires Wi-Fi PTP pairing. This authentication protocol is not implemented for this firmware.',
       );
@@ -380,6 +588,15 @@ class SonyDescription {
   static String? tag(String xml, String name) {
     return _tag(_document(xml), name);
   }
+
+  static String descriptionTags(String xml) => _document(xml).descendants
+      .whereType<XmlElement>()
+      .take(64)
+      .map(
+        (element) =>
+            element.name.local.substring(0, min(64, element.name.local.length)),
+      )
+      .join(',');
 
   static String? _tag(XmlNode node, String name) {
     final matches = node.descendants
@@ -418,9 +635,6 @@ class SonyDescription {
   static SonyDescription parse(Uri base, String xml) {
     final document = _document(xml);
     final live = _tag(document, 'X_ScalarWebAPI_LiveView_URL');
-    if (live == null) {
-      throw const FormatException('Camera does not advertise a live-view URL');
-    }
     String? did;
     for (final service in document.descendants.whereType<XmlElement>().where(
       (e) => e.name.local == 'service',
@@ -439,7 +653,7 @@ class SonyDescription {
       );
     }
     return SonyDescription(
-      liveView: localUrl(base, live),
+      liveView: live == null ? null : localUrl(base, live),
       did: localUrl(base, did),
     );
   }
@@ -537,9 +751,13 @@ class SonyLiveView {
   SonyLiveView({
     this.timeout = const Duration(seconds: 10),
     this.secureTransport,
+    this.identityStore,
+    this.onPairingRequired,
   });
   final Duration timeout;
   final Future<SonyTransportRoute> Function(String cameraHost)? secureTransport;
+  final SonyPtpIdentityStore? identityStore;
+  final void Function()? onPairingRequired;
   SonyTransportRoute? _route;
   SonyPtpSession? _session;
   SonyFrameStream? _stream;
@@ -583,9 +801,18 @@ class SonyLiveView {
         await fetch(descriptionUrl).timeout(timeout),
       );
       checkCancelled();
+      Uint8List? initiatorGuid;
       if (description.did != null) {
         final did = await fetch(description.did!).timeout(timeout);
         checkCancelled();
+        if (SonyDescription.tag(did, 'X_PTP_PairingNecessity') == 'Necessary') {
+          debugPrint('SonyLiveView stage=wifi_pairing result=required');
+          onPairingRequired?.call();
+          initiatorGuid = await (identityStore ?? SonyPtpIdentityStore.shared)
+              .load()
+              .timeout(timeout);
+          checkCancelled();
+        }
         if (SonyDescription.tag(did, 'X_SSH_Support') == 'Enable' &&
             secureTransport != null) {
           final route = await secureTransport!(descriptionUrl.host)
@@ -603,15 +830,21 @@ class SonyLiveView {
           }
           _route = route;
         }
-        SonyDescription.validateDid(did, secure: _route != null);
+        SonyDescription.validateDid(
+          did,
+          secure: _route != null,
+          wifiPairing: initiatorGuid != null,
+        );
       }
       checkCancelled();
-      _session = SonyPtpSession(timeout: timeout);
+      _session = SonyPtpSession(timeout: timeout, initiatorGuid: initiatorGuid);
+      debugPrint('SonyLiveView stage=ptp_handshake result=started');
       await _session!.connect(
         _route?.host ?? descriptionUrl.host,
         port: _route?.ptpPort ?? 15740,
       );
       checkCancelled();
+      debugPrint('SonyLiveView stage=ptp_handshake result=accepted');
       if (!_session!.connected) {
         throw StateError('Camera control session closed during initialization');
       }
@@ -621,8 +854,15 @@ class SonyLiveView {
         unawaited(stop());
       });
       _stream = SonyFrameStream(timeout: timeout);
+      final liveView =
+          description.liveView ??
+          SonyDescription.localUrl(
+            descriptionUrl,
+            await _session!.liveViewUrl(),
+          );
+      checkCancelled();
       _framesSub = _stream!
-          .read(_route?.mapUrl(description.liveView) ?? description.liveView)
+          .read(_route?.mapUrl(liveView) ?? liveView)
           .listen(
             (frame) {
               if (generation == _generation) _frames.add(frame);
@@ -766,7 +1006,14 @@ class SonyDiscovery {
         }
         trace(stage, 'bytes=${bytes.length}');
         stage = 'description_parse';
-        SonyDescription.parse(uri, utf8.decode(bytes.takeBytes()));
+        final xml = utf8.decode(bytes.takeBytes());
+        if (kDebugMode) {
+          trace(
+            'description_tags',
+            'tags=${SonyDescription.descriptionTags(xml)}',
+          );
+        }
+        SonyDescription.parse(uri, xml);
         trace(stage, 'result=accepted');
         if (!found.isCompleted) found.complete(uri);
       } catch (error) {
@@ -804,6 +1051,15 @@ class SonyDiscovery {
           Uri.parse('http://${d.address.address}/'),
           uri.toString(),
         );
+        if (kDebugMode) {
+          final safe = Uri(
+            scheme: uri.scheme,
+            host: uri.host,
+            port: uri.hasPort ? uri.port : null,
+            path: uri.path,
+          );
+          trace('location_url', 'url=$safe');
+        }
         trace('location', 'result=accepted');
         lastStage = 'description_http';
         if (!found.isCompleted &&

@@ -6,6 +6,74 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:dapple/services/sony/sony_liveview.dart';
 
 void main() {
+  test('D278 property parsing bounds strings, skips control and enum records, and rejects disabled or duplicate URLs', () {
+    const url = 'http://192.168.1.5:60152/announced-path';
+    List<int> urlRecord({int enabled = 1}) => [
+      0x78,
+      0xd2,
+      0xff,
+      0xff,
+      0,
+      enabled,
+      0,
+      url.length + 1,
+      for (final unit in url.codeUnits) ...[unit & 255, unit >> 8],
+      0,
+      0,
+      0,
+    ];
+    Uint8List dataset(List<List<int>> records) => Uint8List.fromList([
+      records.length,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      for (final record in records) ...record,
+    ]);
+    final valid = dataset([urlRecord()]);
+    expect(SonyPtpSession.propertyLiveViewUrl(valid), url);
+    for (var end = 0; end < valid.length; end++) {
+      expect(
+        () => SonyPtpSession.propertyLiveViewUrl(
+          Uint8List.sublistView(valid, 0, end),
+        ),
+        throwsFormatException,
+      );
+    }
+    expect(
+      SonyPtpSession.propertyLiveViewUrl(
+        dataset([
+          [0xc1, 0xd2, 2, 0, 0, 1, 0, 0, 0, 0, 0],
+          [1, 0x50, 4, 0, 1, 1, 0, 0, 1, 0, 2, 1, 0, 1, 0, 1, 0, 1, 0],
+          urlRecord(enabled: 2),
+        ]),
+        controlCodes: {0xd2c1},
+      ),
+      url,
+    );
+    expect(
+      () =>
+          SonyPtpSession.propertyLiveViewUrl(dataset([urlRecord(enabled: 0)])),
+      throwsUnsupportedError,
+    );
+    expect(
+      () => SonyPtpSession.propertyLiveViewUrl(
+        dataset([urlRecord(), urlRecord()]),
+      ),
+      throwsFormatException,
+    );
+  });
+  test('DigitalImaging description may omit the optional DD live-view URL', () {
+    final dd = SonyDescription.parse(
+      Uri.parse('http://192.168.1.5/dd.xml'),
+      '<root><service><serviceType>urn:schemas-sony-com:service:DigitalImaging:1</serviceType><SCPDURL>/did.xml</SCPDURL></service></root>',
+    );
+    expect(dd.liveView, isNull);
+    expect(dd.did, Uri.parse('http://192.168.1.5/did.xml'));
+  });
   test('secure route only remaps announced forwarded ports', () {
     final route = SonyTransportRoute(
       host: '127.0.0.1',

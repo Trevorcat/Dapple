@@ -63,6 +63,11 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
         widget.viewFactory?.call() ??
         SonyLiveView(
           timeout: const Duration(seconds: 30),
+          onPairingRequired: () {
+            if (mounted && generation == _generation) {
+              setState(() => _status = '正在进行无线配对，如相机提示请确认 Dapple 的连接请求');
+            }
+          },
           secureTransport: widget.platform == null
               ? null
               : (host) => openSonySecureRoute(

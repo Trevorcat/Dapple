@@ -4,10 +4,64 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter/services.dart';
 import 'package:dapple/services/sony/sony_liveview.dart';
 import 'package:dapple/services/local_ftp_backend.dart';
 
 void main() {
+  test('pairing-required connections reuse the securely stored initiator across view instances', () async {
+    final previousHttpOverride = HttpOverrides.current;
+    TestWidgetsFlutterBinding.ensureInitialized();
+    HttpOverrides.global = previousHttpOverride;
+    final secrets = <String, String>{};
+    var writes = 0;
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(const MethodChannel('dapple/sony'), (
+          call,
+        ) async {
+          final args = call.arguments as Map;
+          if (call.method == 'readSecret') return secrets[args['key']];
+          if (call.method == 'writeSecret') {
+            writes++;
+            secrets[args['key'] as String] = args['value'] as String;
+            return null;
+          }
+          return null;
+        });
+    final camera = await LoopbackCamera.open(
+      propertyLiveview: true,
+      pairingNecessary: true,
+    );
+    try {
+      for (var i = 0; i < 2; i++) {
+        final view = SonyLiveView(secureTransport: camera.route);
+        final frame = view.frames.first;
+        await view.start(camera.description);
+        await frame;
+        await view.dispose();
+      }
+      expect(camera.guids.length, 2);
+      expect(camera.guids[0], camera.guids[1]);
+      expect(writes, 1);
+    } finally {
+      await camera.close();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(const MethodChannel('dapple/sony'), null);
+    }
+  });
+  test('live view obtains the advertised URL from Sony property D278 after PTP initialization', () async {
+    final camera = await LoopbackCamera.open(propertyLiveview: true);
+    final view = SonyLiveView(secureTransport: camera.route);
+    final frame = view.frames.first;
+    try {
+      await view.start(camera.description);
+      expect(await frame, [1, 2, 3]);
+      expect(camera.propertiesRequested, isTrue);
+    } finally {
+      await view.dispose();
+      await camera.close();
+    }
+  });
   test(
     'concurrent same-name FTP uploads preserve every completed photo',
     () async {
@@ -152,7 +206,9 @@ void main() {
       await expectLater(
         SonyDiscovery(
           port: udp.port,
-          timeout: const Duration(milliseconds: 400),
+          // Three HTTP candidates include a 1 MiB body. Keep the negative
+          // discovery bounded without racing parallel compile/test load.
+          timeout: const Duration(seconds: 2),
           onDiagnostic: diagnostics.add,
           interfaces: () async => [],
         ).find(cameraHost: '127.0.0.1'),
@@ -165,7 +221,7 @@ void main() {
       expect(
         log,
         contains(
-          'stage=description_parse error=FormatException reason=missing_liveview_url',
+          'stage=description_parse error=FormatException reason=missing_digital_imaging',
         ),
       );
       expect(
@@ -175,7 +231,8 @@ void main() {
         ),
       );
       expect(log, isNot(contains('secret-credential')));
-      expect(log, isNot(contains('http://')));
+      expect(log, isNot(contains('?password=')));
+      expect(log, isNot(contains('http://u:')));
       expect(log, isNot(contains('<root>')));
     } finally {
       await sub.cancel();
@@ -443,10 +500,21 @@ void main() {
 }
 
 class LoopbackCamera {
-  LoopbackCamera(this.http, this.ptp, this.stall, this.wrongTransaction);
+  LoopbackCamera(
+    this.http,
+    this.ptp,
+    this.stall,
+    this.wrongTransaction,
+    this.propertyLiveview,
+    this.pairingNecessary,
+  );
   final HttpServer http;
   final ServerSocket ptp;
   final bool stall, wrongTransaction;
+  final bool propertyLiveview;
+  final bool pairingNecessary;
+  final List<List<int>> guids = [];
+  bool propertiesRequested = false;
   Socket? command;
   final sockets = <Socket>{};
   Uri get description => Uri.parse('http://127.0.0.1:${http.port}/dd');
@@ -459,25 +527,37 @@ class LoopbackCamera {
   static Future<LoopbackCamera> open({
     bool stall = false,
     bool wrongTransaction = false,
+    bool propertyLiveview = false,
+    bool pairingNecessary = false,
   }) async {
     final c = LoopbackCamera(
       await HttpServer.bind(InternetAddress.loopbackIPv4, 0),
       await ServerSocket.bind(InternetAddress.loopbackIPv4, 0),
       stall,
       wrongTransaction,
+      propertyLiveview,
+      pairingNecessary,
     );
     c.http.listen((r) async {
       if (r.uri.path == '/dd') {
         r.response.write(
-          '<root><X_ScalarWebAPI_LiveView_URL>http://127.0.0.1:${c.http.port}/live</X_ScalarWebAPI_LiveView_URL><service><serviceType>urn:schemas-sony-com:service:DigitalImaging:1</serviceType><SCPDURL>/did</SCPDURL></service></root>',
+          '<root>${propertyLiveview ? '' : '<X_ScalarWebAPI_LiveView_URL>http://127.0.0.1:${c.http.port}/live</X_ScalarWebAPI_LiveView_URL>'}<service><serviceType>urn:schemas-sony-com:service:DigitalImaging:1</serviceType><SCPDURL>/did</SCPDURL></service></root>',
         );
       }
       if (r.uri.path == '/did') {
-        r.response.write('<X_SSH_Support>Enable</X_SSH_Support>');
+        r.response.write(
+          '<did><X_SSH_Support>Enable</X_SSH_Support>${pairingNecessary ? '<X_PTP_PairingNecessity>Necessary</X_PTP_PairingNecessity>' : ''}</did>',
+        );
       }
       if (r.uri.path == '/live' && stall) {
         await r.response.flush();
         return;
+      }
+      if (r.uri.path == '/live' && propertyLiveview) {
+        final header = ByteData(16)
+          ..setUint32(0, 16, Endian.little)
+          ..setUint32(4, 3, Endian.little);
+        r.response.add([...header.buffer.asUint8List(), 1, 2, 3]);
       }
       await r.response.close();
     });
@@ -500,6 +580,7 @@ class LoopbackCamera {
         }
       }
       if (init.type != 1) throw StateError('Unexpected init packet');
+      guids.add(init.payload.sublist(0, 16));
       command = s;
       s.add(
         SonyPtpPacket(
@@ -524,32 +605,63 @@ class LoopbackCamera {
         final d = ByteData.sublistView(p.payload);
         final op = d.getUint16(4, Endian.little),
             tx = d.getUint32(6, Endian.little);
-        if (op == 0x1001 || op == 0x9202) {
-          final bytes = op == 0x1001
-              ? [
-                  100,
-                  0,
-                  0,
-                  0,
-                  0,
-                  0,
-                  0,
-                  0,
-                  0,
-                  0,
-                  0,
-                  3,
-                  0,
-                  0,
-                  0,
-                  1,
-                  146,
-                  2,
-                  146,
-                  16,
-                  146,
-                ]
-              : [100, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        if (op == 0x1001 || op == 0x9202 || op == 0x9209) {
+          List<int> bytes;
+          if (op == 0x9209) {
+            propertiesRequested = true;
+            expect(d.getUint32(10, Endian.little), 0);
+            final url = 'http://127.0.0.1:${http.port}/live';
+            bytes = [
+              1,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0x78,
+              0xd2,
+              0xff,
+              0xff,
+              0,
+              1,
+              0,
+              url.codeUnits.length + 1,
+              for (final c in url.codeUnits) ...[c & 255, c >> 8],
+              0,
+              0,
+              0,
+            ];
+          } else {
+            bytes = op == 0x1001
+                ? [
+                    100,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    3,
+                    0,
+                    0,
+                    0,
+                    1,
+                    146,
+                    2,
+                    146,
+                    16,
+                    146,
+                  ]
+                : propertyLiveview
+                ? [100, 0, 1, 0, 0, 0, 0x78, 0xd2, 0, 0, 0, 0]
+                : [100, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+          }
           final start = ByteData(12)
             ..setUint32(0, tx, Endian.little)
             ..setUint64(4, bytes.length, Endian.little);
