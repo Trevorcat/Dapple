@@ -31,6 +31,21 @@ class PairingSecrets extends ChannelSonyCameraPlatform {
 }
 
 void main() {
+  test(
+    'saved-identity diagnostics never generate or replace a missing identity',
+    () async {
+      final secrets = PairingSecrets();
+      final store = SonyPtpIdentityStore(platform: secrets);
+      await expectLater(store.loadExisting(), throwsStateError);
+      expect(secrets.writes, 0);
+      final identity = Uint8List.fromList(
+        List.generate(16, (index) => index + 1),
+      );
+      secrets.stored = base64Encode(identity);
+      expect(await store.loadExisting(), identity);
+      expect(secrets.writes, 0);
+    },
+  );
   test('real sanitized alpha7RV DD and DID require the supported Wi-Fi pairing path', () {
     final ddXml = File('test/fixtures/sony/ilce7rm5_fw400_dd.xml')
         .readAsStringSync();

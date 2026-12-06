@@ -9,6 +9,109 @@ import 'package:dapple/services/sony/sony_liveview.dart';
 import 'package:dapple/services/local_ftp_backend.dart';
 
 void main() {
+  test(
+    'normal stop and property parse failure close an opened PTP session',
+    () async {
+      for (final malformed in [false, true]) {
+        final camera = await LoopbackCamera.open(
+          stall: !malformed,
+          propertyLiveview: malformed,
+        );
+        if (malformed) camera.propertiesOverride = [1];
+        final view = SonyLiveView(secureTransport: camera.route);
+        try {
+          if (malformed) {
+            await expectLater(
+              view.start(camera.description),
+              throwsFormatException,
+            );
+          } else {
+            await view.start(camera.description);
+            await view.stop();
+          }
+          expect(camera.operations.where((op) => op == 0x1003).length, 1);
+        } finally {
+          await view.dispose();
+          await camera.close();
+        }
+      }
+    },
+  );
+  test(
+    'close cancels an active read immediately without concurrent CloseSession',
+    () async {
+      final camera = await LoopbackCamera.open()
+        ..stalledOperation = 0x9999;
+      final session = SonyPtpSession();
+      try {
+        await session.connect('127.0.0.1', port: camera.ptp.port);
+        final pending = expectLater(
+          session.operation(0x9999, []),
+          throwsFormatException,
+        );
+        await Future<void>.delayed(Duration.zero);
+        await session.close().timeout(const Duration(seconds: 1));
+        await pending;
+        expect(camera.operations, isNot(contains(0x1003)));
+      } finally {
+        await session.close();
+        await camera.close();
+      }
+    },
+  );
+  test('graceful close is bounded and a closed session cannot reopen leaked sockets', () async {
+    final camera = await LoopbackCamera.open()
+      ..stalledOperation = 0x1003;
+    final session = SonyPtpSession();
+    try {
+      await session.connect('127.0.0.1', port: camera.ptp.port);
+      await session.close().timeout(const Duration(seconds: 2));
+      expect(camera.operations.where((op) => op == 0x1003).length, 1);
+      await expectLater(
+        session.connect('127.0.0.1', port: camera.ptp.port),
+        throwsStateError,
+      );
+      expect(camera.guids.length, 1);
+    } finally {
+      await session.close();
+      await camera.close();
+    }
+  });
+  test(
+    'an old start failure cannot close the replacement control session',
+    () async {
+      final camera = await LoopbackCamera.open(stall: true);
+      final firstRoute = Completer<SonyTransportRoute>();
+      final routeStarted = Completer<void>();
+      var calls = 0;
+      final view = SonyLiveView(
+        secureTransport: (host) {
+          if (calls++ == 0) {
+            routeStarted.complete();
+            return firstRoute.future;
+          }
+          return camera.route(host);
+        },
+      );
+      try {
+        final old = expectLater(
+          view.start(camera.description),
+          throwsStateError,
+        );
+        await routeStarted.future;
+        await view.stop();
+        await view.start(camera.description);
+        firstRoute.complete(await camera.route('127.0.0.1'));
+        await old;
+        expect(camera.operations, isNot(contains(0x1003)));
+        await view.stop();
+        expect(camera.operations.where((op) => op == 0x1003).length, 1);
+      } finally {
+        await view.dispose();
+        await camera.close();
+      }
+    },
+  );
   test('pairing-required connections reuse the securely stored initiator across view instances', () async {
     final previousHttpOverride = HttpOverrides.current;
     TestWidgetsFlutterBinding.ensureInitialized();
@@ -550,6 +653,9 @@ class LoopbackCamera {
   final bool pairingNecessary;
   final List<List<int>> guids = [];
   bool propertiesRequested = false;
+  List<int>? propertiesOverride;
+  int? stalledOperation;
+  final operations = <int>[];
   Socket? command;
   final sockets = <Socket>{};
   Uri get description => Uri.parse('http://127.0.0.1:${http.port}/dd');
@@ -640,6 +746,8 @@ class LoopbackCamera {
         final d = ByteData.sublistView(p.payload);
         final op = d.getUint16(4, Endian.little),
             tx = d.getUint32(6, Endian.little);
+        operations.add(op);
+        if (op == stalledOperation) continue;
         if (op == 0x1001 || op == 0x9202 || op == 0x9209) {
           List<int> bytes;
           if (op == 0x9209) {
@@ -668,6 +776,7 @@ class LoopbackCamera {
               0,
               0,
             ];
+            bytes = propertiesOverride ?? bytes;
           } else {
             bytes = op == 0x1001
                 ? [

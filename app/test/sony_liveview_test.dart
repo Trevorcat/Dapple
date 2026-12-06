@@ -6,6 +6,39 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:dapple/services/sony/sony_liveview.dart';
 
 void main() {
+  test('property failures expose only structural offset code type and form diagnostics', () {
+    final bytes = Uint8List.fromList([
+      1,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1,
+      0x50,
+      4,
+      0,
+      0,
+      1,
+      0,
+      0,
+      0,
+      0,
+      9,
+    ]);
+    try {
+      SonyPtpSession.propertyLiveViewUrl(bytes);
+      fail('Unknown form must fail');
+    } on FormatException catch (error) {
+      expect(error.toString(), contains('reason=unknown_form'));
+      expect(error.toString(), contains('offset=19'));
+      expect(error.toString(), contains('code=20481'));
+      expect(error.toString(), contains('type=4'));
+      expect(error.toString(), contains('form=9'));
+    }
+  });
   test('D278 property parsing bounds strings, skips control and enum records, and rejects disabled or duplicate URLs', () {
     const url = 'http://192.168.1.5:60152/announced-path';
     List<int> urlRecord({int enabled = 1}) => [
@@ -35,6 +68,17 @@ void main() {
     ]);
     final valid = dataset([urlRecord()]);
     expect(SonyPtpSession.propertyLiveViewUrl(valid), url);
+    expect(
+      SonyPtpSession.propertyLiveViewUrl(
+        dataset([
+          // A known shutter control can be present even if the supported
+          // control list is incomplete; its four reserved bytes are not values.
+          [0xc1, 0xd2, 2, 0, 0, 1, 0, 0, 0, 0, 0],
+          urlRecord(),
+        ]),
+      ),
+      url,
+    );
     for (var end = 0; end < valid.length; end++) {
       expect(
         () => SonyPtpSession.propertyLiveViewUrl(
@@ -46,11 +90,11 @@ void main() {
     expect(
       SonyPtpSession.propertyLiveViewUrl(
         dataset([
-          [0xc1, 0xd2, 2, 0, 0, 1, 0, 0, 0, 0, 0],
+          [0xfa, 0xd2, 2, 0, 0, 1, 0, 0, 0, 0, 0],
           [1, 0x50, 4, 0, 1, 1, 0, 0, 1, 0, 2, 1, 0, 1, 0, 1, 0, 1, 0],
           urlRecord(enabled: 2),
         ]),
-        controlCodes: {0xd2c1},
+        controlCodes: {0xd2fa},
       ),
       url,
     );
