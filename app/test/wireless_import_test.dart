@@ -50,6 +50,9 @@ void main() {
       app.changed();
       await t.pump();
       expect(find.text('本次已接收 3 张'), findsOneWidget);
+      expect(find.text('相机已连接，等待发送'), findsNothing);
+      app.simulateFtpEventForTest(FtpEvent('authenticated', peer: '192.168.43.2'));
+      await t.pump();
       expect(find.text('相机已连接，等待发送'), findsOneWidget);
       expect(t.takeException(), isNull);
       await t.pumpWidget(const SizedBox());

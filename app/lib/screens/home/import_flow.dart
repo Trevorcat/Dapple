@@ -34,7 +34,7 @@ bool get canPickFiles => Platform.isAndroid;
 /// (iOS today: one source, no tools) it goes straight to the album.
 Future<void> importMenu(BuildContext context, AppState app) async {
   final merge = app.engine.available, live = app.videoLayer;
-  final wireless = Platform.isAndroid || app.isDemo;
+  final wireless = Platform.isAndroid || Platform.isIOS || app.isDemo;
   if (!canPickFiles && !merge && !live && !wireless) return importAndEdit(context, app);
   final source = await showModalBottomSheet<String>(
     context: context,
