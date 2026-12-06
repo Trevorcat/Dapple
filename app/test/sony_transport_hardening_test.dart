@@ -166,80 +166,40 @@ void main() {
       await camera.close();
     }
   });
-  test('discovery identifies HTTP and XML failures without exposing location or contents', () async {
-    final http = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    final udp = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
-    final diagnostics = <String>[];
-    var requests = 0;
-    http.listen((request) async {
-      requests++;
-      if (request.uri.path == '/status') {
-        request.response.statusCode = 503;
-      } else if (request.uri.path == '/large') {
-        request.response.add(List.filled(1024 * 1024 + 1, 32));
-      } else {
-        request.response.write(
-          '<root><password>secret-credential</password></root>',
-        );
-      }
-      await request.response.close();
-    });
-    final sub = udp.listen((event) {
-      if (event != RawSocketEvent.read) return;
-      final packet = udp.receive();
-      if (packet == null) return;
-      for (final location in [
-        'http://203.0.113.2/dd?password=secret-credential',
-        'http://u:secret-credential@127.0.0.1:${http.port}/dd',
-        'http://127.0.0.1:${http.port}/status?password=secret-credential',
-        'http://127.0.0.1:${http.port}/xml?password=secret-credential',
-        'http://127.0.0.1:${http.port}/large?password=secret-credential',
-      ]) {
-        udp.send(
-          utf8.encode('HTTP/1.1 200 OK\r\nLOCATION: $location\r\n\r\n'),
-          packet.address,
-          packet.port,
-        );
-      }
-    });
-    try {
-      await expectLater(
-        SonyDiscovery(
-          port: udp.port,
-          // Three HTTP candidates include a 1 MiB body. Keep the negative
-          // discovery bounded without racing parallel compile/test load.
-          timeout: const Duration(seconds: 2),
-          onDiagnostic: diagnostics.add,
-          interfaces: () async => [],
-        ).find(cameraHost: '127.0.0.1'),
-        throwsA(isA<TimeoutException>()),
-      );
-      expect(requests, 3);
-      final log = diagnostics.join('\n');
-      expect(log, contains('stage=location result=rejected'));
-      expect(log, contains('stage=description_http status=503'));
-      expect(
-        log,
-        contains(
-          'stage=description_parse error=FormatException reason=missing_digital_imaging',
-        ),
-      );
-      expect(
-        log,
-        contains(
-          'stage=description_body error=FormatException reason=description_limit',
-        ),
-      );
-      expect(log, isNot(contains('secret-credential')));
-      expect(log, isNot(contains('?password=')));
-      expect(log, isNot(contains('http://u:')));
-      expect(log, isNot(contains('<root>')));
-    } finally {
-      await sub.cancel();
-      udp.close();
-      await http.close(force: true);
-    }
-  });
+  test(
+    'discovery reports HTTP 503 without disclosing its location',
+    () => checkDiscoveryFailure(
+      status: 503,
+      diagnostic: 'stage=description_http status=503',
+    ),
+  );
+  test(
+    'discovery reports invalid XML schema without disclosing its contents',
+    () => checkDiscoveryFailure(
+      diagnostic: 'stage=description_parse error=FormatException reason=missing_digital_imaging',
+    ),
+  );
+  test(
+    'discovery bounds the HTTP description body at 1 MiB',
+    () => checkDiscoveryFailure(
+      large: true,
+      diagnostic: 'stage=description_body error=FormatException reason=description_limit',
+    ),
+  );
+  test(
+    'discovery rejects a foreign LOCATION before opening HTTP',
+    () => checkDiscoveryFailure(
+      location: 'http://203.0.113.2/dd?password=secret-credential',
+      diagnostic: 'stage=location result=rejected',
+    ),
+  );
+  test(
+    'discovery rejects credentials in LOCATION before opening HTTP',
+    () => checkDiscoveryFailure(
+      location: 'http://u:secret-credential@127.0.0.1/dd',
+      diagnostic: 'stage=location result=rejected',
+    ),
+  );
   test(
     'trickled description bytes cannot reset the overall HTTP deadline',
     () async {
@@ -497,6 +457,81 @@ void main() {
       await root.delete(recursive: true);
     },
   );
+}
+
+/// Each negative probe has one LOCATION, independently acknowledged by HTTP.
+/// Re-announce until the fake camera sees that request: UDP delivery is not an
+/// assumption of the HTTP/XML/security tests, and URI dedup keeps one probe.
+Future<void> checkDiscoveryFailure({
+  required String diagnostic,
+  int status = 200,
+  bool large = false,
+  String? location,
+}) async {
+  final http = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+  final udp = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
+  final diagnostics = <String>[];
+  Timer? repeats;
+  var requests = 0;
+  http.listen((request) async {
+    requests++;
+    repeats?.cancel();
+    request.response.statusCode = status;
+    if (status == 200) {
+      if (large) {
+        request.response.add(List.filled(1024 * 1024 + 1, 32));
+      } else {
+        request.response.write(
+          '<root><password>secret-credential</password></root>',
+        );
+      }
+    }
+    await request.response.close();
+  });
+  final advertised =
+      location ??
+      'http://127.0.0.1:${http.port}/description?password=secret-credential';
+  final response = utf8.encode(
+    'HTTP/1.1 200 OK\r\nLOCATION: $advertised\r\n\r\n',
+  );
+  final sub = udp.listen((event) {
+    if (event != RawSocketEvent.read) return;
+    final packet = udp.receive();
+    if (packet == null) return;
+    void announce() {
+      udp.send(response, packet.address, packet.port);
+    }
+
+    announce();
+    repeats?.cancel();
+    repeats = Timer.periodic(
+      const Duration(milliseconds: 50),
+      (_) => announce(),
+    );
+  });
+  try {
+    await expectLater(
+      SonyDiscovery(
+        port: udp.port,
+        timeout: const Duration(seconds: 2),
+        onDiagnostic: diagnostics.add,
+        interfaces: () async => [],
+      ).find(cameraHost: '127.0.0.1'),
+      throwsA(isA<TimeoutException>()),
+    );
+    final log = diagnostics.join('\n');
+    expect(requests, location == null ? 1 : 0, reason: log);
+    expect(log, contains(diagnostic));
+    expect(log, isNot(contains('secret-credential')));
+    expect(log, isNot(contains('?password=')));
+    expect(log, isNot(contains('http://u:')));
+    expect(log, isNot(contains('<root>')));
+  } finally {
+    repeats?.cancel();
+    await sub.cancel();
+    udp.close();
+    await http.close(force: true);
+  }
 }
 
 class LoopbackCamera {
