@@ -857,6 +857,7 @@ class SonyFrameStream {
       final request = await _client!.getUrl(url).timeout(timeout);
       request.followRedirects = false;
       final response = await request.close().timeout(timeout);
+      debugPrint('SonyLiveView stage=liveview_http status=${response.statusCode}');
       if (response.statusCode != 200) {
         throw HttpException('Live-view HTTP ${response.statusCode}');
       }

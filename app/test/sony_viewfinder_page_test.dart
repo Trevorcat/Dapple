@@ -27,6 +27,28 @@ class FakeView extends SonyLiveView {
 
 void main() {
   testWidgets(
+    'viewfinder reuses the existing camera network by default without switching phone Wi-Fi',
+    (tester) async {
+      final requestedModes = <bool>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SonyViewfinderPage(
+            viewFactory: FakeView.new,
+            openNetwork: (direct, cancelled) async {
+              requestedModes.add(direct);
+              throw SonyPreparationFailure('test completed');
+            },
+          ),
+        ),
+      );
+      await tester.tap(find.text('开始取景'));
+      await tester.pump();
+      expect(requestedModes, [false]);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+    },
+  );
+  testWidgets(
     'network addresses are resolved after preparation instead of captured before restore',
     (tester) async {
       final preparing = Completer<void>();

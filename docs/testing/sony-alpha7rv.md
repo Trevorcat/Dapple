@@ -18,7 +18,7 @@
 
 ## 无线实时取景
 
-1. 首页点击实时取景，默认“相机直连 Wi-Fi”：暂停 FTP 接收并关闭手机本地热点，经 BLE 启动相机热点后接受系统加入确认。停止取景只释放该连接，不自动恢复 FTP；需要收图时从连接设置恢复。也可选择“使用已配置的共同 Wi-Fi”，该路径只验证实际网络并开启 CCA3 手机控制，不下发 AP/FTP。相机地址优先用实际网关/已认证 peer，随后 SSDP；受限平台可输入实际相机地址，不猜取景 URL。
+1. 首页点击实时取景，默认“使用现有网络（推荐）”：复用手机热点或当前共同 Wi-Fi，不切换手机网络，不要求用户手动连接相机热点。以下仅适用于主动选择备用“相机热点直连”的情况：暂停 FTP 接收并关闭手机本地热点，经 BLE 启动相机热点后接受系统加入确认。停止取景只释放该连接，不自动恢复 FTP；需要收图时从连接设置恢复。也可选择“使用已配置的共同 Wi-Fi”，该路径只验证实际网络并开启 CCA3 手机控制，不下发 AP/FTP。相机地址优先用实际网关/已认证 peer，随后 SSDP；受限平台可输入实际相机地址，不猜取景 URL。
 2. 检查真实 DD/DID 能力与控制会话响应。若需要 SSH，必须成功读取 BLE CC17 并验证其 SHA256 指纹，不能跳过验证。
 3. 等待实际首帧再判断成功；记录首帧时间、图像尺寸、连续帧率、横竖屏、至少五分钟的稳定性。代码未承诺特定帧率/分辨率。
 4. 拔掉网络/关闭相机/切后台后恢复：必须及时显示中断并关闭会话，而不是一直保留“实时画面”。快速停止后重开和返回页面不得被旧异步任务关闭新会话。
@@ -33,7 +33,7 @@
 原版 `CameraConnector.connectPtpIp` 区分 `VIA_AP` 和 `CAMERA_AP`，不能把两条链混用。
 
 - `VIA_AP`：先确认共同接入点，再经 `ApBridgeHelper.setSmartPhoneControlSetting` 临时允许手机控制、`getUuidForWifiRemote` 获取相机标识，随后获取需要的 SSH 信息、M-SEARCH、PTP/IP 控制及 HTTP 取景。Dapple 目前实现的是这条路径；手机自身创建热点只是提供共同接入点的一种方式。
-- `CAMERA_AP`：由相机提供无线接入点，手机加入相机网络。原版 Android `WifiConnection.connect` 使用公开 `WifiNetworkSpecifier`、`NetworkRequest` 和 `ConnectivityManager.requestNetwork`；当前 Dapple 没有接完整这条原生 Wi-Fi 加入流程。已作为默认取景路径接入（BLE 启动、系统加入、网络租约与取消清理），尚待实际相机连接和取景首帧验证。它是独立取景连接选择，不是失败后静默切换网络。
+- `CAMERA_AP`：由相机提供无线接入点，手机加入相机网络。原版 Android `WifiConnection.connect` 使用公开 `WifiNetworkSpecifier`、`NetworkRequest` 和 `ConnectivityManager.requestNetwork`；当前 Dapple 没有接完整这条原生 Wi-Fi 加入流程。已作为用户主动选择的备用取景路径接入（BLE 启动、系统加入、网络租约与取消清理），尚待实际相机连接和取景首帧验证。它是独立取景连接选择，不是失败后静默切换网络。
 - 原版 `DevicePropertyGetter` 读取 `SDIO_GetAllExtDevicePropInfo`，`DevicePropInfoDataset.valueOf` 解析属性和控制描述；`PtpIpCamera` 在 LiveViewUrl 属性启用时读取其当前字符串，交给 HTTP 取景下载器。Dapple 的 D278 属性解析必须与这些结构逐项核对，不能用猜测 URL 替代。
 
 原版证据在忽略的 Creators App 3.6.2 反编译目录中，代码类与方法名用于本地复核。设备热点不兼容的实测只针对当前 OPPO 系统版本，不代表所有 Android 设备均忽略公开 API。
@@ -53,3 +53,5 @@
 REA、下载的两个 Sony App、反编译与原始证据位于主工作区 tools/creators-app/，保持 ignore；这里只保存自有实现的验收说明。
 
 Android 构建需要安装 SDK platforms;android-36.1（仅提升 compileSdk，targetSdk 沿用原配置）。默认相机直连使用 API 29 起的公开 Wi-Fi 请求接口，不要求手机支持固定本地热点。
+
+2026-12-06 后续实测：备用 CAMERA_AP 已经通过 BLE 启动热点、系统加入、实际网关取得；首次 SSDP 超时，第二次发现 dd.xml，HTTP 200（1349 字节），PTP/IP InitAck 与控制握手成功，随后 HTTP 取景请求抛出 HttpException 并关闭会话。没有收到或显示真实帧，不能判定取景成功。用户明确要求复用相机已连接的手机热点，因此已停止此路径测试，默认改回复用现有网络；连接切换不能作为取景问题的替代解决方案。

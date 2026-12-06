@@ -37,4 +37,4 @@ Physical acceptance is still open: fresh-phone pairing, authenticated photo uplo
 - [x] Complete shared BLE CAMERA_AP launch/read/cancel and page/state integration, including FTP mutual exclusion and actionable safe errors.
 - [ ] Add matching iOS temporary Wi-Fi join and entitlements; verify compile/tests on Mac when available (host remains unresolved; user permitted deferral).
 - [x] Run updated focused regressions/analyze/native checks and build Android package without requiring camera standby: 240 Dart tests, 126 Android native tests, 21 analyze targets; default GPU/AI APK and signature verification passed.
-- [ ] Conduct one bounded physical session after owner is ready: join camera AP, capture actual property failure if any, decode the real first frame, then stop/reopen. No live-view acceptance without a decoded frame.
+- [ ] Conduct one bounded physical session after owner is ready: reuse the existing phone hotspot/shared network without switching phone Wi-Fi, capture the exact live-view HTTP failure if any, decode the real first frame, then stop/reopen. No live-view acceptance without a decoded frame.

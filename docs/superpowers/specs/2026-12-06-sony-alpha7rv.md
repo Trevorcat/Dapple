@@ -22,7 +22,7 @@
 
 对焦包围补充：从真实Sony ARW序列长度、ordinal、ReleaseMode2及焦点位置变化识别同一组，允许实样中AutoISO带来的曝光变化并保留实际EV；不把所有Sony连拍都归为对焦包围。导入增量统一拍摄时间基准，并显示实际接收数/相机预计数、提供景深合成入口。检测版本4重扫旧缓存，保留手动取消归组记录。
 
-实机反馈后的取景路径修正：默认使用 CAMERA_AP，由 BLE CC08 启动相机热点，订阅/读取 CC09 等待就绪，读取 CC06/CC07 与可选 CC0C，再由 Android WifiNetworkSpecifier / iOS NEHotspotConfiguration 加入；不下发 AP/FTP，不使用 VIA_AP 的 CCA3。取景页保留“使用当前共同 Wi-Fi”选项。直连前暂停 FTP 接收和自动恢复、释放手机热点，页面明确说明接收暂停；停止直连只释放该会话拥有的网络，不自动重新开启 FTP。用户要收图时从连接设置恢复。所有网络回调、取消和释放按 leaseId 归属，旧回调不能解绑新会话；pending 系统请求也须可取消，不允许离页后自动加入。
+实机反馈后的取景路径修正：默认复用相机已连接的手机热点或共同 Wi-Fi，保持手机现有上网连接，不要求用户手动加入相机 Wi-Fi。仅在用户明确选择备用 CAMERA_AP 路径时，由 BLE CC08 启动相机热点，订阅/读取 CC09 等待就绪，读取 CC06/CC07 与可选 CC0C，再由 Android WifiNetworkSpecifier / iOS NEHotspotConfiguration 加入；不下发 AP/FTP，不使用 VIA_AP 的 CCA3。取景页默认选择“使用现有网络（推荐）”；相机热点直连仅作为明确选择的备用项，不自动切换。直连前暂停 FTP 接收和自动恢复、释放手机热点，页面明确说明接收暂停；停止直连只释放该会话拥有的网络，不自动重新开启 FTP。用户要收图时从连接设置恢复。所有网络回调、取消和释放按 leaseId 归属，旧回调不能解绑新会话；pending 系统请求也须可取消，不允许离页后自动加入。
 
 原生网络契约：joinCameraWifi{ssid,password,bssid?} → {ip,iface,cameraHost?,leaseId}；releaseCameraWifi{leaseId?}。cameraHost 只从真实网关获取，不猜固定地址；networkLost{leaseId,reason} 使页面关闭 PTP/取景。SSID/密码仅在内存传递，不写入取景档案或日志。Android 通过绑定进程路由支持后续 Dart sockets，结束恢复之前绑定；iOS 使用 joinOnce 并验证当前 SSID，移除由本次请求拥有的临时配置，不删除已存在的用户配置。iOS Hotspot Configuration/Wi-Fi Info capability 与签名需在可用 Mac 上编译验证。
 

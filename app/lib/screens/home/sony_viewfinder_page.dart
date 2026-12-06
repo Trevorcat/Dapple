@@ -73,10 +73,10 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
   _Attempt? _attempt;
   Uint8List? _frame;
   bool _running = false;
-  String _status = '打开相机的智能手机连接功能，并让相机与手机连接同一网络。';
+  String _status = '相机已连接手机热点或同一 Wi-Fi 时，可直接开始取景。';
   int _generation = 0;
   bool _hostEdited = false;
-  bool _direct = true;
+  bool _direct = false;
 
   Future<void> _start({bool diagnostic = false}) async {
     final generation = ++_generation;
@@ -326,23 +326,23 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
                           value: _direct,
                           items: const [
                             DropdownMenuItem(
-                              value: true,
-                              child: Text('相机直连 Wi-Fi'),
+                              value: false,
+                              child: Text('使用现有网络（推荐）'),
                             ),
                             DropdownMenuItem(
-                              value: false,
-                              child: Text('使用已配置的共同 Wi-Fi'),
+                              value: true,
+                              child: Text('相机热点直连（备用）'),
                             ),
                           ],
                           onChanged: _running
                               ? null
                               : (value) =>
-                                    setState(() => _direct = value ?? true),
+                                    setState(() => _direct = value ?? false),
                         ),
                         Text(
                           _direct
                               ? '相机直连会暂停照片接收。结束取景后，请到连接设置恢复收图。'
-                              : '沿用连接设置中的共同网络；请先确认相机与手机使用同一网络。',
+                              : '复用相机已连接的手机热点或 Wi-Fi，不切换手机网络。',
                         ),
                       ],
                       Text(_status),
