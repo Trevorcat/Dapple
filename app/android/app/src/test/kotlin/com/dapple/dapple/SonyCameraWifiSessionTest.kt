@@ -122,4 +122,30 @@ class SonyCameraWifiSessionTest {
             assertEquals(1, backend.cancelled)
         }
     }
+
+    @Test fun changedSourceIpOrInterfaceInvalidatesTheLeaseExactlyOnce() {
+        for (changed in listOf(info.copy(ip = "192.168.122.3"), info.copy(iface = "wlan3"))) {
+            val backend = Backend(); val events = mutableListOf<Pair<String, String>>()
+            val session = SonyCameraWifiSession(backend) { id, reason -> events.add(id to reason) }
+            session.join("one", target) {}
+            val callback = backend.callbacks.single()
+            callback.available("camera"); callback.properties("camera", info)
+            callback.properties("camera", changed)
+            callback.properties("camera", changed); callback.lost("camera")
+            assertEquals(listOf("one" to "address_changed"), events)
+            assertEquals("original", backend.binding)
+            assertFalse(session.active)
+        }
+    }
+
+    @Test fun gatewayMayArriveAfterTheSourceAddressWithoutInvalidatingTheLease() {
+        val backend = Backend(); val events = mutableListOf<String>()
+        val session = SonyCameraWifiSession(backend) { _, reason -> events.add(reason) }
+        session.join("one", target) {}
+        val callback = backend.callbacks.single()
+        callback.available("camera"); callback.properties("camera", info.copy(cameraHost = null))
+        callback.properties("camera", info)
+        assertTrue(events.isEmpty()); assertTrue(session.active)
+        session.release()
+    }
 }

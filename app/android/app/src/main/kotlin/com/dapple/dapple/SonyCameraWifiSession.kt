@@ -53,6 +53,12 @@ internal class SonyCameraWifiSession<N>(
             }
             override fun properties(network: N, value: SonyWifiInfo) {
                 if (!current() || network != ownedNetwork) return
+                val previous = info
+                if (previous != null && (previous.ip != value.ip || previous.iface != value.iface)) {
+                    end("address_changed")
+                    onLost(id, "address_changed")
+                    return
+                }
                 info = value
                 val callback = pending; pending = null
                 callback?.invoke(SonyWifiOutcome(id, value))
