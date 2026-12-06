@@ -54,3 +54,21 @@ and active camera. At install time the previous camera IP did not respond to a
 bounded probe; no success is inferred from old photographs or BLE connection.
 The OPPO automatic fixed-hotspot limitation and uncompiled iOS build remain
 unchanged limitations.
+
+### Physical check after camera wake (2026-12-06)
+
+The phone's system hotspot had timed out while unused; it was re-enabled from
+Android settings. The camera rejoined at 10.209.62.15 and the phone retained
+192.168.50.139 upstream Internet (external ping succeeded). Current-route
+identity discovery and BLE FTP configuration commit succeeded; receive
+preference remained true and the native receiver listened on 2121. The integrated
+viewfinder displayed a decoded, identifiable live camera scene, with PTP
+handshake/property URL/HTTP 200 confirmed. Stop closed PTP with 0x1003 accepted
+and left the receiver listening.
+
+The user took one fresh test photograph during live view. No new inbox file or
+FTP session was observed, including after stopping live view. Therefore FTP
+reception and FTP/live-view coexistence are NOT marked verified. The camera's
+FTP master switch and any camera-side error were requested next. Original-app
+source does not establish that CCA3 ON disables FTP or that OFF restores it;
+no speculative OFF command or function-mode change was sent.
