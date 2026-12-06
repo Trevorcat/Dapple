@@ -5,6 +5,38 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:dapple/services/sony/sony_protocol.dart';
 
 void main() {
+  test(
+    'AP parameter bit four is not the registered-limit connection ordinal',
+    () {
+      expect(
+        () =>
+            SonyProtocol.apResult(Uint8List.fromList([7, 0, 0, 2, 0, 0, 0, 4])),
+        throwsA(
+          isA<SonyApConfigurationFailure>().having(
+            (error) => error.userMessage,
+            'safe message',
+            isNot(contains('接入点已满')),
+          ),
+        ),
+      );
+    },
+  );
+  test(
+    'AP connection reason ordinal four is the registered access-point limit',
+    () {
+      expect(
+        () =>
+            SonyProtocol.apResult(Uint8List.fromList([7, 0, 0, 3, 0, 0, 0, 4])),
+        throwsA(
+          isA<StateError>().having(
+            (error) => error.toString(),
+            'safe message',
+            contains('接入点已满'),
+          ),
+        ),
+      );
+    },
+  );
   Uint8List slotBytes(String text) =>
       Uint8List.fromList([0, 0, 0, ...utf8.encode(text)]);
   test('CC40 trailing NUL row is not a tenth FTP slot', () {

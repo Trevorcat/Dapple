@@ -1,7 +1,86 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+class SonyApConfigurationFailure extends StateError {
+  SonyApConfigurationFailure(this.result, this.reason)
+    : userMessage = _message(result, reason),
+      super(_message(result, reason));
+  final int result, reason;
+  final String userMessage;
+  static String _message(int result, int reason) {
+    if (result == 3) {
+      return switch (reason) {
+        4 => '相机已登记的 Wi-Fi 接入点已满。请在相机接入点设置中删除不用的旧热点，再使用已保存的 Dapple 热点配置。',
+        2 => '相机找不到指定热点。请确认手机热点已开启。',
+        3 || 5 => '相机未能连接热点。请确认手机热点可用。',
+        6 || 7 || 8 || 10 => '相机热点认证失败。请检查已保存热点的密码和安全设置。',
+        _ => '相机未接受 Wi-Fi 连接设置。请检查相机的接入点设置。',
+      };
+    }
+    return '相机未能保存 Wi-Fi 设置。请检查相机的接入点设置。';
+  }
+}
+
+class SonyCameraWifiStatus {
+  const SonyCameraWifiStatus(this.state, this.error);
+
+  /// CC09 wire values: 0 off, 1 launching, 2 launched, 3 terminating.
+  final int state, error;
+}
+
 class SonyProtocol {
+  /// CC09 contains length-prefixed typed records, not a single Wi-Fi result.
+  static SonyCameraWifiStatus? cameraWifiStatus(Uint8List bytes) {
+    SonyCameraWifiStatus? wifi;
+    for (var offset = 0; offset < bytes.length;) {
+      final length = bytes[offset] + 1;
+      if (length < 3 || offset + length > bytes.length) {
+        throw const FormatException('Truncated camera status');
+      }
+      final type = (bytes[offset + 1] << 8) | bytes[offset + 2];
+      if (type == 1) {
+        if (length != 5 || bytes[offset + 3] > 3 || bytes[offset + 4] > 5) {
+          throw const FormatException('Invalid camera Wi-Fi status');
+        }
+        final next = SonyCameraWifiStatus(bytes[offset + 3], bytes[offset + 4]);
+        if (wifi != null &&
+            (wifi.state != next.state || wifi.error != next.error)) {
+          throw const FormatException('Ambiguous camera Wi-Fi status');
+        }
+        wifi = next;
+      }
+      offset += length;
+    }
+    return wifi;
+  }
+
+  /// CC06/07 use the three-byte typed-field header; CC0C has no header.
+  /// Errors deliberately exclude the source bytes, which contain credentials.
+  static String cameraWifiCredential(Uint8List bytes) {
+    // The original only strips these three bytes; their length semantics are
+    // not established for CC06/07, so do not infer them from CC09 records.
+    if (bytes.length <= 3) {
+      throw const FormatException('Truncated camera Wi-Fi credential');
+    }
+    final payload = bytes.sublist(3);
+    if (payload.any((b) => b < 32 || b > 126)) {
+      throw const FormatException('Invalid camera Wi-Fi credential');
+    }
+    return ascii.decode(payload);
+  }
+
+  static String? cameraWifiBssid(Uint8List bytes) {
+    if (bytes.isEmpty) return null;
+    if (bytes.any((b) => b > 127)) {
+      throw const FormatException('Invalid camera Wi-Fi BSSID');
+    }
+    final value = ascii.decode(bytes);
+    if (!RegExp(r'^(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$').hasMatch(value)) {
+      throw const FormatException('Invalid camera Wi-Fi BSSID');
+    }
+    return value;
+  }
+
   static String uuid(String short) =>
       '0000${short.toLowerCase()}-0000-1000-8000-00805f9b34fb';
   static Uint8List field(List<int> payload) {
@@ -58,8 +137,9 @@ class SonyProtocol {
       throw const FormatException('Invalid AP result');
     }
     if (b[3] != 0) {
-      throw StateError(
-        'Camera rejected Wi-Fi configuration (result ${b[3]}, reason ${ByteData.sublistView(b).getUint32(4)})',
+      throw SonyApConfigurationFailure(
+        b[3],
+        ByteData.sublistView(b).getUint32(4),
       );
     }
   }
