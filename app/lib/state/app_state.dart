@@ -2575,6 +2575,13 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> setFtpEnabled(bool on, {bool persist = true}) async {
+    if (on && sonyOrNull?.cameraWifiInUse == true) {
+      settings.ftpEnabled = false;
+      ftpError = '相机直连正在使用 Wi-Fi，请先停止取景，再恢复照片接收。';
+      showToast(ftpError!);
+      notifyListeners();
+      return;
+    }
     if (persist) await updateSettings((s) => s.ftpEnabled = on);
     if (isDemo) {
       ftpRunning = on;

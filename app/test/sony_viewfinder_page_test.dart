@@ -3,6 +3,8 @@ import 'dart:typed_data';
 
 import 'package:dapple/screens/home/sony_viewfinder_page.dart';
 import 'package:dapple/services/sony/sony_liveview.dart';
+import 'package:dapple/platform/sony_camera.dart';
+import 'package:dapple/state/sony_connection.dart' show SonyPreparationFailure;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -24,6 +26,101 @@ class FakeView extends SonyLiveView {
 }
 
 void main() {
+  testWidgets(
+    'network addresses are resolved after preparation instead of captured before restore',
+    (tester) async {
+      final preparing = Completer<void>();
+      var source = '192.168.0.2', camera = '192.168.0.5';
+      final resolvedSources = <String>[], discoveredHosts = <String?>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SonyViewfinderPage(
+            initialHost: camera,
+            sourceAddress: source,
+            sourceAddressProvider: () {
+              resolvedSources.add(source);
+              return source;
+            },
+            cameraHostProvider: () => camera,
+            prepareRemote: () => preparing.future,
+            viewFactory: FakeView.new,
+            findDescription: (host) async {
+              discoveredHosts.add(host);
+              return Uri.parse('http://192.168.1.5/dd.xml');
+            },
+          ),
+        ),
+      );
+      await tester.tap(find.text('开始取景'));
+      await tester.pump();
+      expect(resolvedSources, isEmpty);
+      source = '192.168.1.2';
+      camera = '';
+      preparing.complete();
+      await tester.pump();
+      await tester.pump();
+      expect(resolvedSources, ['192.168.1.2']);
+      expect(discoveredHosts, [null]);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+    },
+  );
+  testWidgets(
+    'preparation failure has no bypass and never discloses arbitrary payloads',
+    (tester) async {
+      var prepares = 0, discoveries = 0;
+      final view = FakeView();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SonyViewfinderPage(
+            platform: const ChannelSonyCameraPlatform(),
+            viewFactory: () => view,
+            prepareRemote: () async {
+              prepares++;
+              throw StateError('password=secret-credential');
+            },
+            findDescription: (_) async {
+              discoveries++;
+              return Uri.parse('http://192.168.1.5/dd.xml');
+            },
+          ),
+        ),
+      );
+      expect(
+        find.byKey(const ValueKey('sony-saved-identity-diagnostic')),
+        findsNothing,
+      );
+      await tester.tap(find.text('开始取景'));
+      await tester.pumpAndSettle();
+      expect(prepares, 1);
+      expect(discoveries, 0);
+      expect(view.starts, 0);
+      expect(find.textContaining('secret-credential'), findsNothing);
+      expect(find.textContaining('请检查手机热点'), findsWidgets);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+    },
+  );
+  testWidgets(
+    'viewfinder preserves a safe actionable access-point-limit message',
+    (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SonyViewfinderPage(
+            viewFactory: FakeView.new,
+            prepareRemote: () async =>
+                throw SonyPreparationFailure('相机已登记的 Wi-Fi 接入点已满，请删除不用的旧热点。'),
+          ),
+        ),
+      );
+      await tester.tap(find.text('开始取景'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('接入点已满'), findsWidgets);
+      expect(find.textContaining('请开启相机和蓝牙'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+    },
+  );
   testWidgets(
     'stop and restart during remote preparation cannot start a stale attempt',
     (tester) async {

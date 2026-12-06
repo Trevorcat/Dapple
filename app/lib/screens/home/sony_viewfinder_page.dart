@@ -7,23 +7,35 @@ import 'package:flutter/material.dart';
 import '../../platform/sony_camera.dart';
 import '../../services/sony/sony_liveview.dart';
 import '../../services/sony/sony_ssh.dart';
+import '../../state/sony_connection.dart'
+    show SonyPreparationFailure, SonyViewfinderNetworkSession;
 
 class SonyViewfinderPage extends StatefulWidget {
   const SonyViewfinderPage({
     super.key,
     this.initialHost = '',
     this.sourceAddress,
+    this.sourceAddressProvider,
+    this.cameraHostProvider,
     this.platform,
     this.viewFactory,
     this.findDescription,
     this.prepareRemote,
+    this.openNetwork,
   });
   final String initialHost;
   final String? sourceAddress;
+  final String? Function()? sourceAddressProvider;
+  final String? Function()? cameraHostProvider;
   final SonyGatt? platform;
   final SonyLiveView Function()? viewFactory;
   final Future<Uri> Function(String? host)? findDescription;
   final Future<void> Function()? prepareRemote;
+  final Future<SonyViewfinderNetworkSession> Function(
+    bool direct,
+    Future<void> cancelled,
+  )?
+  openNetwork;
   @override
   State<SonyViewfinderPage> createState() => _SonyViewfinderPageState();
 }
@@ -33,15 +45,25 @@ class _Attempt {
   final SonyLiveView view;
   final Completer<void> cancelled;
   StreamSubscription<Uint8List>? subscription;
+  SonyViewfinderNetworkSession? network;
+  StreamSubscription<void>? networkLost;
   Future<void>? _closing;
   Future<void> close() => _closing ??= _close();
   Future<void> _close() async {
     if (!cancelled.isCompleted) cancelled.complete();
     await subscription?.cancel();
+    await networkLost?.cancel();
     try {
       await view.dispose();
     } catch (_) {
       /* transport teardown is best effort */
+    }
+    try {
+      await network?.close();
+    } catch (error) {
+      debugPrint(
+        'SonyLiveView stage=network_release error=${error.runtimeType}',
+      );
     }
   }
 }
@@ -53,8 +75,10 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
   bool _running = false;
   String _status = '打开相机的智能手机连接功能，并让相机与手机连接同一网络。';
   int _generation = 0;
+  bool _hostEdited = false;
+  bool _direct = true;
 
-  Future<void> _start() async {
+  Future<void> _start({bool diagnostic = false}) async {
     final generation = ++_generation;
     final old = _attempt;
     _attempt = null;
@@ -65,6 +89,7 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
         widget.viewFactory?.call() ??
         SonyLiveView(
           timeout: const Duration(seconds: 30),
+          requireSavedIdentity: diagnostic,
           onPairingRequired: () {
             if (mounted && generation == _generation) {
               setState(() => _status = '正在进行无线配对，如相机提示请确认 Dapple 的连接请求');
@@ -108,9 +133,49 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
       _frame = null;
       _status = '正在查找相机并建立取景连接…';
     });
-    var stage = widget.prepareRemote == null ? 'discovery' : 'prepare_remote';
+    var stage = widget.prepareRemote == null || diagnostic
+        ? 'discovery'
+        : 'prepare_remote';
     try {
-      if (widget.prepareRemote != null) {
+      if (diagnostic) {
+        debugPrint(
+          'SonyLiveView stage=saved_identity_diagnostic result=started',
+        );
+      }
+      if (widget.openNetwork != null) {
+        stage = 'prepare_remote';
+        setState(
+          () =>
+              _status = _direct ? '正在连接相机 Wi-Fi，照片接收将暂停…' : '正在准备共同 Wi-Fi 连接…',
+        );
+        final opening = widget.openNetwork!(_direct, cancelled.future).then((
+          network,
+        ) async {
+          if (!mounted || generation != _generation || cancelled.isCompleted) {
+            await network.close();
+            throw StateError('Viewfinder connection cancelled');
+          }
+          return network;
+        });
+        final network = await Future.any<SonyViewfinderNetworkSession>([
+          opening,
+          cancelled.future.then<SonyViewfinderNetworkSession>(
+            (_) => throw StateError('Viewfinder connection cancelled'),
+          ),
+        ]);
+        attempt.network = network;
+        attempt.networkLost = network.networkLost.listen((_) {
+          if (mounted && identical(_attempt, attempt)) {
+            setState(() {
+              _running = false;
+              _frame = null;
+              _status = '相机 Wi-Fi 已断开，请重新连接。';
+            });
+            unawaited(attempt.close());
+          }
+        });
+        stage = 'discovery';
+      } else if (widget.prepareRemote != null && !diagnostic) {
         setState(() => _status = '正在准备相机手机遥控…');
         await Future.any<void>([
           widget.prepareRemote!(),
@@ -125,20 +190,36 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
         stage = 'discovery';
         setState(() => _status = '正在查找相机并建立取景连接…');
       }
-      final host = _host.text.trim();
+      final host =
+          (!_hostEdited && widget.cameraHostProvider != null
+                  ? widget.cameraHostProvider!() ?? ''
+                  : _host.text)
+              .trim();
+      final currentHost = !_hostEdited && attempt.network != null
+          ? attempt.network!.cameraHost ?? ''
+          : host;
+      if (!_hostEdited && _host.text != currentHost) _host.text = currentHost;
+      final sourceAddress = attempt.network != null
+          ? attempt.network!.sourceAddress
+          : widget.sourceAddressProvider != null
+          ? widget.sourceAddressProvider!()
+          : widget.sourceAddress;
       Uri description;
-      if (host.contains('://')) {
-        description = Uri.parse(host);
+      if (currentHost.contains('://')) {
+        description = Uri.parse(currentHost);
       } else {
-        if (host.isNotEmpty &&
-            InternetAddress.tryParse(host)?.type != InternetAddressType.IPv4) {
+        if (currentHost.isNotEmpty &&
+            InternetAddress.tryParse(currentHost)?.type !=
+                InternetAddressType.IPv4) {
           throw const FormatException('请输入相机 IPv4 地址');
         }
         description =
-            await (widget.findDescription?.call(host.isEmpty ? null : host) ??
+            await (widget.findDescription?.call(
+                  currentHost.isEmpty ? null : currentHost,
+                ) ??
                 SonyDiscovery().find(
-                  cameraHost: host.isEmpty ? null : host,
-                  sourceAddress: widget.sourceAddress,
+                  cameraHost: currentHost.isEmpty ? null : currentHost,
+                  sourceAddress: sourceAddress,
                 ));
       }
       if (!mounted || generation != _generation) {
@@ -154,17 +235,19 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
       if (_frame == null) setState(() => _status = '控制会话已建立，等待首帧…');
     } catch (error) {
       debugPrint('SonyLiveView stage=$stage error=${error.runtimeType}');
-      await attempt.close();
       if (mounted && generation == _generation) {
         setState(() {
           _running = false;
           _status = stage == 'prepare_remote'
-              ? '未能准备手机遥控。请开启相机和蓝牙后重试。'
+              ? error is SonyPreparationFailure
+                    ? error.userMessage
+                    : '相机连接准备失败。请检查手机热点与相机连接状态。'
               : stage == 'discovery'
               ? '未能发现相机。请确认连接模式，或输入相机设备描述地址重试。'
               : '未能建立取景会话。请检查相机连接模式后重试。';
         });
       }
+      await attempt.close();
     }
   }
 
@@ -236,9 +319,36 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
+                      if (widget.openNetwork != null) ...[
+                        DropdownButton<bool>(
+                          key: const ValueKey('sony-viewfinder-network'),
+                          isExpanded: true,
+                          value: _direct,
+                          items: const [
+                            DropdownMenuItem(
+                              value: true,
+                              child: Text('相机直连 Wi-Fi'),
+                            ),
+                            DropdownMenuItem(
+                              value: false,
+                              child: Text('使用已配置的共同 Wi-Fi'),
+                            ),
+                          ],
+                          onChanged: _running
+                              ? null
+                              : (value) =>
+                                    setState(() => _direct = value ?? true),
+                        ),
+                        Text(
+                          _direct
+                              ? '相机直连会暂停照片接收。结束取景后，请到连接设置恢复收图。'
+                              : '沿用连接设置中的共同网络；请先确认相机与手机使用同一网络。',
+                        ),
+                      ],
                       Text(_status),
                       TextField(
                         controller: _host,
+                        onChanged: (_) => _hostEdited = true,
                         enabled: !_running,
                         keyboardType: TextInputType.url,
                         autocorrect: false,

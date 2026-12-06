@@ -5,11 +5,17 @@ import 'package:dapple/state/sony_connection.dart';
 import 'package:dapple/services/ftp_ingest.dart';
 import 'package:dapple/services/sony/sony_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter/services.dart';
 
 class MemorySonyPlatform extends ChannelSonyCameraPlatform {
   String? saved;
   int scans = 0, releases = 0, disconnects = 0;
   Completer<Map<String, dynamic>>? hotspot;
+  int hotspotCreates = 0;
+  Object? hotspotError;
+  List<Map<dynamic, dynamic>> addresses = [
+    {'iface': 'wlan2', 'ip': '192.168.1.2', 'hotspot': true},
+  ];
   final source = StreamController<Map<dynamic, dynamic>>.broadcast();
   @override
   Stream<Map<dynamic, dynamic>> get events => source.stream;
@@ -37,7 +43,14 @@ class MemorySonyPlatform extends ChannelSonyCameraPlatform {
   }
 
   @override
-  Future<Map<String, dynamic>> createHotspot() => hotspot!.future;
+  Future<Map<String, dynamic>> createHotspot() {
+    hotspotCreates++;
+    if (hotspotError != null) return Future.error(hotspotError!);
+    return hotspot!.future;
+  }
+
+  @override
+  Future<List<Map<dynamic, dynamic>>> networkAddresses() async => addresses;
 }
 
 class PairedCamera extends SonyController {
@@ -48,6 +61,8 @@ class PairedCamera extends SonyController {
   int connects = 0, remotePreparations = 0;
   bool connectionPaired = true;
   Completer<void>? remoteGate;
+  Completer<void>? apGate;
+  Object? apError;
   @override
   bool get paired => connectionPaired;
   @override
@@ -71,6 +86,8 @@ class PairedCamera extends SonyController {
     required String password,
   }) async {
     apWrites++;
+    await apGate?.future;
+    if (apError != null) throw apError!;
   }
 
   @override
@@ -80,12 +97,48 @@ class PairedCamera extends SonyController {
 }
 
 void main() {
-  test('viewfinder preparation restores BLE once and shares its permission request without touching FTP', () async {
+  test('hotspot failures retain a safe network-stage explanation without platform payloads', () async {
+    final platform = MemorySonyPlatform()
+      ..hotspotError = PlatformException(
+        code: 'hotspot',
+        message: 'password=secret-credential',
+      );
+    final camera = PairedCamera(platform);
+    final state =
+        SonyConnection(
+            platform: platform,
+            controller: camera,
+            automaticHotspot: true,
+            startReceiver: () async =>
+                const SonyReceiverInfo('192.168.1.2', 2121, 'u', 'p'),
+          )
+          ..slot = 1
+          ..configured = true;
+    await expectLater(
+      state.prepareViewfinder(),
+      throwsA(
+        isA<SonyPreparationFailure>().having(
+          (error) => error.userMessage,
+          'safe message',
+          contains('手机热点未就绪'),
+        ),
+      ),
+    );
+    expect(state.error, isNot(contains('secret-credential')));
+    expect(state.configured, isFalse);
+    expect(camera.remotePreparations, 0);
+    state.dispose();
+    await Future<void>.delayed(Duration.zero);
+    await platform.source.close();
+  });
+  test('viewfinder preparation restores BLE and runtime network before sharing remote permission', () async {
     final platform = MemorySonyPlatform()
       ..saved = jsonEncode({
         'deviceId': 'camera-1',
         'deviceName': 'ILCE-7RM5',
         'paired': true,
+        'ssid': 'remembered-wifi',
+        'usePhoneHotspot': false,
       });
     final camera = PairedCamera(platform)
       ..connectionPaired = false
@@ -106,13 +159,98 @@ void main() {
     await Future<void>.delayed(Duration.zero);
     expect(camera.connects, 1);
     expect(camera.remotePreparations, 1);
-    expect(receiverStarts, 0);
+    expect(receiverStarts, 1);
     expect(receiverStops, 0);
     expect(platform.releases, 0);
     camera.remoteGate!.complete();
     await Future.wait([first, second]);
-    expect(camera.apWrites, 0);
+    expect(camera.apWrites, 1);
+    expect(camera.ftpWrites, 1);
+    state.dispose();
+    await Future<void>.delayed(Duration.zero);
+    await platform.source.close();
+  });
+  test('cold viewfinder start recreates a missing hotspot despite saved configured state', () async {
+    final platform = MemorySonyPlatform()
+      ..saved = jsonEncode({
+        'deviceId': 'camera-1',
+        'deviceName': 'ILCE-7RM5',
+        'paired': true,
+        'configured': true,
+        'usePhoneHotspot': true,
+        'slot': 1,
+        'serverHost': '192.168.0.2',
+        'cameraHost': '192.168.0.5',
+      })
+      ..hotspot = (Completer<Map<String, dynamic>>()
+        ..complete({
+          'ssid': 'current-ap',
+          'password': 'password',
+          'ip': '192.168.1.2',
+        }));
+    final camera = PairedCamera(platform)..connectionPaired = false;
+    final state = SonyConnection(
+      platform: platform,
+      controller: camera,
+      startReceiver: () async =>
+          const SonyReceiverInfo('192.168.1.2', 2121, 'u', 'p'),
+    );
+    await state.prepareViewfinder();
+    expect(platform.hotspotCreates, 1);
+    expect(state.hotspotOwned, isTrue);
+    expect(state.serverHost, '192.168.1.2');
+    expect(state.cameraHost, isEmpty);
+    expect(camera.ftpWrites, 1);
+    expect(camera.remotePreparations, 1);
+    state.dispose();
+    await Future<void>.delayed(Duration.zero);
+    await platform.source.close();
+  });
+  test('failed runtime configuration prevents remote preparation even if profile says configured', () async {
+    final platform = MemorySonyPlatform()
+      ..saved = jsonEncode({
+        'configured': true,
+        'slot': 1,
+        'ssid': 'wifi',
+        'usePhoneHotspot': false,
+      });
+    final camera = PairedCamera(platform)
+      ..apError = StateError('camera refused AP');
+    final state = SonyConnection(
+      platform: platform,
+      controller: camera,
+      startReceiver: () async =>
+          const SonyReceiverInfo('192.168.1.2', 2121, 'u', 'p'),
+    );
+    await expectLater(state.prepareViewfinder(), throwsStateError);
+    expect(state.configured, isFalse);
+    expect(camera.remotePreparations, 0);
     expect(camera.ftpWrites, 0);
+    state.dispose();
+    await Future<void>.delayed(Duration.zero);
+    await platform.source.close();
+  });
+  test('viewfinder waits for an active configuration instead of racing its busy state', () async {
+    final platform = MemorySonyPlatform();
+    final camera = PairedCamera(platform)..apGate = Completer<void>();
+    final state =
+        SonyConnection(
+            platform: platform,
+            controller: camera,
+            startReceiver: () async =>
+                const SonyReceiverInfo('192.168.1.2', 2121, 'u', 'p'),
+          )
+          ..ssid = 'wifi'
+          ..slot = 1;
+    final configuring = state.configure();
+    final preparing = state.prepareViewfinder();
+    await Future<void>.delayed(Duration.zero);
+    expect(camera.remotePreparations, 0);
+    camera.apGate!.complete();
+    await configuring;
+    await preparing;
+    expect(camera.apWrites, 1);
+    expect(camera.remotePreparations, 1);
     state.dispose();
     await Future<void>.delayed(Duration.zero);
     await platform.source.close();

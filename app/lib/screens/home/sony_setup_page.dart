@@ -50,6 +50,10 @@ class _SonySetupPageState extends State<SonySetupPage> {
             .showSnackBar(const SnackBar(content: Text('操作未完成，请重试')));
       }
     }
+    if (mounted && connection.error != null) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(connection.error!)));
+    }
     if (mounted) setState(_sync);
   }
 
@@ -214,7 +218,8 @@ class _SonySetupPageState extends State<SonySetupPage> {
                 : _configure,
             child: Text(connection.configured ? '更新连接设置' : '自动配置并开始接收'),
           ),
-          if (connection.configured) ...[
+          if (connection.configured &&
+              !connection.receiverPausedForViewfinder) ...[
             const SizedBox(height: 8),
             Text(
               connection.ftpAuthenticated
@@ -235,6 +240,16 @@ class _SonySetupPageState extends State<SonySetupPage> {
                         builder: (_) => SonyViewfinderPage(
                           initialHost: connection.cameraHost,
                           prepareRemote: connection.prepareViewfinder,
+                          openNetwork: (direct, cancelled) =>
+                              connection.openViewfinderNetwork(
+                                direct: direct,
+                                cancelled: cancelled,
+                              ),
+                          sourceAddressProvider: () =>
+                              connection.serverHost.isEmpty
+                              ? null
+                              : connection.serverHost,
+                          cameraHostProvider: () => connection.cameraHost,
                           sourceAddress: connection.serverHost.isEmpty
                               ? null
                               : connection.serverHost,

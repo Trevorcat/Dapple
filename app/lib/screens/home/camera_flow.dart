@@ -35,6 +35,13 @@ Future<void> openCameraViewfinder(BuildContext context, AppState app) async {
             : connection.serverHost,
         platform: connection.platform,
         prepareRemote: connection.prepareViewfinder,
+        openNetwork: (direct, cancelled) => connection.openViewfinderNetwork(
+          direct: direct,
+          cancelled: cancelled,
+        ),
+        sourceAddressProvider: () =>
+            connection.serverHost.isEmpty ? null : connection.serverHost,
+        cameraHostProvider: () => connection.cameraHost,
       ),
     ),
   );

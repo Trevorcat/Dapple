@@ -76,6 +76,24 @@ class ChannelSonyCameraPlatform implements SonyGatt {
     await _channel.invokeMethod<dynamic>('releaseHotspot');
   }
 
+  Future<Map<String, dynamic>> joinCameraWifi({
+    required String ssid,
+    required String password,
+    String? bssid,
+  }) async =>
+      await _channel.invokeMapMethod<String, dynamic>('joinCameraWifi', {
+        'ssid': ssid,
+        'password': password,
+        'bssid': ?bssid,
+      }) ??
+      {};
+
+  Future<void> releaseCameraWifi({String? leaseId}) async {
+    await _channel.invokeMethod<dynamic>('releaseCameraWifi', {
+      'leaseId': ?leaseId,
+    });
+  }
+
   Future<List<Map<dynamic, dynamic>>> networkAddresses() async =>
       (await _channel.invokeListMethod<dynamic>('networkAddresses') ?? [])
           .cast<Map<dynamic, dynamic>>();

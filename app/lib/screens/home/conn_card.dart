@@ -164,6 +164,7 @@ class ConnCard extends StatelessWidget {
         sony?.ftpAuthenticated == true || app.ftpAuthenticated > 0;
     final busy = sony?.busy == true;
     final failed = sony?.error != null;
+    final paused = sony?.receiverPausedForViewfinder == true;
     final title = remembered ? sony!.selectedDevice!.name : '相机连接';
     final status = [
       if (busy)
@@ -177,11 +178,13 @@ class ConnCard extends StatelessWidget {
       else
         '添加相机后可无线接收与取景',
       if (!busy && !failed)
-        if (authenticated)
+        if (paused)
+          '照片接收已暂停'
+        else if (authenticated)
           '照片接收已连接'
         else if (paired || app.ftpRunning)
           '待连接照片接收',
-      '取景未运行',
+      sony?.cameraWifiInUse == true ? '相机直连网络正在使用' : '取景未运行',
     ].join(' · ');
     return Container(
       key: const ValueKey('conn-card'),

@@ -44,6 +44,19 @@ class CameraConnection extends SonyConnection {
   Future<void> prepareViewfinder() async {
     preparations++;
   }
+
+  @override
+  Future<SonyViewfinderNetworkSession> openViewfinderNetwork({
+    required bool direct,
+    required Future<void> cancelled,
+  }) async {
+    preparations++;
+    return SonyViewfinderNetworkSession(
+      sourceAddress: '192.168.1.2',
+      cameraHost: '192.168.1.5',
+      release: () async {},
+    );
+  }
 }
 
 class CameraApp extends AppState {
