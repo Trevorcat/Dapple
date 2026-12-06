@@ -22,6 +22,9 @@ final class DappleSonyCameraPlugin: NSObject, FlutterStreamHandler, CBCentralMan
     private var timer: DispatchWorkItem?
     private var whenReady: (() -> Void)?
     private var scanStarted = false
+    private lazy var cameraWifi = DappleSonyWifiConnection(addresses: Self.networkAddresses) { [weak self] value in
+        self?.sink?(value)
+    }
 
     init(registrar: FlutterPluginRegistrar) {
         super.init()
@@ -91,6 +94,8 @@ final class DappleSonyCameraPlugin: NSObject, FlutterStreamHandler, CBCentralMan
     func handle(_ call: FlutterMethodCall, _ result: @escaping FlutterResult) {
         let args = call.arguments as? [String: Any] ?? [:]
         switch call.method {
+        case "joinCameraWifi": cameraWifi.join(args, result)
+        case "releaseCameraWifi": cameraWifi.release(args["leaseId"] as? String); result(nil)
         case "createHotspot": result(error("unsupported", "iOS cannot create Personal Hotspot through a public API. Enable it in Settings or use shared Wi-Fi."))
         case "releaseHotspot": result(nil)
         // iOS has no explicit bonding API. A protected EE characteristic operation

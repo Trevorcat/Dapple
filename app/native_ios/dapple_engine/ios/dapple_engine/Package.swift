@@ -17,5 +17,6 @@ let package = Package(
         .target(name: "dapple_engine",
                 dependencies: ["dapple", .product(name: "FlutterFramework", package: "FlutterFramework")]),
         .binaryTarget(name: "dapple", path: "Frameworks/dapple.xcframework"),
+        .testTarget(name: "dapple_engineTests", dependencies: ["dapple_engine"]),
     ]
 )
