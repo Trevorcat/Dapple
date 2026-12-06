@@ -362,6 +362,28 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
                 val password: String?
                 if (Build.VERSION.SDK_INT >= 30) { ssid = reservation.softApConfiguration.ssid; password = reservation.softApConfiguration.passphrase }
                 else { ssid = reservation.wifiConfiguration?.SSID?.removeSurrounding("\""); password = reservation.wifiConfiguration?.preSharedKey?.removeSurrounding("\"") }
+                // Only equality flags and byte counts. Never log credentials,
+                // SSID text/bytes, configuration objects, fingerprints or hashes.
+                val actualConfiguration = reservation.softApConfiguration
+                val expectedSsidBytes = identity.ssid.toByteArray(Charsets.UTF_8)
+                val requestedSsidBytes = configuration.wifiSsid?.bytes
+                val actualSsidBytes = actualConfiguration.wifiSsid?.bytes
+                val deprecatedSsidBytes = ssid?.toByteArray(Charsets.UTF_8)
+                Log.i("DappleSonyBle", "stage=hotspotConfiguration " +
+                    "expectedSsidEqualsDeprecated=${identity.ssid == ssid} " +
+                    "expectedSsidEqualsWifiBytes=${actualSsidBytes?.contentEquals(expectedSsidBytes) == true} " +
+                    "expectedSsidByteLength=${expectedSsidBytes.size} " +
+                    "deprecatedSsidByteLength=${deprecatedSsidBytes?.size ?: -1} " +
+                    "wifiSsidByteLength=${actualSsidBytes?.size ?: -1} " +
+                    "wifiBytesEqualDeprecatedBytes=${actualSsidBytes != null && deprecatedSsidBytes != null && actualSsidBytes.contentEquals(deprecatedSsidBytes)} " +
+                    "expectedPasswordEqualsActual=${identity.password == password} " +
+                    "expectedPasswordByteLength=${identity.password.toByteArray(Charsets.UTF_8).size} " +
+                    "actualPasswordByteLength=${password?.toByteArray(Charsets.UTF_8)?.size ?: -1} " +
+                    "expectedSsidEqualsRequestedBytes=${requestedSsidBytes?.contentEquals(expectedSsidBytes) == true} " +
+                    "requestedSsidEqualsReservationBytes=${requestedSsidBytes != null && actualSsidBytes != null && requestedSsidBytes.contentEquals(actualSsidBytes)} " +
+                    "requestedPasswordEqualsReservation=${configuration.passphrase == actualConfiguration.passphrase} " +
+                    "requestedSecurityEqualsReservation=${configuration.securityType == actualConfiguration.securityType} " +
+                    "requestedConfigurationEqualsReservation=${configuration == actualConfiguration}")
                 if (ssid.isNullOrEmpty() || password.isNullOrEmpty()) { hotspotFailure("Hotspot credentials unavailable"); return }
                 if (!identity.matches(ssid, password)) {
                     hotspotFailure("系统未采用固定热点配置。请使用系统个人热点或共同 Wi-Fi；不会向相机添加新热点。")
