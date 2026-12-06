@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 
@@ -8,7 +9,18 @@ import '../../platform/sony_camera.dart';
 import '../../services/sony/sony_liveview.dart';
 import '../../services/sony/sony_ssh.dart';
 import '../../state/sony_connection.dart'
-    show SonyPreparationFailure, SonyViewfinderNetworkSession;
+    show
+        SonyConnection,
+        SonyPreparationFailure,
+        SonyViewfinderNetworkSession,
+        SonyViewfinderPhase;
+import '../../state/app_state.dart';
+import '../../models.dart';
+import '../../theme/tokens.dart';
+import '../../widgets/controls.dart';
+import '../../widgets/icons.dart';
+import '../../widgets/photo_art.dart';
+import '../editor/editor_page.dart';
 
 class SonyViewfinderPage extends StatefulWidget {
   const SonyViewfinderPage({
@@ -22,7 +34,11 @@ class SonyViewfinderPage extends StatefulWidget {
     this.findDescription,
     this.prepareRemote,
     this.openNetwork,
+    this.app,
+    this.connection,
   });
+  final AppState? app;
+  final SonyConnection? connection;
   final String initialHost;
   final String? sourceAddress;
   final String? Function()? sourceAddressProvider;
@@ -47,17 +63,22 @@ class _Attempt {
   StreamSubscription<Uint8List>? subscription;
   SonyViewfinderNetworkSession? network;
   StreamSubscription<void>? networkLost;
+  Uint8List? pendingFrame;
+  bool decoding = false;
   Future<void>? _closing;
   Future<void> close() => _closing ??= _close();
   Future<void> _close() async {
+    pendingFrame = null;
     if (!cancelled.isCompleted) cancelled.complete();
-    await subscription?.cancel();
-    await networkLost?.cancel();
+    final cancelFrames = subscription?.cancel();
+    final cancelNetworkEvents = networkLost?.cancel();
     try {
       await view.dispose();
     } catch (_) {
       /* transport teardown is best effort */
     }
+    await cancelFrames;
+    await cancelNetworkEvents;
     try {
       await network?.close();
     } catch (error) {
@@ -71,12 +92,101 @@ class _Attempt {
 class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
   late final _host = TextEditingController(text: widget.initialHost);
   _Attempt? _attempt;
-  Uint8List? _frame;
+  ui.Image? _image;
   bool _running = false;
   String _status = '点击开始取景，连接相机。';
   int _generation = 0;
   bool _hostEdited = false;
   bool _direct = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.connection != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_start());
+      });
+    }
+  }
+
+  void _phase(SonyViewfinderPhase phase, _Attempt? owner, {String? error}) {
+    if (owner != null) {
+      widget.connection?.reportViewfinderPhase(
+        phase,
+        owner: owner,
+        error: error,
+      );
+    }
+  }
+
+  void _replaceImage(ui.Image? image) {
+    final previous = _image;
+    _image = image;
+    previous?.dispose();
+  }
+
+  bool _current(_Attempt attempt) =>
+      mounted && _running && identical(_attempt, attempt);
+
+  void _queueFrame(_Attempt attempt, Uint8List bytes) {
+    if (!_current(attempt)) return;
+    attempt.pendingFrame = bytes;
+    if (!attempt.decoding) unawaited(_decodeFrames(attempt));
+  }
+
+  Future<void> _decodeFrames(_Attempt attempt) async {
+    attempt.decoding = true;
+    try {
+      while (_current(attempt) && attempt.pendingFrame != null) {
+        final bytes = attempt.pendingFrame!;
+        attempt.pendingFrame = null;
+        ui.ImmutableBuffer? buffer;
+        ui.ImageDescriptor? descriptor;
+        ui.Codec? codec;
+        try {
+          buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+          descriptor = await ui.ImageDescriptor.encoded(buffer);
+          if (descriptor.width < 1 ||
+              descriptor.height < 1 ||
+              descriptor.width > 8192 ||
+              descriptor.height > 8192 ||
+              descriptor.width * descriptor.height > 16 * 1024 * 1024) {
+            throw const FormatException(
+              'Live frame dimensions exceed the limit',
+            );
+          }
+          codec = await descriptor.instantiateCodec();
+          final image = (await codec.getNextFrame()).image;
+          if (!_current(attempt)) {
+            image.dispose();
+            return;
+          }
+          setState(() {
+            _replaceImage(image);
+            _status = '实时画面';
+          });
+          _phase(SonyViewfinderPhase.streaming, attempt);
+        } catch (_) {
+          if (_current(attempt)) {
+            setState(() {
+              _running = false;
+              _replaceImage(null);
+              _status = '相机画面无法解码，请重试';
+            });
+            _phase(SonyViewfinderPhase.failed, attempt, error: _status);
+            unawaited(attempt.close());
+          }
+          return;
+        } finally {
+          codec?.dispose();
+          descriptor?.dispose();
+          buffer?.dispose();
+        }
+      }
+    } finally {
+      attempt.decoding = false;
+    }
+  }
 
   Future<void> _start({bool diagnostic = false}) async {
     final generation = ++_generation;
@@ -90,6 +200,7 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
         SonyLiveView(
           timeout: const Duration(seconds: 30),
           requireSavedIdentity: diagnostic,
+          onCameraReachable: widget.connection?.recordCameraNetwork,
           onPairingRequired: () {
             if (mounted && generation == _generation) {
               setState(() => _status = '正在进行无线配对，如相机提示请确认 Dapple 的连接请求');
@@ -105,15 +216,9 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
         );
     final attempt = _Attempt(view, cancelled);
     _attempt = attempt;
+    _phase(SonyViewfinderPhase.connecting, attempt);
     attempt.subscription = view.frames.listen(
-      (frame) {
-        if (mounted && identical(_attempt, attempt) && _running) {
-          setState(() {
-            _frame = frame;
-            _status = '实时画面';
-          });
-        }
-      },
+      (frame) => _queueFrame(attempt, frame),
       onError: (Object error) {
         debugPrint(
           'SonyLiveView stage=frame_stream error=${error.runtimeType}',
@@ -121,16 +226,17 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
         if (mounted && identical(_attempt, attempt)) {
           setState(() {
             _running = false;
-            _frame = null;
+            _replaceImage(null);
             _status = '取景连接已中断，请检查相机与网络后重试';
           });
+          _phase(SonyViewfinderPhase.failed, attempt, error: _status);
           unawaited(attempt.close());
         }
       },
     );
     setState(() {
       _running = true;
-      _frame = null;
+      _replaceImage(null);
       _status = '正在查找相机并建立取景连接…';
     });
     var stage = widget.prepareRemote == null || diagnostic
@@ -165,9 +271,10 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
           if (mounted && identical(_attempt, attempt)) {
             setState(() {
               _running = false;
-              _frame = null;
+              _replaceImage(null);
               _status = '相机 Wi-Fi 已断开，请重新连接。';
             });
+            _phase(SonyViewfinderPhase.failed, attempt, error: _status);
             unawaited(attempt.close());
           }
         });
@@ -187,37 +294,44 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
         stage = 'discovery';
         setState(() => _status = '正在查找相机并建立取景连接…');
       }
-      final host =
-          (!_hostEdited && widget.cameraHostProvider != null
-                  ? widget.cameraHostProvider!() ?? ''
-                  : _host.text)
-              .trim();
-      final currentHost = !_hostEdited && attempt.network != null
-          ? attempt.network!.cameraHost ?? ''
-          : host;
-      if (!_hostEdited && _host.text != currentHost) _host.text = currentHost;
-      final sourceAddress = attempt.network != null
-          ? attempt.network!.sourceAddress
-          : widget.sourceAddressProvider != null
-          ? widget.sourceAddressProvider!()
-          : widget.sourceAddress;
       Uri description;
-      if (currentHost.contains('://')) {
-        description = Uri.parse(currentHost);
+      final resolvedDescription = attempt.network?.descriptionUrl;
+      if (resolvedDescription != null) {
+        description = resolvedDescription;
       } else {
-        if (currentHost.isNotEmpty &&
-            InternetAddress.tryParse(currentHost)?.type !=
-                InternetAddressType.IPv4) {
-          throw const FormatException('请输入相机 IPv4 地址');
+        // Legacy injected pages may still provide discovery seams. Production
+        // obtains its complete network/description session from SonyConnection.
+        final host =
+            (!_hostEdited && widget.cameraHostProvider != null
+                    ? widget.cameraHostProvider!() ?? ''
+                    : _host.text)
+                .trim();
+        final currentHost = !_hostEdited && attempt.network != null
+            ? attempt.network!.cameraHost ?? ''
+            : host;
+        if (!_hostEdited && _host.text != currentHost) _host.text = currentHost;
+        final sourceAddress = attempt.network != null
+            ? attempt.network!.sourceAddress
+            : widget.sourceAddressProvider != null
+            ? widget.sourceAddressProvider!()
+            : widget.sourceAddress;
+        if (currentHost.contains('://')) {
+          description = Uri.parse(currentHost);
+        } else {
+          if (currentHost.isNotEmpty &&
+              InternetAddress.tryParse(currentHost)?.type !=
+                  InternetAddressType.IPv4) {
+            throw const FormatException('请输入相机 IPv4 地址');
+          }
+          description =
+              await (widget.findDescription?.call(
+                    currentHost.isEmpty ? null : currentHost,
+                  ) ??
+                  SonyDiscovery().find(
+                    cameraHost: currentHost.isEmpty ? null : currentHost,
+                    sourceAddress: sourceAddress,
+                  ));
         }
-        description =
-            await (widget.findDescription?.call(
-                  currentHost.isEmpty ? null : currentHost,
-                ) ??
-                SonyDiscovery().find(
-                  cameraHost: currentHost.isEmpty ? null : currentHost,
-                  sourceAddress: sourceAddress,
-                ));
       }
       if (!mounted || generation != _generation) {
         await attempt.close();
@@ -229,12 +343,16 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
         await attempt.close();
         return;
       }
-      if (_frame == null) setState(() => _status = '已连接，正在等待相机画面…');
+      if (_image == null && _current(attempt)) {
+        setState(() => _status = '已连接，正在等待相机画面…');
+        _phase(SonyViewfinderPhase.waitingForFrame, attempt);
+      }
     } catch (error) {
       debugPrint('SonyLiveView stage=$stage error=${error.runtimeType}');
       if (mounted && generation == _generation) {
         setState(() {
           _running = false;
+          _replaceImage(null);
           _status = stage == 'prepare_remote'
               ? error is SonyPreparationFailure
                     ? error.userMessage
@@ -243,6 +361,7 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
               ? '没有找到相机。请确认相机已连接手机热点，再重试。'
               : '相机画面没有传过来，请重试。';
         });
+        _phase(SonyViewfinderPhase.failed, attempt, error: _status);
       }
       await attempt.close();
     }
@@ -255,8 +374,9 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
     setState(() {
       _running = false;
       _status = '取景已停止';
-      _frame = null;
+      _replaceImage(null);
     });
+    _phase(SonyViewfinderPhase.idle, attempt);
     await attempt?.close();
   }
 
@@ -265,115 +385,257 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
     _generation++;
     final attempt = _attempt;
     _attempt = null;
+    _phase(SonyViewfinderPhase.idle, attempt);
+    _replaceImage(null);
     if (attempt != null) unawaited(attempt.close());
     _host.dispose();
     super.dispose();
   }
 
-  @override
-  Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('α7R V 实时取景')),
-    body: LayoutBuilder(
-      builder: (context, constraints) => Column(
-        children: [
-          Expanded(
-            child: ColoredBox(
-              color: Colors.black,
-              child: SizedBox.expand(
-                child: _frame == null
-                    ? Center(
-                        child: SingleChildScrollView(
-                          padding: const EdgeInsets.all(16),
-                          child: Text(
-                            _status,
-                            textAlign: TextAlign.center,
-                            style: const TextStyle(color: Colors.white),
-                          ),
-                        ),
-                      )
-                    : Image.memory(
-                        _frame!,
-                        fit: BoxFit.contain,
-                        gaplessPlayback: true,
-                        excludeFromSemantics: true,
-                        errorBuilder: (_, _, _) => const Center(
-                          child: Text(
-                            '画面暂时无法显示，请重试',
-                            style: TextStyle(color: Colors.white),
-                          ),
-                        ),
-                      ),
-              ),
-            ),
-          ),
-          ConstrainedBox(
-            constraints: BoxConstraints(maxHeight: constraints.maxHeight * .55),
-            child: SingleChildScrollView(
-              child: SafeArea(
-                top: false,
-                child: Padding(
-                  padding: const EdgeInsets.all(16),
+  Future<void> _openRecent(Photo photo) async {
+    await _stop();
+    if (mounted && widget.app != null) {
+      openEditor(context, widget.app!, photo.id);
+    }
+  }
+
+  Widget _recentPhotos(AppState app) => ListenableBuilder(
+    listenable: app,
+    builder: (context, _) {
+      final received =
+          app.photos
+              .where((photo) => photo.id.startsWith('ftp:') && photo.openable)
+              .toList()
+            ..sort((left, right) => right.addedMs.compareTo(left.addedMs));
+      if (received.isEmpty) return const SizedBox.shrink();
+      final photo = received.first;
+      final c = context.c;
+      return Semantics(
+        button: true,
+        label: '查看最近收到的照片 ${photo.name}',
+        child: InkWell(
+          key: const ValueKey('sony-recent-photo'),
+          onTap: () => _openRecent(photo),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: Sp.s),
+            child: Row(
+              children: [
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(Rd.thumb),
+                  child: SizedBox(
+                    width: 64,
+                    height: 48,
+                    child: PhotoArt(photo, cacheWidth: 160),
+                  ),
+                ),
+                const SizedBox(width: Sp.m),
+                Expanded(
                   child: Column(
-                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      if (_frame != null) Text(_status),
-                      const SizedBox(height: 8),
-                      FilledButton(
-                        onPressed: _running ? _stop : _start,
-                        child: Text(_running ? '停止取景' : '开始取景'),
-                      ),
-                      ExpansionTile(
-                        key: const ValueKey('sony-connection-details'),
-                        tilePadding: EdgeInsets.zero,
-                        title: const Text('连接详情'),
-                        children: [
-                          if (widget.openNetwork != null) ...[
-                            DropdownButton<bool>(
-                              key: const ValueKey('sony-viewfinder-network'),
-                              isExpanded: true,
-                              value: _direct,
-                              items: const [
-                                DropdownMenuItem(
-                                  value: false,
-                                  child: Text('使用现有网络（推荐）'),
-                                ),
-                                DropdownMenuItem(
-                                  value: true,
-                                  child: Text('相机热点直连（备用）'),
-                                ),
-                              ],
-                              onChanged: _running
-                                  ? null
-                                  : (value) => setState(
-                                      () => _direct = value ?? false,
-                                    ),
-                            ),
-                            Text(
-                              _direct
-                                  ? '相机直连会暂停照片接收。结束取景后，请到连接设置恢复收图。'
-                                  : '复用相机已连接的手机热点或 Wi-Fi，不切换手机网络。',
-                            ),
-                          ],
-                          TextField(
-                            controller: _host,
-                            onChanged: (_) => _hostEdited = true,
-                            enabled: !_running,
-                            keyboardType: TextInputType.url,
-                            autocorrect: false,
-                            decoration: const InputDecoration(
-                              labelText: '相机地址（一般无需填写）',
-                            ),
-                          ),
-                        ],
+                      Text('最近收到', style: T.small(c.text2)),
+                      Text(
+                        photo.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: T.body(c.text),
                       ),
                     ],
                   ),
                 ),
-              ),
+                DIcon(DI.forward, size: 18, color: c.text2),
+              ],
             ),
           ),
-        ],
+        ),
+      );
+    },
+  );
+
+  Future<void> _showDetails() => showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    showDragHandle: true,
+    backgroundColor: context.c.surface,
+    constraints: const BoxConstraints(maxWidth: 640),
+    builder: (context) => StatefulBuilder(
+      builder: (context, update) => SingleChildScrollView(
+        padding: EdgeInsets.fromLTRB(
+          Sp.l,
+          Sp.s,
+          Sp.l,
+          Sp.l + MediaQuery.viewInsetsOf(context).bottom,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('连接详情', style: T.title(context.c.text)),
+            const SizedBox(height: Sp.m),
+            if (widget.connection != null)
+              Text(
+                '沿用当前相机连接。停止取景会保留连接和照片接收；网络与接收设置在首页相机设置中管理。',
+                style: T.body(context.c.text2),
+              )
+            else ...[
+              if (widget.openNetwork != null) ...[
+                DropdownButton<bool>(
+                  key: const ValueKey('sony-viewfinder-network'),
+                  isExpanded: true,
+                  icon: DIcon(DI.down, color: context.c.text2),
+                  value: _direct,
+                  items: const [
+                    DropdownMenuItem(value: false, child: Text('使用现有网络（推荐）')),
+                    DropdownMenuItem(value: true, child: Text('相机热点直连（备用）')),
+                  ],
+                  onChanged: _running
+                      ? null
+                      : (value) {
+                          setState(() => _direct = value ?? false);
+                          update(() {});
+                        },
+                ),
+                Text(
+                  _direct
+                      ? '相机直连会暂停照片接收。结束取景后，请到连接设置恢复收图。'
+                      : '复用相机已连接的手机热点或 Wi-Fi，不切换手机网络。',
+                  style: T.body(context.c.text2),
+                ),
+                const SizedBox(height: Sp.m),
+              ],
+              TextField(
+                controller: _host,
+                onChanged: (_) => _hostEdited = true,
+                enabled: !_running,
+                keyboardType: TextInputType.url,
+                autocorrect: false,
+                style: T.body(context.c.text),
+                decoration: const InputDecoration(labelText: '相机地址（一般无需填写）'),
+              ),
+            ],
+          ],
+        ),
       ),
     ),
   );
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.c;
+    return Scaffold(
+      backgroundColor: c.bg,
+      body: SafeArea(
+        child: Column(
+          children: [
+            SizedBox(
+              height: 56,
+              child: Row(
+                children: [
+                  DIconButton(
+                    DI.back,
+                    key: const ValueKey('sony-viewfinder-exit'),
+                    label: '退出取景',
+                    onPressed: () => Navigator.of(context).maybePop(),
+                  ),
+                  Expanded(
+                    child: Text(
+                      '实时取景',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: T.title(c.text),
+                    ),
+                  ),
+                  DIconButton(DI.more, label: '连接详情', onPressed: _showDetails),
+                ],
+              ),
+            ),
+            Expanded(
+              child: LayoutBuilder(
+                builder: (context, constraints) => Column(
+                  children: [
+                    Expanded(
+                      child: ColoredBox(
+                        key: const ValueKey('sony-viewfinder-stage'),
+                        color: c.stage,
+                        child: SizedBox.expand(
+                          child: _image == null
+                              ? Center(
+                                  child: SingleChildScrollView(
+                                    padding: const EdgeInsets.all(Sp.l),
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        DIcon(
+                                          DI.viewfinder,
+                                          size: 40,
+                                          color: c.text2,
+                                        ),
+                                        const SizedBox(height: Sp.m),
+                                        Text(
+                                          _status,
+                                          textAlign: TextAlign.center,
+                                          style: T.body17(c.text2),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                )
+                              : RawImage(image: _image, fit: BoxFit.contain),
+                        ),
+                      ),
+                    ),
+                    ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxHeight: constraints.maxHeight * .5,
+                      ),
+                      child: SingleChildScrollView(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: Sp.l,
+                          vertical: Sp.s,
+                        ),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (_image != null)
+                              Padding(
+                                padding: const EdgeInsets.only(bottom: Sp.s),
+                                child: Text(_status, style: T.body(c.text2)),
+                              ),
+                            Wrap(
+                              alignment: WrapAlignment.center,
+                              spacing: Sp.m,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                SizedBox(
+                                  width: 180,
+                                  child: _running
+                                      ? SecondaryButton(
+                                          '停止取景',
+                                          height: 48,
+                                          onPressed: _stop,
+                                        )
+                                      : PrimaryButton(
+                                          '开始取景',
+                                          height: 48,
+                                          onPressed: _start,
+                                        ),
+                                ),
+                                TextAction('连接详情', onPressed: _showDetails),
+                              ],
+                            ),
+                            if (widget.app != null) _recentPhotos(widget.app!),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }
