@@ -18,6 +18,7 @@ import android.os.Looper
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import android.util.Log
 import io.flutter.plugin.common.*
 import java.security.KeyStore
 import java.util.UUID
@@ -50,6 +51,19 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
     private var hotspotInfo: Map<String, String>? = null
     private var disposed = false
     private var bondReceiver: BroadcastReceiver? = null
+
+    // Metadata only: never pass characteristic values, credentials, device IDs,
+    // names, exception messages, or complete MethodCall arguments to this log.
+    private fun bondState(connection: BluetoothGatt? = gatt): Int = try {
+        connection?.device?.bondState ?: -1
+    } catch (_: SecurityException) { -1 }
+
+    private fun trace(stage: String, op: String = operation, uuid: UUID? = target,
+                      status: Int? = null, connection: BluetoothGatt? = gatt) {
+        Log.i("DappleSonyBle", "stage=$stage operation=${op.ifEmpty { "none" }} " +
+            "uuid=${uuid ?: "none"} status=${status ?: "none"} bondState=${bondState(connection)} " +
+            "mtu=$mtu activeConnection=${connection != null && connection === gatt} pending=${pending != null}")
+    }
 
     init { channel.setMethodCallHandler(this); events.setStreamHandler(this) }
     override fun onListen(arguments: Any?, eventSink: EventChannel.EventSink) { sink = eventSink }
@@ -110,6 +124,7 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
     private fun begin(result: MethodChannel.Result, name: String, uuid: UUID? = null): Boolean {
         if (pending != null) { result.error("busy", "A Bluetooth operation is pending", null); return false }
         pending = result; operation = name; target = uuid
+        trace("request")
         timeout = Runnable {
             fail("timeout", "$name timed out")
             closeGatt("timeout") // Late callbacks must never complete a newer operation.
@@ -117,14 +132,17 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
         return true
     }
     private fun finish(value: Any? = null) {
+        if (pending != null) trace("completed")
         timeout?.let(main::removeCallbacks); timeout = null
         val result = pending; pending = null; operation = ""; target = null
         result?.success(value)
     }
     private fun fail(code: String, message: String) {
+        val context = "operation=${operation.ifEmpty { "none" }} uuid=${target ?: "none"} bondState=${bondState()}"
+        if (pending != null) trace("failed")
         timeout?.let(main::removeCallbacks); timeout = null
         val result = pending; pending = null; operation = ""; target = null
-        result?.error(code, message, null)
+        result?.error(code, "$message [$context]", null)
     }
     private fun ble(call: MethodCall, result: MethodChannel.Result) {
         if (call.method == "disconnect") { stopScan(); fail("cancelled", "Bluetooth disconnected"); closeGatt("requested"); result.success(null); return }
@@ -136,6 +154,7 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
             closeGatt("replaced", cancel = false)
             mtu = 23
             gatt = bt.getRemoteDevice(required(call, "id")).connectGatt(activity, false, callback, BluetoothDevice.TRANSPORT_LE)
+            trace(if (gatt == null) "connectRejected" else "connectDispatched")
             if (gatt == null) fail("connect", "Could not start GATT connection")
             return
         }
@@ -145,6 +164,7 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
             result.success(beginPairing(connection)); return
         }
         if (call.method == "characteristics") {
+            connection.services.flatMap { it.characteristics }.forEach { trace("characteristicAvailable", "enumerate", it.uuid) }
             result.success(connection.services.flatMap { it.characteristics }.map { it.uuid.toString() }); return
         }
         val uuid = UUID.fromString(required(call, "uuid"))
@@ -179,6 +199,7 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
                 }
                 else -> { fail("unsupported", "Unknown BLE method"); return }
             }
+            trace(if (started) "dispatched" else "rejected")
             if (!started) fail("gatt", "Platform rejected ${call.method}")
         } catch (_: SecurityException) { fail("permission", "Bluetooth permission denied") }
         catch (e: Exception) { fail("gatt", e.javaClass.simpleName) }
@@ -207,6 +228,7 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
     }
     private fun stopScan() { val cb = scan; scan = null; try { if (cb != null) adapter?.bluetoothLeScanner?.stopScan(cb) } catch (_: Exception) {} }
     private fun closeGatt(reason: String, cancel: Boolean = true) {
+        if (gatt != null) trace("closing", "disconnect")
         clearBondReceiver()
         if (cancel) fail("disconnected", reason)
         val old = gatt; gatt = null; mtu = 23
@@ -215,28 +237,36 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
         if (old != null) sink?.success(mapOf("type" to "disconnected", "reason" to reason))
     }
     private fun status(g: BluetoothGatt, expected: String, uuid: UUID?, code: Int, value: Any? = null) {
-        if (g !== gatt || operation != expected || target != uuid) return
+        val matches = g === gatt && operation == expected && target == uuid
+        trace(if (matches) "callback" else "ignoredCallback", expected, uuid, code, g)
+        if (!matches) return
         if (code == BluetoothGatt.GATT_SUCCESS) finish(value)
         else fail(if (code == 5 || code == 15) "authentication" else "gatt", "$expected failed (GATT $code); accept platform pairing if requested")
     }
     private val callback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) { main.post {
+            trace("connectionState$newState", "connect", null, status, g)
             if (g !== gatt) return@post
             if (status != BluetoothGatt.GATT_SUCCESS || newState == BluetoothProfile.STATE_DISCONNECTED) { closeGatt("GATT $status disconnected"); return@post }
             if (newState == BluetoothProfile.STATE_CONNECTED) {
-                // Trigger Android's normal bond flow; never suppress platform/camera confirmation.
+                // Pairing is initiated separately after the shared EE03/EE04 steps.
+                trace("requestMtu", "connect", null, connection = g)
                 if (!g.requestMtu(158) && !g.discoverServices()) {
                     fail("gatt", "Service discovery could not start"); closeGatt("discovery failed")
                 }
             }
         } }
         override fun onMtuChanged(g: BluetoothGatt, value: Int, status: Int) { main.post {
+            trace("mtuCallback$value", "connect", null, status, g)
             if (g !== gatt || operation != "connect") return@post
             mtu = if (status == BluetoothGatt.GATT_SUCCESS) value.coerceAtLeast(23) else 23
             if (!g.discoverServices()) { fail("gatt", "Service discovery could not start"); closeGatt("discovery failed") }
         } }
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) { main.post {
             status(g, "connect", null, status, mapOf("mtu" to mtu, "maxWriteLength" to SonyGattPolicy.maxWriteLength(mtu)))
+        } }
+        override fun onServiceChanged(g: BluetoothGatt) { main.post {
+            trace("serviceChanged", "connect", null, connection = g)
         } }
         @Deprecated("Legacy Android callback")
         override fun onCharacteristicRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) { val value = c.value?.clone() ?: byteArrayOf(); main.post { status(g, "read", c.uuid, status, value) } }
@@ -254,12 +284,17 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
     private fun beginPairing(g: BluetoothGatt): Boolean {
         val maker = Build.MANUFACTURER.lowercase(java.util.Locale.ROOT)
         val workaround = Build.VERSION.SDK_INT >= 37 || listOf("oppo", "oneplus", "realme").any { maker.contains(it) }
-        if (!workaround || g.device.bondState == BluetoothDevice.BOND_BONDED) return false
+        trace(if (workaround) "workaroundRequired" else "workaroundNotRequired", "beginPairing", null, connection = g)
+        if (!workaround || g.device.bondState == BluetoothDevice.BOND_BONDED) {
+            trace("usePairingCommand", "beginPairing", null, connection = g)
+            return false
+        }
         clearBondReceiver()
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 @Suppress("DEPRECATION") val device = intent?.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
                 if (device?.address != g.device.address || g !== gatt) return
+                trace("bondStateChanged${intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, -1)}", "beginPairing", null, connection = g)
                 when (intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE)) {
                     BluetoothDevice.BOND_BONDED -> clearBondReceiver()
                     BluetoothDevice.BOND_NONE -> { fail("authentication", "Platform pairing was rejected or cancelled"); closeGatt("pairing failed") }
@@ -271,13 +306,18 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
         if (Build.VERSION.SDK_INT >= 33) activity.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
         else activity.registerReceiver(receiver, filter)
         if (g.device.bondState == BluetoothDevice.BOND_NONE && !g.device.createBond()) {
+            trace("createBondRejected", "beginPairing", null, connection = g)
             clearBondReceiver()
             throw IllegalStateException("Platform pairing could not start")
         }
+        trace("bondStartedOrPending", "beginPairing", null, connection = g)
         main.postDelayed({ if (bondReceiver === receiver) closeGatt("Platform pairing timed out") }, 45_000)
         return true
     }
-    private fun notification(g: BluetoothGatt, uuid: UUID, value: ByteArray) { main.post { if (g === gatt) sink?.success(mapOf("type" to "notification", "uuid" to uuid.toString(), "value" to value)) } }
+    private fun notification(g: BluetoothGatt, uuid: UUID, value: ByteArray) { main.post {
+        trace(if (g === gatt) "notification" else "ignoredNotification", "notify", uuid, connection = g)
+        if (g === gatt) sink?.success(mapOf("type" to "notification", "uuid" to uuid.toString(), "value" to value))
+    } }
 
     private fun createHotspot(result: MethodChannel.Result) {
         hotspotInfo?.let { result.success(it); return }
