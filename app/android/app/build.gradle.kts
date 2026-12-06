@@ -26,7 +26,10 @@ val packAbis: List<String> = (project.findProperty("dapple.abis") as String?)?.s
 
 android {
     namespace = "com.dapple.dapple"
-    compileSdk = flutter.compileSdkVersion
+    // Fixed local-only hotspot SSID/password are public APIs starting at 36.1.
+    compileSdk {
+        version = release(36) { minorApiLevel = 1 }
+    }
     ndkVersion = flutter.ndkVersion
 
     compileOptions {

@@ -12,6 +12,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.wifi.WifiManager
+import android.net.wifi.SoftApConfiguration
+import android.net.wifi.WifiSsid
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -21,7 +23,10 @@ import android.util.Base64
 import android.util.Log
 import io.flutter.plugin.common.*
 import java.security.KeyStore
+import java.security.SecureRandom
 import java.util.UUID
+import org.json.JSONObject
+import org.json.JSONArray
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -334,10 +339,22 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
     private fun createHotspot(result: MethodChannel.Result) {
         hotspotInfo?.let { result.success(it); return }
         if (hotspotResult != null || hotspot != null) { result.error("busy", "Hotspot is starting", null); return }
+        if (Build.VERSION.SDK_INT < 36 || Build.VERSION.SDK_INT_FULL < Build.VERSION_CODES_FULL.BAKLAVA_1) {
+            result.error("hotspot_unsupported", "此系统不能用固定名称和密码创建本地热点。请使用系统个人热点并保存一次名称和密码，或使用共同 Wi-Fi；不会创建新的随机热点。", null)
+            return
+        }
+        val identity = try { stableHotspotIdentity() } catch (_: Exception) {
+            result.error("hotspot_configuration", "无法读取或保存固定热点配置。请使用系统个人热点或共同 Wi-Fi；不会更换随机热点名称。", null)
+            return
+        }
+        val configuration = SoftApConfiguration.Builder()
+            .setWifiSsid(WifiSsid.fromBytes(identity.ssid.toByteArray(Charsets.UTF_8)))
+            .setPassphrase(identity.password, SoftApConfiguration.SECURITY_TYPE_WPA2_PSK)
+            .build()
         hotspotResult = result
         val generation = ++hotspotGeneration
         val before = FtpBus.addresses().map { "${it["iface"]}/${it["ip"]}" }.toSet()
-        wifi.startLocalOnlyHotspot(object : WifiManager.LocalOnlyHotspotCallback() {
+        wifi.startLocalOnlyHotspotWithConfiguration(configuration, activity.mainExecutor, object : WifiManager.LocalOnlyHotspotCallback() {
             override fun onStarted(reservation: WifiManager.LocalOnlyHotspotReservation) {
                 if (disposed || generation != hotspotGeneration) { reservation.close(); return }
                 hotspot = reservation
@@ -346,6 +363,10 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
                 if (Build.VERSION.SDK_INT >= 30) { ssid = reservation.softApConfiguration.ssid; password = reservation.softApConfiguration.passphrase }
                 else { ssid = reservation.wifiConfiguration?.SSID?.removeSurrounding("\""); password = reservation.wifiConfiguration?.preSharedKey?.removeSurrounding("\"") }
                 if (ssid.isNullOrEmpty() || password.isNullOrEmpty()) { hotspotFailure("Hotspot credentials unavailable"); return }
+                if (!identity.matches(ssid, password)) {
+                    hotspotFailure("系统未采用固定热点配置。请使用系统个人热点或共同 Wi-Fi；不会向相机添加新热点。")
+                    return
+                }
                 val deadline = android.os.SystemClock.elapsedRealtime() + 15_000
                 fun poll() {
                     if (generation != hotspotGeneration || hotspotResult == null) return
@@ -360,9 +381,41 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
             }
             override fun onFailed(reason: Int) { if (generation == hotspotGeneration) hotspotFailure("Local hotspot failed ($reason)") }
             override fun onStopped() { if (generation == hotspotGeneration) { hotspotInfo = null; hotspot = null; hotspotFailure("Local hotspot stopped") } }
-        }, main)
+        })
         main.postDelayed({ if (generation == hotspotGeneration && hotspotResult != null) hotspotFailure("Hotspot start timed out") }, 30_000)
     }
+    private fun stableHotspotIdentity(): SonyHotspotCredentials = SonyHotspotProfileStore(
+        read = {
+            readSecret(HOTSPOT_PROFILE_KEY)?.let { raw ->
+                val saved = JSONObject(raw)
+                SonyHotspotCredentials(saved.getString("ssid"), saved.getString("password"))
+            }
+        },
+        write = { credentials ->
+            writeSecret(HOTSPOT_PROFILE_KEY, JSONObject().put("ssid", credentials.ssid).put("password", credentials.password).toString())
+        },
+        legacy = {
+            readSecret("sony.alpha7rv.profile.v1")?.let { raw ->
+                val profile = JSONObject(raw)
+                // Current ssid/password are saved BEFORE CC71 succeeds and may
+                // describe an AP the camera rejected. Only apProfile is written
+                // after a successful AP transaction; migrate that confirmed pair.
+                val confirmed = profile.optString("apProfile", "")
+                if (!profile.optBoolean("usePhoneHotspot", false) || confirmed.isEmpty() || confirmed == "null") null
+                else {
+                    val pair = JSONArray(confirmed)
+                    require(pair.length() == 2)
+                    SonyHotspotCredentials(pair.getString(0), pair.getString(1))
+                }
+            }
+        },
+        generate = {
+            val random = SecureRandom()
+            val suffix = ByteArray(6).also(random::nextBytes).joinToString("") { "%02x".format(it.toInt() and 255) }
+            val password = Base64.encodeToString(ByteArray(18).also(random::nextBytes), Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+            SonyHotspotCredentials("Dapple-$suffix", password)
+        },
+    ).loadOrCreate()
     private fun hotspotFailure(message: String) { val result = hotspotResult; hotspotResult = null; releaseHotspot(); result?.error("hotspot", message, null) }
     private fun releaseHotspot() {
         hotspotGeneration++
@@ -403,6 +456,7 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
     companion object {
         private const val PERMISSION_REQUEST = 7513
         private const val KEY_ALIAS = "dapple.sony.secrets.v1"
+        private const val HOTSPOT_PROFILE_KEY = "sony.hotspot.stable.v1"
         private val CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
         private val CC40 = UUID.fromString("0000cc40-0000-1000-8000-00805f9b34fb")
     }

@@ -24,7 +24,7 @@ object CodecCatalog {
                 val mime = MIMES.firstOrNull { it.equals(t, true) } ?: continue
                 try {
                     val c = ci.getCapabilitiesForType(t)
-                    val vc = c.videoCapabilities
+                    val vc = c.videoCapabilities ?: continue
                     val hw = if (Build.VERSION.SDK_INT >= 29) ci.isHardwareAccelerated
                     else !(ci.name.startsWith("OMX.google.") || ci.name.startsWith("c2.android.") || ci.name.startsWith("c2.google."))
                     val swOnly = if (Build.VERSION.SDK_INT >= 29) ci.isSoftwareOnly else !hw
