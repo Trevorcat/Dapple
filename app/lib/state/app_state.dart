@@ -131,6 +131,8 @@ class AppState extends ChangeNotifier {
   late final FtpIngestSource ftpSource = FtpIngestSource(ftpBackend);
   StreamSubscription<FtpEvent>? _ftpSub;
   SonyConnection? _sony;
+  /// Existing camera state for status widgets; reading it has no native effects.
+  SonyConnection? get sonyOrNull => _sony;
   SonyConnection get sony => _sony ??= SonyConnection(
     receiverEvents: ftpBackend.events,
     initialReceiverStatus: FtpStatus(running: ftpRunning, authenticated: ftpAuthenticated, peers: ftpPeers),

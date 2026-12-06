@@ -11,6 +11,7 @@ import '../../widgets/icons.dart';
 import '../../widgets/photo_art.dart';
 import 'capture_flow.dart';
 import 'conn_card.dart';
+import 'camera_flow.dart';
 import 'import_flow.dart';
 import '../tools/launcher.dart';
 import 'photo_tile.dart';
@@ -105,8 +106,8 @@ class _HomePageState extends State<HomePage> {
       controller: _scroll,
       slivers: [
         const SliverToBoxAdapter(child: SizedBox(height: Sp.s)),
-        // wide layouts show the status in the title row; the card only appears when something needs attention
-        if (!widget.wide || app.connState != ConnState.connected || app.usbCardActive) SliverToBoxAdapter(child: ConnCard(app: app, compact: app.selectMode)),
+        // Camera actions remain reachable on wide mobile layouts as well.
+        if (!widget.wide || app.connState != ConnState.connected || app.usbCardActive || cameraActionsAvailable(app)) SliverToBoxAdapter(child: ConnCard(app: app, compact: app.selectMode)),
         if (app.hasBackgroundJob) SliverToBoxAdapter(child: _TaskBar(job: app.job!)),
         if (app.importing) const SliverToBoxAdapter(child: _ImportBar()),
         if (!app.isEmpty && !app.selectMode) SliverToBoxAdapter(child: _EntryCards(app: app)),
