@@ -78,5 +78,14 @@
 	<string>Dapple saves your edited photos to the Photos library.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Dapple takes RAW photos with the phone camera and reads photos from a camera connected by cable.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Dapple uses Bluetooth to pair with your Sony camera and configure wireless photo transfer.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Dapple connects to cameras on your local network to receive photos and display live view.</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 </dict>
 </plist>
