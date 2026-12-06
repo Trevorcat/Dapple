@@ -12,11 +12,13 @@ class SonyViewfinderPage extends StatefulWidget {
   const SonyViewfinderPage({
     super.key,
     this.initialHost = '',
+    this.sourceAddress,
     this.platform,
     this.viewFactory,
     this.findDescription,
   });
   final String initialHost;
+  final String? sourceAddress;
   final SonyGatt? platform;
   final SonyLiveView Function()? viewFactory;
   final Future<Uri> Function(String? host)? findDescription;
@@ -80,7 +82,10 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
           });
         }
       },
-      onError: (Object _) {
+      onError: (Object error) {
+        debugPrint(
+          'SonyLiveView stage=frame_stream error=${error.runtimeType}',
+        );
         if (mounted && identical(_attempt, attempt)) {
           setState(() {
             _running = false;
@@ -96,6 +101,7 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
       _frame = null;
       _status = '正在查找相机并建立取景连接…';
     });
+    var stage = 'discovery';
     try {
       final host = _host.text.trim();
       Uri description;
@@ -108,24 +114,31 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
         }
         description =
             await (widget.findDescription?.call(host.isEmpty ? null : host) ??
-                SonyDiscovery().find(cameraHost: host.isEmpty ? null : host));
+                SonyDiscovery().find(
+                  cameraHost: host.isEmpty ? null : host,
+                  sourceAddress: widget.sourceAddress,
+                ));
       }
       if (!mounted || generation != _generation) {
         await attempt.close();
         return;
       }
+      stage = 'liveview_session';
       await view.start(description);
       if (!mounted || generation != _generation) {
         await attempt.close();
         return;
       }
       if (_frame == null) setState(() => _status = '控制会话已建立，等待首帧…');
-    } catch (_) {
+    } catch (error) {
+      debugPrint('SonyLiveView stage=$stage error=${error.runtimeType}');
       await attempt.close();
       if (mounted && generation == _generation) {
         setState(() {
           _running = false;
-          _status = '无法开始取景。请检查相机连接模式；可在下方填入相机地址后重试。';
+          _status = stage == 'discovery'
+              ? '未能发现相机。请确认连接模式，或输入相机设备描述地址重试。'
+              : '未能建立取景会话。请检查相机连接模式后重试。';
         });
       }
     }

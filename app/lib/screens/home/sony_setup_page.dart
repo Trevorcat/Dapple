@@ -234,6 +234,9 @@ class _SonySetupPageState extends State<SonySetupPage> {
                       MaterialPageRoute<void>(
                         builder: (_) => SonyViewfinderPage(
                           initialHost: connection.cameraHost,
+                          sourceAddress: connection.serverHost.isEmpty
+                              ? null
+                              : connection.serverHost,
                           platform: connection.platform,
                         ),
                       ),

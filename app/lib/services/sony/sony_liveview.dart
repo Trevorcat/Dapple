@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:xml/xml.dart';
 
 class SonyPtpPacket {
@@ -675,23 +676,87 @@ class SonyLiveView {
 }
 
 class SonyDiscovery {
-  SonyDiscovery({this.timeout = const Duration(seconds: 5), this.port = 1900});
+  SonyDiscovery({
+    this.timeout = const Duration(seconds: 5),
+    this.port = 1900,
+    this.onDiagnostic,
+    this.interfaces,
+  });
   final Duration timeout;
   final int port;
-  Future<Uri> find({String? cameraHost}) async {
+  final void Function(String message)? onDiagnostic;
+  final Future<List<NetworkInterface>> Function()? interfaces;
+
+  void _trace(String stage, [String detail = '']) {
+    final message =
+        'SonyDiscovery stage=$stage${detail.isEmpty ? '' : ' $detail'}';
+    if (onDiagnostic != null) {
+      onDiagnostic!(message);
+    } else {
+      debugPrint(message);
+    }
+  }
+
+  static Future<List<NetworkInterface>> _wifiInterfaces() async => [
+    for (final iface in await NetworkInterface.list(
+      type: InternetAddressType.IPv4,
+    ))
+      if ([
+        'wlan',
+        'wifi',
+        'ap',
+        'swlan',
+        'softap',
+        'eth',
+        'en',
+        'bridge',
+      ].any(iface.name.toLowerCase().startsWith))
+        iface,
+  ];
+
+  static String _parseReason(Object error) {
+    if (error is! FormatException) return error.runtimeType.toString();
+    return switch (error.message) {
+      'Camera does not advertise a live-view URL' => 'missing_liveview_url',
+      'Camera does not advertise a DigitalImaging description' =>
+        'missing_digital_imaging',
+      'Malformed camera XML' => 'malformed_xml',
+      'Discovery description limit' => 'description_limit',
+      _ => 'invalid_description',
+    };
+  }
+
+  Future<Uri> find({String? cameraHost, String? sourceAddress}) async {
     if (cameraHost != null) {
       SonyDescription.localUrl(Uri.parse('http://$cameraHost/'), '');
     }
-    final socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+    InternetAddress? source;
+    if (sourceAddress != null && sourceAddress.isNotEmpty) {
+      SonyDescription.localUrl(Uri.parse('http://$sourceAddress/'), '');
+      source = InternetAddress(sourceAddress);
+    }
+    final socket = await RawDatagramSocket.bind(
+      source ?? InternetAddress.anyIPv4,
+      0,
+    );
     final client = HttpClient()..connectionTimeout = timeout;
     final candidates = <Uri>{};
     final found = Completer<Uri>();
+    var closed = false;
+    var lastStage = 'udp_response';
+    void trace(String stage, [String detail = '']) {
+      if (!closed) _trace(stage, detail);
+    }
+
     Future<void> probe(Uri uri) async {
+      var stage = 'description_http';
       try {
         final request = await client.getUrl(uri).timeout(timeout);
         request.followRedirects = false;
         final response = await request.close().timeout(timeout);
+        trace(stage, 'status=${response.statusCode}');
         if (response.statusCode != 200) return;
+        stage = 'description_body';
         final bytes = BytesBuilder();
         await for (final chunk in response.timeout(timeout)) {
           if (bytes.length + chunk.length > 1024 * 1024) {
@@ -699,16 +764,30 @@ class SonyDiscovery {
           }
           bytes.add(chunk);
         }
+        trace(stage, 'bytes=${bytes.length}');
+        stage = 'description_parse';
         SonyDescription.parse(uri, utf8.decode(bytes.takeBytes()));
+        trace(stage, 'result=accepted');
         if (!found.isCompleted) found.complete(uri);
-      } catch (_) {}
+      } catch (error) {
+        lastStage = stage;
+        trace(
+          stage,
+          'error=${error.runtimeType} reason=${_parseReason(error)}',
+        );
+      }
     }
 
     final sub = socket.listen((event) {
       if (event != RawSocketEvent.read) return;
       final d = socket.receive();
       if (d == null) return;
-      if (cameraHost != null && d.address.address != cameraHost) return;
+      if (cameraHost != null && d.address.address != cameraHost) {
+        trace('udp_response', 'result=other_peer');
+        return;
+      }
+      lastStage = 'location';
+      trace('udp_response', 'bytes=${d.data.length}');
       try {
         final text = utf8.decode(d.data);
         final m = RegExp(
@@ -716,31 +795,80 @@ class SonyDiscovery {
           caseSensitive: false,
           multiLine: true,
         ).firstMatch(text);
-        if (m == null) return;
+        if (m == null) {
+          trace('location', 'result=absent');
+          return;
+        }
         final uri = Uri.parse(m.group(1)!);
         SonyDescription.localUrl(
           Uri.parse('http://${d.address.address}/'),
           uri.toString(),
         );
+        trace('location', 'result=accepted');
+        lastStage = 'description_http';
         if (!found.isCompleted &&
             candidates.length < 16 &&
             candidates.add(uri)) {
           unawaited(probe(uri));
         }
-      } catch (_) {}
+      } catch (error) {
+        trace('location', 'result=rejected error=${error.runtimeType}');
+      }
     });
     try {
-      final host = cameraHost ?? '239.255.255.250';
       final message =
-          'M-SEARCH * HTTP/1.1\r\nHOST: $host:$port\r\nMAN: "ssdp:discover"\r\nMX: 2\r\nST: ssdp:all\r\n\r\n';
-      socket.send(utf8.encode(message), InternetAddress(host), port);
+          'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 2\r\nST: ssdp:all\r\n\r\n';
+      final bytes = utf8.encode(message);
+      if (cameraHost != null) {
+        final sent = socket.send(bytes, InternetAddress(cameraHost), port);
+        trace('unicast_send', 'bytes=$sent');
+      }
+      // Multicast must leave through a local Wi-Fi/AP interface, rather than
+      // Android's default cellular route. A known FTP peer remains the filter.
+      try {
+        final sources = source != null
+            ? [source]
+            : [
+                for (final iface
+                    in await (interfaces?.call() ?? _wifiInterfaces()))
+                  ...iface.addresses.where(
+                    (a) => a.type == InternetAddressType.IPv4,
+                  ),
+              ];
+        for (final address in sources) {
+          try {
+            socket.setRawOption(
+              RawSocketOption(
+                RawSocketOption.levelIPv4,
+                RawSocketOption.IPv4MulticastInterface,
+                address.rawAddress,
+              ),
+            );
+            final sent = socket.send(
+              bytes,
+              InternetAddress('239.255.255.250'),
+              port,
+            );
+            trace(
+              'multicast_send',
+              'source=${source == null ? 'wifi_interface' : 'explicit'} bytes=$sent',
+            );
+          } catch (error) {
+            trace('multicast_send', 'error=${error.runtimeType}');
+          }
+        }
+      } catch (error) {
+        trace('multicast_interfaces', 'error=${error.runtimeType}');
+      }
       return await found.future.timeout(
         timeout,
-        onTimeout: () => throw TimeoutException(
-          'Camera discovery timed out; enter the camera description URL or check the shared Wi-Fi network',
-        ),
+        onTimeout: () {
+          trace('timeout', 'last=$lastStage');
+          throw TimeoutException('Camera discovery timed out at $lastStage');
+        },
       );
     } finally {
+      closed = true;
       await sub.cancel();
       socket.close();
       client.close(force: true);

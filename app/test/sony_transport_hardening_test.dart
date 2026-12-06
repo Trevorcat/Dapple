@@ -75,11 +75,13 @@ void main() {
     final camera = await LoopbackCamera.open();
     final udp = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
     String? search;
+    String? source;
     final sub = udp.listen((event) {
       if (event != RawSocketEvent.read) return;
       final d = udp.receive();
       if (d == null) return;
       search = utf8.decode(d.data);
+      source = d.address.address;
       udp.send(
         utf8.encode(
           'HTTP/1.1 200 OK\r\nLOCATION: http://127.0.0.1:${camera.http.port}/not-a-camera\r\n\r\n',
@@ -97,14 +99,88 @@ void main() {
     });
     try {
       expect(
-        await SonyDiscovery(port: udp.port).find(cameraHost: '127.0.0.1'),
+        await SonyDiscovery(port: udp.port)
+            .find(cameraHost: '127.0.0.1', sourceAddress: '127.0.0.1'),
         camera.description,
       );
       expect(search, contains('ST: ssdp:all'));
+      expect(search, contains('HOST: 239.255.255.250:1900\r\n'));
+      expect(source, '127.0.0.1');
     } finally {
       await sub.cancel();
       udp.close();
       await camera.close();
+    }
+  });
+  test('discovery identifies HTTP and XML failures without exposing location or contents', () async {
+    final http = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final udp = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final diagnostics = <String>[];
+    var requests = 0;
+    http.listen((request) async {
+      requests++;
+      if (request.uri.path == '/status') {
+        request.response.statusCode = 503;
+      } else if (request.uri.path == '/large') {
+        request.response.add(List.filled(1024 * 1024 + 1, 32));
+      } else {
+        request.response.write(
+          '<root><password>secret-credential</password></root>',
+        );
+      }
+      await request.response.close();
+    });
+    final sub = udp.listen((event) {
+      if (event != RawSocketEvent.read) return;
+      final packet = udp.receive();
+      if (packet == null) return;
+      for (final location in [
+        'http://203.0.113.2/dd?password=secret-credential',
+        'http://u:secret-credential@127.0.0.1:${http.port}/dd',
+        'http://127.0.0.1:${http.port}/status?password=secret-credential',
+        'http://127.0.0.1:${http.port}/xml?password=secret-credential',
+        'http://127.0.0.1:${http.port}/large?password=secret-credential',
+      ]) {
+        udp.send(
+          utf8.encode('HTTP/1.1 200 OK\r\nLOCATION: $location\r\n\r\n'),
+          packet.address,
+          packet.port,
+        );
+      }
+    });
+    try {
+      await expectLater(
+        SonyDiscovery(
+          port: udp.port,
+          timeout: const Duration(milliseconds: 400),
+          onDiagnostic: diagnostics.add,
+          interfaces: () async => [],
+        ).find(cameraHost: '127.0.0.1'),
+        throwsA(isA<TimeoutException>()),
+      );
+      expect(requests, 3);
+      final log = diagnostics.join('\n');
+      expect(log, contains('stage=location result=rejected'));
+      expect(log, contains('stage=description_http status=503'));
+      expect(
+        log,
+        contains(
+          'stage=description_parse error=FormatException reason=missing_liveview_url',
+        ),
+      );
+      expect(
+        log,
+        contains(
+          'stage=description_body error=FormatException reason=description_limit',
+        ),
+      );
+      expect(log, isNot(contains('secret-credential')));
+      expect(log, isNot(contains('http://')));
+      expect(log, isNot(contains('<root>')));
+    } finally {
+      await sub.cancel();
+      udp.close();
+      await http.close(force: true);
     }
   });
   test(
