@@ -169,12 +169,13 @@ class ConnCard extends StatelessWidget {
     final busy = state is CameraPairing || state is CameraConnecting;
     final failed = state is CameraFailed ? state : null;
     final online = ready?.online == true;
+    final big = MediaQuery.textScalerOf(context).scale(1) > 1.4;
     final status = busy
         ? '正在连接'
         : failed != null
         ? failed.message
         : ready != null
-        ? (online ? (ready.receiving ? '已连接 · 自动收图' : '已连接') : '已配对 · 待连接')
+        ? (online ? (ready.receiving && big ? '已连接 · 自动收图' : '已连接') : '已配对 · 待连接')
         : '连接后自动收图';
     final liveView = d.capabilities.liveView;
     final action = busy
@@ -194,7 +195,6 @@ class ConnCard extends StatelessWidget {
       }
     }
 
-    final big = MediaQuery.textScalerOf(context).scale(1) > 1.4;
     return Semantics(
       container: true,
       label: '$title，$status',
@@ -235,13 +235,15 @@ class ConnCard extends StatelessWidget {
                   ? DIconButton(online && liveView ? DI.viewfinder : DI.camera, key: ValueKey(actionKey), label: action, onPressed: act)
                   : ActionChip32(action, key: ValueKey(actionKey), onPressed: act),
             // A state button, labelled (guidelines 10.5: switches live in settings rows). The sheet holds the same choice.
-            if (ready != null && !big)
+            if (ready != null && !big) ...[
+              const SizedBox(width: Sp.s),
               FilterChip32(
                 '自动收图',
                 key: const ValueKey('camera-auto-receive-card'),
                 selected: ready.receiving || d.automaticReceive,
                 onTap: () => session!.setAutomaticReceive(!(ready.receiving || d.automaticReceive)),
               ),
+            ],
           ],
         ),
       ),
