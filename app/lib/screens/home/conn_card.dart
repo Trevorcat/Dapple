@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import '../../models.dart';
 import '../../services/usb_ingest.dart';
 import '../../state/app_state.dart';
-import '../../camera/camera_session.dart';
+import '../../camera/session/camera_session.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/controls.dart';
 import '../../widgets/icons.dart';
@@ -73,11 +73,11 @@ class ConnCard extends StatelessWidget {
       );
     }
     if (!wired && !app.needsMediaPermission && cameraActionsAvailable(app)) {
-      final sony = app.cameraOrNull;
-      if (sony != null) {
+      final session = app.cameraOrNull;
+      if (session != null) {
         return ListenableBuilder(
-          listenable: sony,
-          builder: (context, _) => _cameraCard(context, sony),
+          listenable: session,
+          builder: (context, _) => _cameraCard(context, session),
         );
       }
       return _cameraCard(context, null);
@@ -157,48 +157,43 @@ class ConnCard extends StatelessWidget {
     );
   }
 
-  Widget _cameraCard(BuildContext context, CameraSession? sony) {
+  /// One row: dot, name and state, one action, and the receive switch.
+  Widget _cameraCard(BuildContext context, CameraSession? session) {
     final c = context.c;
-    final network = sony?.networkConnected == true;
-    final busy = sony?.connectionBusy == true;
-    final failed = sony?.error != null;
-    final title = sony?.selectedDevice?.name ?? '相机连接';
-    final receive = !app.settings.ftpEnabled
-        ? '自动收图已关闭'
-        : app.ftpAuthenticated > 0 || sony?.ftpAuthenticated == true
-        ? '照片接收已连接'
-        : app.ftpRunning
-        ? '等待相机传图'
-        : '接收尚未启动';
-    final view = switch (sony?.viewfinderPhase) {
-      SonyViewfinderPhase.connecting => '正在连接取景',
-      SonyViewfinderPhase.waitingForFrame => '等待画面',
-      SonyViewfinderPhase.streaming => '取景中',
-      SonyViewfinderPhase.failed => '取景未完成',
-      _ => null,
-    };
+    final state = session?.state;
+    final d = state?.details ?? CameraDetails.empty;
+    final brand = d.brand.isEmpty ? '相机' : d.brand;
+    final title = d.cameraName ?? brand;
+    final ready = state is CameraReady ? state : null;
+    final busy = state is CameraPairing || state is CameraConnecting;
+    final failed = state is CameraFailed ? state : null;
+    final online = ready?.online == true;
     final status = busy
-        ? sony!.status
-        : failed
-        ? '连接未完成，请打开连接设置重试'
-        : [
-            network
-                ? '相机已连接'
-                : sony?.selectedDevice != null
-                ? '相机待连接'
-                : '连接后自动收图',
-            if (sony?.selectedDevice != null || app.ftpRunning) receive,
-            ?view,
-          ].join(' · ');
+        ? '正在连接'
+        : failed != null
+        ? failed.message
+        : ready != null
+        ? (online ? (ready.receiving ? '已连接 · 自动收图' : '已连接') : '已配对 · 待连接')
+        : '连接后自动收图';
+    final liveView = d.capabilities.liveView;
+    final action = busy
+        ? null
+        : failed != null
+        ? '重试'
+        : online && liveView
+        ? '取景'
+        : '连接';
+    final actionKey = online && liveView && failed == null ? 'camera-liveview' : 'camera-connect';
     void act() {
       if (busy) return;
-      if (network) {
+      if (online && liveView && failed == null) {
         openCameraViewfinder(context, app);
       } else {
         connectCameraAndReceive(context, app);
       }
     }
 
+    final big = MediaQuery.textScalerOf(context).scale(1) > 1.4;
     return Semantics(
       container: true,
       label: '$title，$status',
@@ -206,87 +201,54 @@ class ConnCard extends StatelessWidget {
         key: const ValueKey('conn-card'),
         margin: const EdgeInsets.symmetric(horizontal: Sp.l),
         constraints: const BoxConstraints(minHeight: 64),
-        decoration: BoxDecoration(
-          color: c.surface,
-          borderRadius: BorderRadius.circular(Rd.card),
-        ),
+        decoration: BoxDecoration(color: c.surface, borderRadius: BorderRadius.circular(Rd.card)),
         clipBehavior: Clip.antiAlias,
-        child: Material(
-          color: Colors.transparent,
-          child: InkWell(
-            key: const ValueKey('conn-card-tap'),
-            onTap: busy ? null : act,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(Sp.l, Sp.s, 0, Sp.s),
-              child: Row(
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.only(right: Sp.m),
-                    child: Dot(
-                      busy
-                          ? c.accent
-                          : failed
-                          ? c.warn
-                          : network
-                          ? c.okIcon
-                          : Fx.disconnected,
-                    ),
-                  ),
-                  Expanded(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: T.body17(c.text),
-                        ),
-                        Text(
-                          status,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: T.small(
-                            failed ? c.warn : c.text2,
-                            tabular: true,
-                          ),
-                        ),
-                        if (app.arrivingProgress != null && app.ftpRunning) ...[
-                          const SizedBox(height: Sp.xs),
-                          DProgress(app.arrivingProgress!),
-                        ],
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: Sp.xs),
-                  if (MediaQuery.textScalerOf(context).scale(1) > 1.4)
-                    DIconButton(
-                      network ? DI.viewfinder : DI.camera,
-                      key: ValueKey(
-                        network ? 'camera-liveview' : 'camera-connect',
-                      ),
-                      label: network ? '取景' : '连接相机',
-                      onPressed: busy ? null : act,
-                    )
-                  else
-                    ActionChip32(
-                      network ? '取景' : '连接相机',
-                      key: ValueKey(
-                        network ? 'camera-liveview' : 'camera-connect',
-                      ),
-                      onPressed: busy ? null : act,
-                    ),
-                  DIconButton(
-                    DI.more,
-                    key: const ValueKey('camera-more'),
-                    label: '管理相机',
-                    onPressed: () => openCameraSetup(context, app),
-                  ),
-                ],
+        padding: const EdgeInsets.fromLTRB(Sp.l, Sp.s, Sp.s, Sp.s),
+        child: Row(
+          children: [
+            Padding(
+              padding: const EdgeInsets.only(right: Sp.m),
+              child: Dot(busy ? c.accent : failed != null ? c.warn : online ? c.okIcon : Fx.disconnected),
+            ),
+            Expanded(
+              child: GestureDetector(
+                key: const ValueKey('conn-card-tap'),
+                behavior: HitTestBehavior.opaque,
+                onTap: () => openCameraSetup(context, app),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(title, maxLines: 1, overflow: TextOverflow.ellipsis, style: T.body17(c.text)),
+                    Text(status, maxLines: 2, overflow: TextOverflow.ellipsis, style: T.small(failed != null ? c.warn : c.text2, tabular: true)),
+                    if (online && app.arrivingProgress != null) ...[
+                      const SizedBox(height: Sp.xs),
+                      DProgress(app.arrivingProgress!),
+                    ],
+                  ],
+                ),
               ),
             ),
-          ),
+            if (action != null)
+              big
+                  ? DIconButton(online && liveView ? DI.viewfinder : DI.camera, key: ValueKey(actionKey), label: action, onPressed: act)
+                  : ActionChip32(action, key: ValueKey(actionKey), onPressed: act),
+            if (ready != null) ...[
+              const SizedBox(width: Sp.s),
+              SizedBox(
+                height: kHit,
+                child: Center(
+                  child: DSwitch(
+                    key: const ValueKey('camera-auto-receive-card'),
+                    label: '自动收图',
+                    value: ready.receiving || d.automaticReceive,
+                    onChanged: (v) => session!.setAutomaticReceive(v),
+                  ),
+                ),
+              ),
+              const SizedBox(width: Sp.s),
+            ],
+          ],
         ),
       ),
     );
