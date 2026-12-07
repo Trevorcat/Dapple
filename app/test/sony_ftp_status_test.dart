@@ -1,4 +1,4 @@
-import 'package:dapple/services/ftp_ingest.dart';
+import 'package:dapple/camera/receiver/ftp_backend.dart';
 import 'package:dapple/state/app_state.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/services.dart';
@@ -8,6 +8,8 @@ void main() {
   setUp(() {
     for (final channel in [
       'dapple/sony',
+      'dapple/net',
+      'dapple/net_events',
       'dapple/sony_events',
       'dapple/ftp_events',
     ]) {
@@ -22,10 +24,10 @@ void main() {
       addTearDown(app.dispose);
       app.settings.ftpEnabled = true;
       app.ftpRunning = true;
-      await app.sony.pauseReceiver!();
+      await app.receiver.pause();
       expect(app.ftpRunning, isFalse);
       expect(app.settings.ftpEnabled, isTrue);
-      await app.sony.stopReceiver!();
+      await app.receiver.setEnabled(false);
       expect(app.settings.ftpEnabled, isFalse);
     },
   );

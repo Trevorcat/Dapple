@@ -1,19 +1,20 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:dapple/state/sony_connection.dart';
-import 'package:dapple/services/ftp_ingest.dart';
-import 'package:dapple/services/sony/sony_controller.dart';
+import 'package:dapple/camera/camera_session.dart';import 'package:dapple/camera/receiver/ftp_backend.dart';
+import 'package:dapple/camera/sony/ble/sony_ble.dart';
+import 'package:dapple/camera/net/network_platform.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'support/camera_fakes.dart';
 import 'package:flutter/services.dart';
 
-class MemorySonyPlatform extends ChannelSonyCameraPlatform {
+class MemorySonyPlatform extends TestPlatform {
   String? saved;
   int scans = 0, releases = 0, disconnects = 0;
-  Completer<Map<String, dynamic>>? hotspot;
+  Completer<HotspotInfo>? hotspot;
   int hotspotCreates = 0;
   Object? hotspotError;
-  List<Map<dynamic, dynamic>> addresses = [
+  List<Map<dynamic, dynamic>> addressRows = [
     {'iface': 'wlan2', 'ip': '192.168.1.2', 'hotspot': true},
   ];
   final source = StreamController<Map<dynamic, dynamic>>.broadcast();
@@ -43,17 +44,17 @@ class MemorySonyPlatform extends ChannelSonyCameraPlatform {
   }
 
   @override
-  Future<Map<String, dynamic>> createHotspot() {
+  Future<HotspotInfo> createHotspot() {
     hotspotCreates++;
     if (hotspotError != null) return Future.error(hotspotError!);
     return hotspot!.future;
   }
 
   @override
-  Future<List<Map<dynamic, dynamic>>> networkAddresses() async => addresses;
+  Future<List<Map<dynamic, dynamic>>> networkAddresses() async => addressRows;
 }
 
-class PairedCamera extends SonyController {
+class PairedCamera extends SonyBle {
   PairedCamera(super.platform) {
     slots = [''];
   }
@@ -73,6 +74,9 @@ class PairedCamera extends SonyController {
     connects++;
     connectionPaired = true;
   }
+
+  @override
+  Future<String> readCameraUuid() async => 'uuid:paired';
 
   @override
   Future<void> prepareRemoteControl() async {
@@ -102,12 +106,12 @@ void main() {
     () async {
       final platform = MemorySonyPlatform()
         ..hotspotError = PlatformException(code: 'hotspot_unsupported');
-      final state = SonyConnection(
+      final state = buildSession(
         platform: platform,
         controller: PairedCamera(platform),
         automaticHotspot: true,
         startReceiver: () async =>
-            const SonyReceiverInfo('192.168.1.2', 2121, 'u', 'p'),
+            const ReceiverInfo('192.168.1.2', 2121, 'u', 'p'),
       )..slot = 1;
       await state.configure();
       expect(state.error, contains('Dapple 没能自动开启手机热点'));
@@ -123,7 +127,7 @@ void main() {
     () async {
       final platform = MemorySonyPlatform()
         ..saved = jsonEncode({'cameraHost': '192.168.0.9'});
-      final state = SonyConnection(
+      final state = buildSession(
         platform: platform,
         initialReceiverStatus: FtpStatus(
           running: true,
@@ -131,7 +135,7 @@ void main() {
           peers: ['192.168.1.5'],
         ),
         startReceiver: () async =>
-            const SonyReceiverInfo('192.168.1.2', 2121, 'dapple', 'password'),
+            const ReceiverInfo('192.168.1.2', 2121, 'dapple', 'password'),
       );
       await state.initialize(reconnect: false);
       expect(state.ftpAuthenticated, isTrue);
@@ -164,11 +168,11 @@ void main() {
           ]),
         });
       final camera = PairedCamera(platform);
-      final state = SonyConnection(
+      final state = buildSession(
         platform: platform,
         controller: camera,
         startReceiver: () async =>
-            const SonyReceiverInfo('192.168.1.2', 2121, 'dapple', 'password'),
+            const ReceiverInfo('192.168.1.2', 2121, 'dapple', 'password'),
       );
       await state.initialize(reconnect: false);
       await state.connect(state.selectedDevice!, restore: true);
@@ -193,10 +197,10 @@ void main() {
           'paired': true,
           'configured': false,
         });
-      final state = SonyConnection(
+      final state = buildSession(
         platform: platform,
         startReceiver: () async =>
-            const SonyReceiverInfo('192.168.1.2', 2121, 'dapple', 'password'),
+            const ReceiverInfo('192.168.1.2', 2121, 'dapple', 'password'),
       );
       await state.initialize(reconnect: false);
       expect(state.selectedDevice?.id, 'camera-1');
@@ -211,9 +215,9 @@ void main() {
   );
 
   test('selects an existing Dapple slot before an empty slot and never an unrelated slot', () {
-    expect(SonyConnection.safeSlot(['Studio', '', 'Dapple']), 3);
-    expect(SonyConnection.safeSlot(['Studio', '\u0000', 'Other']), isNull);
-    expect(SonyConnection.safeSlot(['Studio', 'Other']), isNull);
+    expect(FtpSlots.safe(['Studio', '', 'Dapple']), 3);
+    expect(FtpSlots.safe(['Studio', '\u0000', 'Other']), isNull);
+    expect(FtpSlots.safe(['Studio', 'Other']), isNull);
   });
 
   test(
@@ -222,13 +226,13 @@ void main() {
       final platform = MemorySonyPlatform();
       final camera = PairedCamera(platform)..slots = ['FTP1', '\u0000'];
       var receiverStarts = 0;
-      final state = SonyConnection(
+      final state = buildSession(
         platform: platform,
         controller: camera,
         automaticHotspot: false,
         startReceiver: () async {
           receiverStarts++;
-          return const SonyReceiverInfo(
+          return const ReceiverInfo(
             '192.168.1.2',
             2121,
             'dapple',
@@ -259,11 +263,11 @@ void main() {
       final camera = PairedCamera(platform)
         ..slots = ['FTP1', 'Studio', '\u0000'];
       final state =
-          SonyConnection(
+          buildSession(
               platform: platform,
               controller: camera,
               automaticHotspot: false,
-              startReceiver: () async => const SonyReceiverInfo(
+              startReceiver: () async => const ReceiverInfo(
                 '192.168.1.2',
                 2121,
                 'dapple',
@@ -300,10 +304,10 @@ void main() {
   test('TCP clients alone do not mean authenticated camera', () async {
     final platform = MemorySonyPlatform();
     final ftp = StreamController<FtpEvent>.broadcast();
-    final state = SonyConnection(
+    final state = buildSession(
       platform: platform,
       startReceiver: () async =>
-          const SonyReceiverInfo('192.168.1.2', 2121, 'dapple', 'password'),
+          const ReceiverInfo('192.168.1.2', 2121, 'dapple', 'password'),
       receiverEvents: ftp.stream,
     );
     ftp.add(FtpEvent('clients', count: 1));
@@ -320,10 +324,10 @@ void main() {
     () async {
       final platform = MemorySonyPlatform();
       final ftp = StreamController<FtpEvent>.broadcast();
-      final state = SonyConnection(
+      final state = buildSession(
         platform: platform,
         startReceiver: () async =>
-            const SonyReceiverInfo('192.168.1.2', 2121, 'dapple', 'password'),
+            const ReceiverInfo('192.168.1.2', 2121, 'dapple', 'password'),
         receiverEvents: ftp.stream,
       );
       ftp.add(FtpEvent('authenticated', peer: '192.168.1.5'));
@@ -342,22 +346,18 @@ void main() {
     'cancelling during hotspot creation releases the late reservation',
     () async {
       final platform = MemorySonyPlatform()
-        ..hotspot = Completer<Map<String, dynamic>>();
-      final state = SonyConnection(
+        ..hotspot = Completer<HotspotInfo>();
+      final state = buildSession(
         platform: platform,
         controller: PairedCamera(platform),
         automaticHotspot: true,
         startReceiver: () async =>
-            const SonyReceiverInfo('192.168.1.2', 2121, 'dapple', 'password'),
+            const ReceiverInfo('192.168.1.2', 2121, 'dapple', 'password'),
       )..slot = 1;
       final configuring = state.configure();
       await Future<void>.delayed(Duration.zero);
       await state.disconnect();
-      platform.hotspot!.complete({
-        'ssid': 'ap',
-        'password': 'password',
-        'ip': '192.168.1.2',
-      });
+      platform.hotspot!.complete(const HotspotInfo('ap', 'password', '192.168.1.2'));
       await configuring;
       expect(platform.releases, 1);
       expect(state.hotspotOwned, isFalse);
@@ -372,11 +372,11 @@ void main() {
     final platform = MemorySonyPlatform(),
         camera = PairedCamera(MemorySonyPlatform());
     final state =
-        SonyConnection(
+        buildSession(
             platform: platform,
             controller: camera,
             automaticHotspot: false,
-            startReceiver: () async => const SonyReceiverInfo(
+            startReceiver: () async => const ReceiverInfo(
               '192.168.1.2',
               2121,
               'dapple',

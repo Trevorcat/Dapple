@@ -1,6 +1,6 @@
 import 'dart:typed_data';
 
-import 'package:dapple/services/sony/sony_frame_metadata.dart';
+import 'package:dapple/camera/sony/ptp/sony_frame_metadata.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 // Synthetic wire data only. Integers in rect records are x, y, height, width.

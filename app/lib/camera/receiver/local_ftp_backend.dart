@@ -3,21 +3,20 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
-import 'package:path/path.dart' as p;
-
-import 'ftp_ingest.dart';
-import 'ingest.dart';
+import 'package:path/path.dart' as p;import 'ftp_backend.dart';
+import '../net/local_network.dart';
+import '../../services/ingest.dart';
 
 /// Foreground-only FTP receiver. Partial uploads are never visible to ingest.
 class LocalFtpBackend implements FtpBackend {
   LocalFtpBackend({
     required this.root,
-    this.addressProvider,
+    this.network,
     this.timeout = const Duration(seconds: 30),
     this.maxUploadBytes = 2 * 1024 * 1024 * 1024,
   });
   final Directory root;
-  final Future<List<FtpAddress>> Function()? addressProvider;
+  final LocalNetwork? network;
   final Duration timeout;
   final int maxUploadBytes;
   final _events = StreamController<FtpEvent>.broadcast();
@@ -116,7 +115,7 @@ class LocalFtpBackend implements FtpBackend {
     peers: _clients.where((e) => e.authenticated).map((e) => e.peer).toList(),
     port: _server?.port ?? 0,
     root: root.path,
-    addresses: await addressProvider?.call() ?? [],
+    addresses: await network?.addresses() ?? [],
   );
   @override
   Future<List<IncomingFile>> listInbox() async {

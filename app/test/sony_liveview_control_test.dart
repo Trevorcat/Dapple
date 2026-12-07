@@ -1,8 +1,8 @@
 import 'dart:typed_data';
 
-import 'package:dapple/services/sony/sony_control.dart';
-import 'package:dapple/services/sony/sony_liveview.dart';
-import 'package:dapple/services/sony/sony_properties.dart';
+import 'package:dapple/camera/sony/ptp/sony_control.dart';
+import 'package:dapple/camera/sony/ptp/sony_liveview.dart';
+import 'package:dapple/camera/sony/ptp/sony_properties.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 // In-memory property transport: no sockets or camera data.
@@ -44,7 +44,7 @@ Uint8List _syntheticFrame({bool metadata = true}) {
 void main() {
   test('nonempty payload has independent request/start/end bytes', () {
     expect(
-      SonyPtpSession.controlPackets(SonyControlCommand.pressS1(), 0x12345678),
+      SonyPtpDecode.controlPackets(SonyControlCommand.pressS1(), 0x12345678),
       [
         [
           22,
@@ -76,7 +76,7 @@ void main() {
     );
   });
   test('empty shooting payload sends only phase-one request', () {
-    expect(SonyPtpSession.controlPackets(SonyControlCommand.shoot(), 1), [
+    expect(SonyPtpDecode.controlPackets(SonyControlCommand.shoot(), 1), [
       [22, 0, 0, 0, 6, 0, 0, 0, 1, 0, 0, 0, 7, 146, 1, 0, 0, 0, 199, 210, 0, 0],
     ]);
   });

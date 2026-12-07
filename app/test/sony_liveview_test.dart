@@ -3,7 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:dapple/services/sony/sony_liveview.dart';
+import 'package:dapple/camera/sony/ptp/sony_liveview.dart';
 
 void main() {
   test('property failures expose only structural offset code type and form diagnostics', () {
@@ -29,7 +29,7 @@ void main() {
       9,
     ]);
     try {
-      SonyPtpSession.propertyLiveViewUrl(bytes);
+      SonyPtpDecode.propertyLiveViewUrl(bytes);
       fail('Unknown form must fail');
     } on FormatException catch (error) {
       expect(error.toString(), contains('reason=unknown_form'));
@@ -66,18 +66,18 @@ void main() {
       for (final record in records) ...record,
     ]);
     final valid = dataset([urlRecord()]);
-    expect(SonyPtpSession.propertyLiveViewUrl(valid), url);
+    expect(SonyPtpDecode.propertyLiveViewUrl(valid), url);
     // Actual alpha7R V firmware 4.00 D278 uses a counted UTF-16 URL without a
     // trailing NUL. The next property starts immediately after that count.
     expect(
-      SonyPtpSession.propertyLiveViewUrl(dataset([
+      SonyPtpDecode.propertyLiveViewUrl(dataset([
         urlRecord(terminated: false),
         [1, 0x50, 4, 0, 1, 1, 0, 0, 1, 0, 0],
       ])),
       url,
     );
     expect(
-      SonyPtpSession.propertyLiveViewUrl(
+      SonyPtpDecode.propertyLiveViewUrl(
         dataset([
           // A known shutter control can be present even if the supported
           // control list is incomplete; its four reserved bytes are not values.
@@ -89,14 +89,14 @@ void main() {
     );
     for (var end = 0; end < valid.length; end++) {
       expect(
-        () => SonyPtpSession.propertyLiveViewUrl(
+        () => SonyPtpDecode.propertyLiveViewUrl(
           Uint8List.sublistView(valid, 0, end),
         ),
         throwsFormatException,
       );
     }
     expect(
-      SonyPtpSession.propertyLiveViewUrl(
+      SonyPtpDecode.propertyLiveViewUrl(
         dataset([
           [0xfa, 0xd2, 2, 0, 0, 1, 0, 0, 0, 0, 0],
           [1, 0x50, 4, 0, 1, 1, 0, 0, 1, 0, 2, 1, 0, 1, 0, 1, 0, 1, 0],
@@ -108,11 +108,11 @@ void main() {
     );
     expect(
       () =>
-          SonyPtpSession.propertyLiveViewUrl(dataset([urlRecord(enabled: 0)])),
+          SonyPtpDecode.propertyLiveViewUrl(dataset([urlRecord(enabled: 0)])),
       throwsUnsupportedError,
     );
     expect(
-      () => SonyPtpSession.propertyLiveViewUrl(
+      () => SonyPtpDecode.propertyLiveViewUrl(
         dataset([urlRecord(), urlRecord()]),
       ),
       throwsFormatException,
@@ -146,7 +146,7 @@ void main() {
     'reject truncated Sony capability dataset and required secure transports',
     () {
       expect(
-        () => SonyPtpSession.validateExtendedInfo(Uint8List.fromList([1])),
+        () => SonyPtpDecode.validateExtendedInfo(Uint8List.fromList([1])),
         throwsFormatException,
       );
       expect(

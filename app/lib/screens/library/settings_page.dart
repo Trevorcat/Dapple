@@ -2,8 +2,8 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 
+import '../../camera/net/local_network.dart';
 import '../../editor/panel_layout.dart';
-import '../../services/ftp_ingest.dart';
 
 import '../../model/catalog.dart';
 import '../../model/params.dart';

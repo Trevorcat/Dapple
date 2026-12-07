@@ -1,7 +1,7 @@
 import 'dart:typed_data';
 
-import 'package:dapple/services/sony/sony_liveview.dart';
-import 'package:dapple/services/sony/sony_properties.dart';
+import 'package:dapple/camera/sony/ptp/sony_liveview.dart';
+import 'package:dapple/camera/sony/ptp/sony_properties.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 List<int> le(int value, int width) => [
@@ -181,7 +181,7 @@ void main() {
     expect(parsed.properties[1].ranges, isEmpty);
     expect(
       parsed.liveViewUrl,
-      SonyPtpSession.propertyLiveViewUrl(bytes, controlCodes: {0xbeef}),
+      SonyPtpDecode.propertyLiveViewUrl(bytes, controlCodes: {0xbeef}),
     );
   });
 
@@ -205,12 +205,12 @@ void main() {
             expect(parsed.liveViewUrl, url);
             expect(
               parsed.liveViewUrl,
-              SonyPtpSession.propertyLiveViewUrl(bytes),
+              SonyPtpDecode.propertyLiveViewUrl(bytes),
             );
           } else {
             expect(parsed.liveViewUrl, isNull);
             expect(
-              () => SonyPtpSession.propertyLiveViewUrl(bytes),
+              () => SonyPtpDecode.propertyLiveViewUrl(bytes),
               throwsUnsupportedError,
             );
           }

@@ -2,8 +2,8 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
-import '../../services/sony/sony_frame_metadata.dart';
-import '../../services/sony/sony_properties.dart';
+import '../../camera/sony/ptp/sony_frame_metadata.dart';
+import '../../camera/sony/ptp/sony_properties.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/icons.dart';
 

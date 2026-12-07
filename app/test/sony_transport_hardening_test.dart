@@ -4,9 +4,10 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:dapple/camera/net/ssdp.dart';
 import 'package:flutter/services.dart';
-import 'package:dapple/services/sony/sony_liveview.dart';
-import 'package:dapple/services/local_ftp_backend.dart';
+import 'package:dapple/camera/sony/ptp/sony_liveview.dart';
+import 'package:dapple/camera/receiver/local_ftp_backend.dart';
 
 void main() {
   test(
@@ -256,8 +257,11 @@ void main() {
     });
     try {
       expect(
-        await SonyDiscovery(port: udp.port, allowLoopback: true)
-            .find(cameraHost: '127.0.0.1', sourceAddress: '127.0.0.1'),
+        await SsdpDiscovery(
+          port: udp.port,
+          allowLoopback: true,
+          validate: SonyDescription.check,
+        ).locate(cameraHost: '127.0.0.1', sourceAddress: '127.0.0.1'),
         camera.description,
       );
       expect(search, contains('ST: ssdp:all'));
@@ -614,14 +618,16 @@ Future<void> checkDiscoveryFailure({
   });
   try {
     await expectLater(
-      SonyDiscovery(
+      SsdpDiscovery(
         allowLoopback: true,
         retries: 0,
         port: udp.port,
         timeout: const Duration(seconds: 2),
-        onDiagnostic: diagnostics.add,
-        interfaces: () async => [],
-      ).find(cameraHost: '127.0.0.1', sourceAddress: '127.0.0.1'),
+        validate: SonyDescription.check,
+        trace: (stage, [detail = '']) => diagnostics.add(
+          'SonyDiscovery stage=$stage${detail.isEmpty ? '' : ' $detail'}',
+        ),
+      ).locate(cameraHost: '127.0.0.1', sourceAddress: '127.0.0.1'),
       throwsA(isA<TimeoutException>()),
     );
     final log = diagnostics.join('\n');

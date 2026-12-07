@@ -145,7 +145,7 @@ extension LibraryActions on AppState {
           inbox.path,
           merged.path,
           liveDir.path,
-          ?_ftpRoot,
+          ?receiver.state.root,
           if (Platform.isAndroid)
             p.join(_docs.parent.path, 'files', 'ftp_inbox'),
         ].any((root) => p.isWithin(p.normalize(root), value));

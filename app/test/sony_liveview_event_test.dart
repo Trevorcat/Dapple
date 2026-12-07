@@ -3,8 +3,8 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:dapple/services/sony/sony_liveview.dart';
-import 'package:dapple/services/sony/sony_control.dart';
+import 'package:dapple/camera/sony/ptp/sony_liveview.dart';
+import 'package:dapple/camera/sony/ptp/sony_control.dart';
 
 void main() {
   for (final mode in [

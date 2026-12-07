@@ -28,12 +28,14 @@ import '../services/capture.dart';
 import '../services/detection.dart';
 import '../platform/usb_camera.dart';
 import '../services/ftp_ingest.dart';
-import '../services/local_ftp_backend.dart';
-import '../platform/sony_camera.dart';
-import 'sony_connection.dart';
-import '../services/sony/sony_network.dart';
-import '../services/camera_ftp_server.dart';
-import '../services/ftp_issue.dart';
+import '../camera/receiver/ftp_backend.dart';
+import '../camera/receiver/local_ftp_backend.dart';
+import '../camera/receiver/receiver.dart';
+import '../camera/net/local_network.dart';
+import '../camera/net/network_platform.dart';
+import '../camera/camera_session.dart';
+import '../camera/receiver/camera_ftp_server.dart';
+import '../camera/receiver/ftp_issue.dart';
 import '../services/usb_ingest.dart';
 import '../services/ingest.dart';
 import '../services/ingest_log.dart';
@@ -46,83 +48,11 @@ import '../services/merge_check.dart';
 import '../services/merge_engine.dart';
 import '../services/ai_masks.dart' show AiMasks;
 import '../services/session_cache.dart';
-import '../services/sony/sony_discovery.dart';
 import '../services/skin_planes.dart';
 import '../services/memory_policy.dart';
 import '../services/tool_models.dart';
 part 'library_actions.dart';
 part 'desktop_ftp_exports.dart';
-
-/// Native adapters and persistence for the shared Sony network service.
-class ProductionSonyNetworkPorts implements SonyNetworkPorts {
-  ProductionSonyNetworkPorts({
-    required this.platform,
-    required this.rememberRoute,
-  });
-
-  final ChannelSonyCameraPlatform platform;
-  final Future<void> Function(SonyCameraRoute) rememberRoute;
-
-  static String? _ipv4(Object? value) {
-    if (value is! String ||
-        !RegExp(r'^\d{1,3}(\.\d{1,3}){3}$').hasMatch(value)) {
-      return null;
-    }
-    final ip = InternetAddress.tryParse(value);
-    if (ip == null || ip.type != InternetAddressType.IPv4 ||
-        ip.isLoopback || ip.isLinkLocal || ip.isMulticast ||
-        ip.rawAddress[0] == 0 || ip.rawAddress[0] >= 224) {
-      return null;
-    }
-    return ip.address;
-  }
-
-  @override
-  Future<List<String>> wifiAddresses() async {
-    final addresses = await platform.networkAddresses();
-    int priority(Map<dynamic, dynamic> address) {
-      if (address['hotspot'] == true) return 0;
-      final iface = (address['iface'] as String? ?? '').toLowerCase();
-      if (iface.startsWith('wlan') || iface.startsWith('ap') ||
-          iface.startsWith('swlan')) {
-        return 1;
-      }
-      return 2;
-    }
-    final result = <String>{};
-    for (var rank = 0; rank <= 2; rank++) {
-      for (final address in addresses) {
-        if (priority(address) != rank) continue;
-        final ip = _ipv4(address['ip']);
-        if (ip != null) result.add(ip);
-      }
-    }
-    return result.toList();
-  }
-
-  @override
-  Future<String?> savedCameraHost() async {
-    final raw = await platform.readSecret(SonyConnection.profileKey);
-    if (raw == null) return null;
-    try {
-      final profile = jsonDecode(raw);
-      return profile is Map ? _ipv4(profile['cameraHost']) : null;
-    } on FormatException {
-      return null;
-    }
-  }
-
-  @override
-  Future<void> remember(SonyCameraRoute route) => rememberRoute(route);
-
-  @override
-  Future<String> httpGet(Uri url) =>
-      sonyDescriptionHttpGet(url, timeout: const Duration(seconds: 5), trace: trace);
-
-  @override
-  void trace(String stage, [String detail = '']) =>
-      debugPrint('Sony network $stage${detail.isEmpty ? '' : ' $detail'}');
-}
 
 
 /// A transient message (Snackbar on Android). Single instance, newest replaces older
@@ -194,7 +124,6 @@ class AppState extends ChangeNotifier {
   String? cameraFilter;
   bool _libraryBusy = false;
   int _libraryRevision = 0;
-  String? _ftpRoot;
   AppSettings settings = AppSettings();
 
   final MediaStoreIngestSource mediaSource = MediaStoreIngestSource();
@@ -211,49 +140,37 @@ class AppState extends ChangeNotifier {
 
   /// False where the platform has no video layer (iOS today): the 视频 → 动态照片 entry is not offered. Demo / tests: true.
   late bool videoLayer = isDemo ? true : PlatformServices.current.video.available;
-  FtpBackend ftpBackend = PlatformServices.current.wirelessTransfer;
+  /// The camera link: the only camera-network object the app state holds.
+  late final LocalNetwork localNetwork = LocalNetwork(
+    Platform.isAndroid || Platform.isIOS ? const ChannelNetworkPlatform() : const DartNetworkPlatform(),
+  );
+  late final PhotoReceiver receiver = PhotoReceiver(
+    backend: PlatformServices.current.wirelessTransfer,
+    network: localNetwork,
+    credentials: () => ReceiverCredentials(settings.ftpPort, settings.ftpUser, settings.ftpPass),
+    demo: () => isDemo,
+    persistEnabled: (on) => updateSettings((s) => s.ftpEnabled = on),
+    beforeStart: () async {
+      // Android 13+: the foreground notification needs the notification permission.
+      if (Platform.isAndroid) await Permission.notification.request();
+    },
+    blockedReason: () => cameraOrNull?.cameraWifiInUse == true ? '相机直连正在使用 Wi-Fi，请先停止取景，再恢复照片接收。' : null,
+    describeError: (e) => usesDesktopFiles ? FtpIssue.start(e).message : '$e',
+    toast: showToast,
+  )..addListener(_onReceiverChanged);
+  FtpBackend get ftpBackend => receiver.backend;
+  set ftpBackend(FtpBackend value) => receiver.backend = value;
   @visibleForTesting
   bool ftpPlatform = Platform.isAndroid || Platform.isIOS;
   late final FtpIngestSource ftpSource = FtpIngestSource(ftpBackend);
   StreamSubscription<FtpEvent>? _ftpSub;
-  SonyConnection? _sony;
+  CameraSession? _camera;
   /// Existing camera state for status widgets; reading it has no native effects.
-  SonyConnection? get sonyOrNull => _sony;
-  SonyConnection get sony => _sony ??= _createSony();
-  SonyConnection _createSony() {
-    const platform = ChannelSonyCameraPlatform();
-    late final SonyConnection connection;
-    connection = SonyConnection(
-    platform: platform,
-    networkService: SonyNetworkService(
-      ports: ProductionSonyNetworkPorts(
-        platform: platform,
-        rememberRoute: (route) => connection.rememberCameraRoute(route),
-      ),
-    ),
-    receiverEvents: ftpBackend.events,
-    initialReceiverStatus: FtpStatus(running: ftpRunning, authenticated: ftpAuthenticated, peers: ftpPeers),
-    startReceiver: () async {
-      final wasRunning = ftpRunning;
-      if (!ftpRunning) await setFtpEnabled(true);
-      await refreshFtpStatus();
-      if (!ftpRunning) throw StateError('无法开启照片接收');
-      final host = preferredAddress(ftpAddresses)?.ip ?? '';
-      return SonyReceiverInfo(
-        host,
-        settings.ftpPort,
-        settings.ftpUser,
-        settings.ftpPass,
-        newlyStarted: !wasRunning,
-        localAddresses: [for (final address in ftpAddresses) address.ip],
-      );
-    },
-    stopReceiver: () => setFtpEnabled(false),
-    pauseReceiver: () => setFtpEnabled(false, persist: false),
+  CameraSession? get cameraOrNull => _camera;
+  CameraSession get camera => _camera ??= CameraSession.production(
+    receiver: receiver,
     receiverEnabled: () => settings.ftpEnabled,
-    );
-    return connection;
-  }
+  );
 
   /// Camera on the USB cable (wired import); tests substitute the backend before [init].
   UsbCameraBackend usbBackend = UsbCameraBackend.forPlatform();
@@ -824,11 +741,7 @@ class AppState extends ChangeNotifier {
       pickBackend = (source, known) => desktop.pickItems(inbox, source, known);
     } else if (Platform.isIOS) {
       ftpBackend = LocalFtpBackend(root: Directory(p.join(_docs.path, 'ftp_inbox')),
-        addressProvider: () async => [
-          for (final address in await const ChannelSonyCameraPlatform().networkAddresses())
-            FtpAddress(address['iface'] as String, address['ip'] as String,
-              hotspot: address['hotspot'] as bool?),
-        ]);
+        network: localNetwork);
     }
     _prefs = await SharedPreferences.getInstance();
     padHintSeen = _prefs.getBool('padHintSeen') ?? false;
@@ -898,7 +811,7 @@ class AppState extends ChangeNotifier {
       unawaited(_pumpFtpExports());
     } else {
       unawaited(initFtp().then((_) async {
-        if (!_disposed && (Platform.isAndroid || Platform.isIOS)) await sony.initialize();
+        if (!_disposed && (Platform.isAndroid || Platform.isIOS)) await camera.initialize();
       }));
     }
     unawaited(initUsb());
@@ -1101,7 +1014,7 @@ class AppState extends ChangeNotifier {
 
   /// Pages through everything added since the persisted high-water mark (DATE_ADDED seconds).
   Future<void> scan() async {
-    if (!isDemo) unawaited(_sony?.resume());
+    if (!isDemo) unawaited(_camera?.resume());
     // Resume also reconciles the app-owned FTP inbox, even without gallery-listing permission.
     unawaited(scanFtpInbox());
     if (isDemo || !permissionPlatform || !mediaPermitted) return;
@@ -1245,7 +1158,6 @@ class AppState extends ChangeNotifier {
   final Set<String> _deletingPhotoIds = {};
   bool isDeletingPhoto(String id) => _deletingPhotoIds.contains(id);
   final Map<String, Future<void>> _developingPhotos = {};
-  String? ftpRootPath;
 
   bool hasAlbumOriginal(Photo ph) => ph.id.startsWith('ms:') ||
       (ph.uri?.startsWith('content://media/') ?? false) ||
@@ -2763,21 +2675,29 @@ class AppState extends ChangeNotifier {
   // ---------------------------------------------------------------- camera FTP receiver (相机无线接收)
   String? ftpRoot;
   final ftpTransfers = <String, FtpEvent>{};
-  bool ftpBusy = false, _ftpExporting = false;
+  bool _ftpExporting = false;
+  bool get ftpBusy => receiver.state.busy;
   List<Photo> get ftpExportJobs => _photos.values.where((ph) => ph.ftpExport != null).toList()..sort((a, b) => b.addedMs.compareTo(a.addedMs));
 
-  bool ftpRunning = false;
-  int ftpClients = 0;
-  int ftpAuthenticated = 0;
-  List<String> ftpPeers = [];
-  String? ftpError;
-  void dismissFtpError() {
-    final backend = ftpBackend;
-    if (backend is CameraFtpServer) backend.clearError();
-    ftpError = null;
-    notifyListeners();
-  }
-  List<FtpAddress> ftpAddresses = [];
+  // Receiver state lives in [receiver]; these are the names the screens read.
+  bool get ftpRunning => receiver.state.running;
+  int get ftpClients => receiver.state.clients;
+  int get ftpAuthenticated => receiver.state.authenticated;
+  List<String> get ftpPeers => receiver.state.peers;
+  String? get ftpError => receiver.state.error;
+  List<LocalAddress> get ftpAddresses => receiver.state.addresses;
+  String? get ftpRootPath => receiver.state.root;
+  @visibleForTesting
+  set ftpRunning(bool v) => receiver.patch(running: v);
+  @visibleForTesting
+  set ftpClients(int v) => receiver.patch(clients: v);
+  @visibleForTesting
+  set ftpAuthenticated(int v) => receiver.patch(authenticated: v);
+  @visibleForTesting
+  set ftpError(String? v) => receiver.patch(error: v);
+  @visibleForTesting
+  set ftpAddresses(List<LocalAddress> v) => receiver.patch(addresses: v);
+  void dismissFtpError() => receiver.clearError();
   int ftpReceived = 0;
   final Map<String, String> _ftpArriving = {}; // file name -> placeholder photo id
   Future<void>? _ftpReconciliation;
@@ -2796,73 +2716,27 @@ class AppState extends ChangeNotifier {
     await scanFtpInbox();
   }
 
-  Future<void> refreshFtpStatus() async {
-    try {
-      final st = await ftpBackend.status();
-      _ftpRoot = st.root;
-      ftpRunning = st.running;
-      ftpClients = st.clients;
-      ftpAuthenticated = st.authenticated;
-      ftpPeers = st.peers;
-      _sony?.receiverSnapshot(st);
-      ftpError = st.error;
-      ftpAddresses = st.addresses;
-      ftpRootPath = st.root;
-      if (st.running && st.root != null) ftpRoot = st.root;
-      _syncCameraSource();
-      notifyListeners();
-    } catch (_) {}
-  }
+  Future<void> refreshFtpStatus() => receiver.refresh();
 
-  Future<void> setFtpEnabled(bool on, {bool persist = true}) async {
-    if (on && sonyOrNull?.cameraWifiInUse == true) {
-      ftpError = '相机直连正在使用 Wi-Fi，请先停止取景，再恢复照片接收。';
-      showToast(ftpError!);
-      notifyListeners();
-      return;
-    }
-    if (ftpBusy) return;
-    ftpBusy = true;
-    notifyListeners();
-    try {
-      if (persist) await updateSettings((s) => s.ftpEnabled = on);
-      if (isDemo) {
-        ftpRunning = on;
-        _syncCameraSource();
-        notifyListeners();
-        return;
-      }
-      try {
-        if (on) {
-          // Android 13+: the foreground notification needs the notification permission.
-          if (Platform.isAndroid) await Permission.notification.request();
-          await ftpBackend.start(port: settings.ftpPort, user: settings.ftpUser, pass: settings.ftpPass);
-          await Future<void>.delayed(const Duration(milliseconds: 400));
-        } else {
-          await ftpBackend.stop();
-          await Future<void>.delayed(const Duration(milliseconds: 200));
-        }
-      } catch (e) {
-        ftpError = usesDesktopFiles ? FtpIssue.start(e).message : '$e';
-        showToast('无法启动相机无线接收');
-      }
-      await refreshFtpStatus();
-    } finally {
-      ftpBusy = false;
-      notifyListeners();
-    }
-  }
+  Future<void> setFtpEnabled(bool on, {bool persist = true}) => receiver.setEnabled(on, persist: persist);
 
   /// New random password (the running server is restarted with it).
   Future<void> setFtpPassword(String value) async {
     final error = ftpPasswordError(value);
     if (error != null) throw ArgumentError(error);
     await updateSettings((s) => s.ftpPass = value);
-    if (ftpRunning && !isDemo) await setFtpEnabled(true, persist: false);
+    await receiver.restart();
   }
 
   Future<void> regenerateFtpPassword() async {
     await setFtpPassword(generateFtpPassword());
+  }
+
+  void _onReceiverChanged() {
+    final st = receiver.state;
+    if (st.running && st.root != null) ftpRoot = st.root;
+    _syncCameraSource();
+    notifyListeners();
   }
 
   void _syncCameraSource() {
@@ -2872,33 +2746,14 @@ class AppState extends ChangeNotifier {
 
   void _onFtpEvent(FtpEvent e) {
     if (_ftpClosed) return;
+    receiver.applyEvent(e);
     switch (e.type) {
+      // Receiver state events: the receiver folds them in (see _onReceiverChanged).
       case 'state':
-        ftpRunning = e.running ?? ftpRunning;
-        ftpError = e.error;
-        if (!ftpRunning) { ftpAuthenticated = 0; ftpPeers = []; }
-        _syncCameraSource();
-        unawaited(refreshFtpStatus());
-        break;
       case 'clients':
-        ftpClients = e.count ?? 0;
-        notifyListeners();
-        unawaited(refreshFtpStatus());
-        break;
       case 'authenticated':
-        ftpAuthenticated++;
-        if (e.peer != null) ftpPeers = [...ftpPeers, e.peer!];
-        notifyListeners();
-        break;
       case 'clientDisconnected':
-        ftpAuthenticated = (ftpAuthenticated - 1).clamp(0, 1000000);
-        final peers = [...ftpPeers];
-        peers.remove(e.peer);
-        ftpPeers = peers;
-        notifyListeners();
-        break;
       case 'addresses':
-        unawaited(refreshFtpStatus());
         break;
       case 'start':
         final name = e.name!;
@@ -3211,7 +3066,8 @@ class AppState extends ChangeNotifier {
     _ftpClosed = true;
     _watchSub?.cancel();
     _ftpSub?.cancel();
-    _sony?.dispose();
+    _camera?.dispose();
+    receiver.dispose();
     if (Platform.isIOS || ftpBackend is CameraFtpServer) unawaited(ftpBackend.stop());
     usb.dispose();
     _detectTimer?.cancel();

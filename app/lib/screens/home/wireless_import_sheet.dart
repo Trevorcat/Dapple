@@ -3,8 +3,8 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../camera/net/local_network.dart';
 import '../../models.dart';
-import '../../services/ftp_ingest.dart';
 import '../../state/app_state.dart';
 import '../../theme/tokens.dart';
 import '../library/ftp_password_dialog.dart';

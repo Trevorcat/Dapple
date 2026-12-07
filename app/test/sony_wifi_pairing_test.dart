@@ -2,12 +2,13 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:dapple/platform/sony_camera.dart';
-import 'package:dapple/services/sony/sony_liveview.dart';
+
+import 'package:dapple/camera/sony/ptp/sony_liveview.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'support/camera_fakes.dart';
 
-class PairingSecrets extends ChannelSonyCameraPlatform {
+class PairingSecrets extends TestPlatform {
   String? stored;
   int reads = 0, writes = 0;
   bool failRead = false;
@@ -35,7 +36,7 @@ void main() {
     'saved-identity diagnostics never generate or replace a missing identity',
     () async {
       final secrets = PairingSecrets();
-      final store = SonyPtpIdentityStore(platform: secrets);
+      final store = SonyPtpIdentityStore(secrets: secrets);
       await expectLater(store.loadExisting(), throwsStateError);
       expect(secrets.writes, 0);
       final identity = Uint8List.fromList(
@@ -72,7 +73,7 @@ void main() {
     'concurrent identity loading writes once and later instances reuse it',
     () async {
       final secrets = PairingSecrets()..gate = Completer<void>();
-      final store = SonyPtpIdentityStore(platform: secrets);
+      final store = SonyPtpIdentityStore(secrets: secrets);
       final one = store.load(), two = store.load();
       expect(secrets.reads, 1);
       secrets.gate!.complete();
@@ -83,14 +84,14 @@ void main() {
       final persisted = base64Decode(secrets.stored!);
       ids[0][0] ^= 255;
       expect(await store.load(), persisted);
-      expect(await SonyPtpIdentityStore(platform: secrets).load(), persisted);
+      expect(await SonyPtpIdentityStore(secrets: secrets).load(), persisted);
       expect(secrets.writes, 1);
     },
   );
 
   test('failed identity read clears pending work and can retry without changing stored identity', () async {
     final secrets = PairingSecrets()..failRead = true;
-    final store = SonyPtpIdentityStore(platform: secrets);
+    final store = SonyPtpIdentityStore(secrets: secrets);
     await expectLater(store.load(), throwsStateError);
     expect((await store.load()).length, 16);
     expect(secrets.reads, 2);

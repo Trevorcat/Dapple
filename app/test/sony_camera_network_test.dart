@@ -1,19 +1,21 @@
 import 'dart:async';
 
-import 'package:dapple/state/sony_connection.dart';
+import 'package:dapple/camera/camera_session.dart';
 import 'package:dapple/state/app_state.dart';
-import 'package:dapple/services/sony/sony_controller.dart';
+import 'package:dapple/camera/sony/ble/sony_ble.dart';
+import 'package:dapple/camera/net/network_platform.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'support/camera_fakes.dart';
 
-class NetworkPlatform extends ChannelSonyCameraPlatform {
+class NetworkPlatform extends TestPlatform {
   final eventsController = StreamController<Map<dynamic, dynamic>>.broadcast();
   final order = <String>[];
   final releases = <String?>[];
   int joins = 0;
   String? saved;
-  Completer<Map<String, dynamic>>? firstJoin;
+  Completer<WifiJoin>? firstJoin;
   Completer<void>? releaseGate;
-  List<Map<dynamic, dynamic>> addresses = [
+  List<Map<dynamic, dynamic>> addressRows = [
     {'iface': 'wlan0', 'ip': '192.168.50.139'},
   ];
   @override
@@ -33,7 +35,7 @@ class NetworkPlatform extends ChannelSonyCameraPlatform {
   }
 
   @override
-  Future<Map<String, dynamic>> joinCameraWifi({
+  Future<WifiJoin> joinCameraWifi({
     required String ssid,
     required String password,
     String? bssid,
@@ -41,12 +43,12 @@ class NetworkPlatform extends ChannelSonyCameraPlatform {
     order.add('join');
     final join = ++joins;
     if (join == 1 && firstJoin != null) return firstJoin!.future;
-    return {
-      'leaseId': 'lease-$join',
-      'ip': '192.168.122.2',
-      'iface': 'wlan0',
-      'cameraHost': '192.168.122.1',
-    };
+    return WifiJoin(
+      leaseId: 'lease-$join',
+      ip: '192.168.122.2',
+      iface: 'wlan0',
+      cameraHost: '192.168.122.1',
+    );
   }
 
   @override
@@ -56,17 +58,17 @@ class NetworkPlatform extends ChannelSonyCameraPlatform {
   }
 
   @override
-  Future<List<Map<dynamic, dynamic>>> networkAddresses() async => addresses;
+  Future<List<Map<dynamic, dynamic>>> networkAddresses() async => addressRows;
 }
 
 class GuardedApp extends AppState {
   GuardedApp(this.connection) : super.demo();
-  final SonyConnection connection;
+  final CameraSession connection;
   @override
-  SonyConnection? get sonyOrNull => connection;
+  CameraSession? get cameraOrNull => connection;
 }
 
-class NetworkCamera extends SonyController {
+class NetworkCamera extends SonyBle {
   NetworkCamera(this.native) : super(native);
   final NetworkPlatform native;
   int remoteCalls = 0, ftpWrites = 0;
@@ -84,6 +86,9 @@ class NetworkCamera extends SonyController {
   }
 
   @override
+  Future<String> readCameraUuid() async => 'uuid:network';
+
+  @override
   Future<void> prepareRemoteControl() async {
     remoteCalls++;
   }
@@ -97,15 +102,15 @@ class NetworkCamera extends SonyController {
 void main() {
   test('upstream Wi-Fi plus a system hotspot discovers across both networks instead of selecting the upstream interface', () async {
     final native = NetworkPlatform()
-      ..addresses = [
+      ..addressRows = [
         {'iface': 'wlan0', 'ip': '192.168.50.139'},
         {'iface': 'wlan2', 'ip': '10.209.62.184'},
       ];
-    final state = SonyConnection(
+    final state = buildSession(
       platform: native,
       controller: NetworkCamera(native),
       resolveCameraNetwork: () async =>
-          const SonyCameraNetwork('10.209.62.15', '10.209.62.184'),
+          const FixedRoute('10.209.62.15', '10.209.62.184'),
       startReceiver: () async =>
           throw StateError('must not change photo reception'),
     );
@@ -128,13 +133,11 @@ void main() {
     final native = NetworkPlatform();
     final camera = NetworkCamera(native);
     final state =
-        SonyConnection(
+        buildSession(
             platform: native,
             controller: camera,
-            resolveCameraNetwork: () async {
-              await camera.prepareRemoteControl();
-              return const SonyCameraNetwork('192.168.50.15', '192.168.50.139');
-            },
+            resolveCameraNetwork: () async =>
+                const FixedRoute('192.168.50.15', '192.168.50.139'),
             automaticHotspot: true,
             startReceiver: () async => throw StateError('must not start FTP'),
           )
@@ -159,7 +162,7 @@ void main() {
     () async {
       final native = NetworkPlatform(),
           camera = NetworkCamera(NetworkPlatform());
-      final state = SonyConnection(
+      final state = buildSession(
         platform: native,
         controller: camera,
         startReceiver: () async => throw StateError('must not start FTP'),
@@ -196,11 +199,11 @@ void main() {
     'a loss immediately after join is replayed to a later page listener',
     () async {
       final native = NetworkPlatform();
-      final state = SonyConnection(
+      final state = buildSession(
         platform: native,
         controller: NetworkCamera(native),
         resolveCameraNetwork: () async =>
-            const SonyCameraNetwork('10.209.62.15', '10.209.62.184'),
+            const FixedRoute('10.209.62.15', '10.209.62.184'),
         startReceiver: () async => throw StateError('must not start FTP'),
         stopReceiver: () async {},
       );
@@ -224,7 +227,7 @@ void main() {
   test('direct viewfinder pauses FTP and joins camera AP without CCA3 or FTP provisioning', () async {
     final native = NetworkPlatform(), cancelled = Completer<void>();
     final camera = NetworkCamera(native);
-    final state = SonyConnection(
+    final state = buildSession(
       platform: native,
       controller: camera,
       startReceiver: () async => throw StateError('must not start FTP'),
@@ -255,12 +258,12 @@ void main() {
   });
   test('late cancelled join and old networkLost cannot release a new camera network', () async {
     final native = NetworkPlatform()
-      ..firstJoin = Completer<Map<String, dynamic>>();
-    final state = SonyConnection(
+      ..firstJoin = Completer<WifiJoin>();
+    final state = buildSession(
       platform: native,
       controller: NetworkCamera(native),
       resolveCameraNetwork: () async =>
-          const SonyCameraNetwork('10.209.62.15', '10.209.62.184'),
+          const FixedRoute('10.209.62.15', '10.209.62.184'),
       startReceiver: () async => throw StateError('must not start FTP'),
       stopReceiver: () async {},
     );
@@ -281,11 +284,9 @@ void main() {
     final lostSub = second.networkLost.listen((_) {
       lost++;
     });
-    native.firstJoin!.complete({
-      'leaseId': 'lease-1',
-      'ip': '192.168.122.2',
-      'iface': 'wlan0',
-    });
+    native.firstJoin!.complete(
+      const WifiJoin(leaseId: 'lease-1', ip: '192.168.122.2', iface: 'wlan0'),
+    );
     native.eventsController.add({
       'type': 'networkLost',
       'leaseId': 'lease-1',

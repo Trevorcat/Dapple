@@ -1,20 +1,23 @@
 import 'dart:async';
 
+import 'package:dapple/camera/sony/sony_description.dart';
+import 'package:dapple/camera/net/local_network.dart';
+import 'package:dapple/camera/net/cancellation.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:dapple/services/ftp_ingest.dart';
-import 'package:dapple/services/sony/sony_network.dart';
-import 'package:dapple/services/sony/sony_discovery.dart';
+import 'support/camera_fakes.dart';import 'package:dapple/camera/receiver/ftp_backend.dart';
+import 'package:dapple/camera/net/camera_route.dart';
+import 'package:dapple/camera/net/ssdp.dart';
 
-import 'package:dapple/state/sony_connection.dart';
-import 'package:dapple/services/sony/sony_controller.dart';
+import 'package:dapple/camera/camera_session.dart';
+import 'package:dapple/camera/sony/ble/sony_ble.dart';
 
 import 'sony_connection_state_test.dart' show MemorySonyPlatform, PairedCamera;
 
-class NoSsdp extends SonySsdpDiscovery {
+class NoSsdp extends SsdpDiscovery {
   @override
-  Future<SonySsdpResult> find({required List<String> localAddresses,
+  Future<SsdpResult> find({required List<String> localAddresses,
       String? unicastHost, String? expectedUdn,
-      SonyDiscoveryCancellation? cancellation}) =>
+      Cancellation? cancellation}) =>
       throw StateError('saved host must not invoke SSDP');
 }
 
@@ -29,15 +32,12 @@ class RecordingCamera extends PairedCamera {
   }
 }
 
-class WorkflowPorts implements SonyNetworkPorts {
-  @override
-  Future<List<String>> wifiAddresses() async => ['192.168.1.2'];
+class WorkflowPorts implements RoutePorts {
   @override
   Future<String?> savedCameraHost() async => '192.168.1.5';
-  final remembered = <SonyCameraRoute>[];
+  final remembered = <CameraRoute>[];
   @override
-  Future<void> remember(SonyCameraRoute route) async => remembered.add(route);
-  @override
+  Future<void> remember(CameraRoute route) async => remembered.add(route);
   Future<String> httpGet(Uri url) async =>
       '<root><device><UDN>uuid:workflow</UDN><serviceList><service>'
       '<serviceType>urn:schemas-sony-com:service:DigitalImaging:1</serviceType>'
@@ -57,12 +57,18 @@ void main() {
     final platform = MemorySonyPlatform();
     final camera = IdentityCamera(platform);
     final ports = WorkflowPorts();
-    final state = SonyConnection(
+    final state = buildSession(
       platform: platform,
       controller: camera,
-      networkService: SonyNetworkService(ports: ports, discovery: NoSsdp()),
+      networkService: RouteResolver(
+        network: LocalNetwork(platform),
+        ports: ports,
+        discovery: NoSsdp(),
+        httpGet: ports.httpGet,
+        validate: SonyDescription.check,
+      ),
       startReceiver: () async =>
-          const SonyReceiverInfo('10.0.0.2', 2121, 'u', 'p'),
+          const ReceiverInfo('10.0.0.2', 2121, 'u', 'p'),
     )..slot = 1;
     await state.connectAndReceive();
     expect(state.error, isNull);
@@ -78,15 +84,15 @@ void main() {
     () async {
       final platform = MemorySonyPlatform();
       final camera = RecordingCamera(platform);
-      final gate = Completer<SonyReceiverInfo>();
+      final gate = Completer<ReceiverInfo>();
       final started = Completer<void>();
       var running = false;
       var stops = 0;
-      final state = SonyConnection(
+      final state = buildSession(
         platform: platform,
         controller: camera,
         resolveCameraNetwork: () async =>
-            const SonyCameraNetwork('192.168.1.5', '192.168.1.2'),
+            const FixedRoute('192.168.1.5', '192.168.1.2'),
         startReceiver: () {
           started.complete();
           return gate.future;
@@ -101,7 +107,7 @@ void main() {
       await state.stop();
       running = true;
       gate.complete(
-        const SonyReceiverInfo(
+        const ReceiverInfo(
           '192.168.1.2',
           2121,
           'u',
@@ -119,10 +125,10 @@ void main() {
   );
   test('cancel and reopen shares the in-flight camera discovery', () async {
     final platform = MemorySonyPlatform();
-    final gate = Completer<SonyCameraNetwork>();
+    final gate = Completer<FixedRoute>();
     final began = Completer<void>();
     var resolves = 0;
-    final state = SonyConnection(
+    final state = buildSession(
       platform: platform,
       controller: RecordingCamera(platform),
       resolveCameraNetwork: () {
@@ -147,7 +153,7 @@ void main() {
     );
     await Future<void>.delayed(Duration.zero);
     expect(resolves, 1);
-    gate.complete(const SonyCameraNetwork('192.168.1.5', '192.168.1.2'));
+    gate.complete(const FixedRoute('192.168.1.5', '192.168.1.2'));
     final session = await second;
     expect(session.sourceAddress, '192.168.1.2');
     await session.close();
@@ -161,16 +167,16 @@ void main() {
       final camera = RecordingCamera(platform);
       var source = '192.168.1.2', cameraHost = '192.168.1.5', starts = 0;
       var wanted = false;
-      final state = SonyConnection(
+      final state = buildSession(
         platform: platform,
         controller: camera,
         receiverEnabled: () => wanted,
         resolveCameraNetwork: () async =>
-            SonyCameraNetwork(cameraHost, source),
+            FixedRoute(cameraHost, source),
         startReceiver: () async {
           starts++;
           wanted = true;
-          return const SonyReceiverInfo(
+          return const ReceiverInfo(
             '192.168.50.139',
             2121,
             'stable-user',
@@ -190,7 +196,7 @@ void main() {
       expect(camera.writes, hasLength(1));
       source = '10.209.62.184';
       cameraHost = '10.209.62.15';
-      platform.addresses = [
+      platform.addressRows = [
         {'iface': 'wlan0', 'ip': '192.168.50.139'},
         {'iface': 'wlan2', 'ip': source, 'hotspot': true},
       ];
@@ -201,7 +207,7 @@ void main() {
       expect(camera.writes.last.password, 'stable-secret');
     source = '10.209.62.185';
     cameraHost = '10.209.62.15';
-    platform.addresses = [
+    platform.addressRows = [
         {'iface': 'wlan0', 'ip': '192.168.50.139'},
         {'iface': 'wlan2', 'ip': source, 'hotspot': true},
       ];
@@ -217,18 +223,18 @@ void main() {
   // server, so it uploaded to itself and no photo ever reached the phone.
   test('camera peer address is never written as the FTP server', () async {
     final platform = MemorySonyPlatform()
-      ..addresses = [
+      ..addressRows = [
         {'iface': 'wlan0', 'ip': '192.168.50.139'},
         {'iface': 'wlan2', 'ip': '10.209.62.184', 'hotspot': true},
       ];
     final camera = RecordingCamera(platform);
-    final state = SonyConnection(
+    final state = buildSession(
       platform: platform,
       controller: camera,
       resolveCameraNetwork: () async =>
-          const SonyCameraNetwork('10.209.62.15', '10.209.62.15'),
+          const FixedRoute('10.209.62.15', '10.209.62.15'),
       startReceiver: () async =>
-          const SonyReceiverInfo('10.209.62.184', 2121, 'u', 'p'),
+          const ReceiverInfo('10.209.62.184', 2121, 'u', 'p'),
     )..slot = 1;
     await state.connectAndReceive();
     expect(
@@ -248,13 +254,13 @@ void main() {
     final camera = RecordingCamera(platform);
     final events = StreamController<FtpEvent>.broadcast();
     var local = ['192.168.1.2'];
-    final state = SonyConnection(
+    final state = buildSession(
       platform: platform,
       controller: camera,
       receiverEvents: events.stream,
       resolveCameraNetwork: () async =>
-          const SonyCameraNetwork('192.168.1.5', '192.168.1.2'),
-      startReceiver: () async => SonyReceiverInfo(
+          const FixedRoute('192.168.1.5', '192.168.1.2'),
+      startReceiver: () async => ReceiverInfo(
         local.first,
         2121,
         'u',
@@ -265,7 +271,7 @@ void main() {
     await state.connectAndReceive();
     expect(camera.writes.single.host, '192.168.1.2');
     local = ['192.168.1.9'];
-    platform.addresses = [
+    platform.addressRows = [
       {'iface': 'wlan2', 'ip': '192.168.1.9', 'hotspot': true},
     ];
     events.add(FtpEvent('addresses'));
@@ -282,10 +288,10 @@ void main() {
     () async {
       final platform = MemorySonyPlatform();
       var stops = 0;
-      final state = SonyConnection(
+      final state = buildSession(
         platform: platform,
         startReceiver: () async =>
-            const SonyReceiverInfo('192.168.1.2', 2121, 'u', 'p'),
+            const ReceiverInfo('192.168.1.2', 2121, 'u', 'p'),
         stopReceiver: () async {
           stops++;
         },

@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:dapple/services/camera_ftp_server.dart';
+import 'package:dapple/camera/receiver/camera_ftp_server.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _Client {

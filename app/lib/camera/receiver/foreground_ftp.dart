@@ -4,12 +4,17 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
-import 'ftp_ingest.dart';
-import 'ingest.dart';
+import '../../services/ftp_ingest.dart';
+import 'ftp_backend.dart';
+import '../net/local_network.dart';
+import '../net/network_platform.dart';
+import '../../services/ingest.dart';
 
 /// Foreground camera receiver for iOS. Each data connection is passive and tied to its control peer.
 class ForegroundFtp implements FtpBackend {
-  ForegroundFtp(this.folder);
+  ForegroundFtp(this.folder, {LocalNetwork? network})
+    : network = network ?? LocalNetwork(const DartNetworkPlatform());
+  final LocalNetwork network;
   final Future<Directory> Function() folder;
   final _events = StreamController<FtpEvent>.broadcast();
   final _clients = <_Session>{};
@@ -84,12 +89,7 @@ class ForegroundFtp implements FtpBackend {
     error: _error,
     clients: _clients.length,
     root: (_root ??= await folder()).path,
-    addresses: [
-      for (final iface in await NetworkInterface.list(
-        type: InternetAddressType.IPv4,
-      ))
-        for (final ip in iface.addresses) FtpAddress(iface.name, ip.address),
-    ],
+    addresses: await network.addresses(),
   );
 
   @override

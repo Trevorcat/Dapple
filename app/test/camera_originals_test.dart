@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:dapple/services/foreground_ftp.dart';
+import 'package:dapple/camera/receiver/foreground_ftp.dart';
 import 'package:dapple/services/ftp_ingest.dart';
 import 'package:dapple/services/originals_layout.dart';
 import 'package:flutter_test/flutter_test.dart';

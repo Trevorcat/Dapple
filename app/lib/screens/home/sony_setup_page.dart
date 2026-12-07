@@ -3,7 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 
-import '../../state/sony_connection.dart';
+import '../../camera/camera_session.dart';
 import '../../state/app_state.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/controls.dart';
@@ -18,7 +18,7 @@ class SonySetupPage extends StatefulWidget {
     this.app,
   });
   final AppState? app;
-  final SonyConnection connection;
+  final CameraSession connection;
   final bool? isIOS;
   @override
   State<SonySetupPage> createState() => _SonySetupPageState();
@@ -26,7 +26,7 @@ class SonySetupPage extends StatefulWidget {
 
 class _SonySetupPageState extends State<SonySetupPage> {
   final _ssid = TextEditingController(), _password = TextEditingController();
-  SonyConnection get connection => widget.connection;
+  CameraSession get connection => widget.connection;
   String? _message;
   bool get ios => widget.isIOS ?? Platform.isIOS;
   @override
@@ -320,11 +320,11 @@ class _SonySetupPageState extends State<SonySetupPage> {
           decoration: const InputDecoration(labelText: 'Dapple 使用的相机服务器设置'),
           items: [
             for (var i = 0; i < connection.camera.slots.length; i++)
-              if (SonyConnection.isRealSlot(connection.camera.slots[i]))
+              if (FtpSlots.isReal(connection.camera.slots[i]))
                 DropdownMenuItem(
                   value: i + 1,
                   child: Text(
-                    '服务器 ${i + 1} · ${SonyConnection.slotLabel(connection.camera.slots[i]).isEmpty ? '空闲' : SonyConnection.slotLabel(connection.camera.slots[i])}',
+                    '服务器 ${i + 1} · ${FtpSlots.label(connection.camera.slots[i]).isEmpty ? '空闲' : FtpSlots.label(connection.camera.slots[i])}',
                     overflow: TextOverflow.ellipsis,
                   ),
                 ),
@@ -333,7 +333,7 @@ class _SonySetupPageState extends State<SonySetupPage> {
         ),
         const SizedBox(height: Sp.s),
         Text(
-          SonyConnection.safeSlot(connection.camera.slots) == null
+          FtpSlots.safe(connection.camera.slots) == null
               ? '没有空闲或 Dapple 服务器。请选择一个现有设置，确认覆盖后用于 Dapple。'
               : '覆盖其他已有配置前会再次确认。',
           style: T.small(c.text2),

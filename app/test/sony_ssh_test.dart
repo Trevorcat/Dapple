@@ -5,8 +5,8 @@ import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:dapple/platform/sony_camera.dart';
-import 'package:dapple/services/sony/sony_ssh.dart';
+import 'package:dapple/camera/sony/ble/sony_gatt.dart';
+import 'package:dapple/camera/sony/ptp/sony_ssh.dart';
 
 Uint8List credentials({int status = 2}) {
   final fields = [

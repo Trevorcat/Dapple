@@ -1,11 +1,11 @@
 import 'package:dapple/screens/home/import_flow.dart';
-import 'package:dapple/screens/home/conn_card.dart';
-import 'package:dapple/services/ftp_ingest.dart';
+import 'package:dapple/screens/home/conn_card.dart';import 'package:dapple/camera/receiver/ftp_backend.dart';
 import 'package:dapple/state/app_state.dart';
 import 'package:dapple/theme/tokens.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:dapple/camera/net/local_network.dart';
 
 import 'support/harness.dart';
 
@@ -18,7 +18,7 @@ void main() {
       app.settings.ftpEnabled = true;
       app.ftpRunning = true;
       app.ftpReceived = 7;
-      app.ftpAddresses = [FtpAddress('ap0', '192.168.43.1', hotspot: true)];
+      app.ftpAddresses = [LocalAddress('ap0', '192.168.43.1', hotspot: true)];
       String? copied;
       final messenger =
           TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;

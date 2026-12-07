@@ -1,26 +1,27 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:dapple/services/sony/sony_discovery.dart';
-import 'package:dapple/services/sony/sony_network.dart';
+import 'package:dapple/camera/net/ssdp.dart';
+import 'package:dapple/camera/net/camera_route.dart';
+import 'package:dapple/camera/sony/sony_description.dart';
+import 'package:dapple/camera/net/local_network.dart';
+import 'package:dapple/camera/net/upnp_xml.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/camera_fakes.dart';
 import 'sony_discovery_test.dart' show FakeSsdpSocket, cameraXml;
 
-class FakeNetworkPorts implements SonyNetworkPorts {
+class FakeNetworkPorts implements RoutePorts {
   List<String> addresses = ['192.168.1.2', '10.0.0.2'];
   String? saved = '10.0.0.15';
   String xml = cameraXml();
   Object? httpError;
   final calls = <String>[];
-  final remembered = <SonyCameraRoute>[];
-  @override
-  Future<List<String>> wifiAddresses() async { calls.add('wifi'); return addresses; }
+  final remembered = <CameraRoute>[];
   @override
   Future<String?> savedCameraHost() async { calls.add('saved'); return saved; }
   @override
-  Future<void> remember(SonyCameraRoute route) async { remembered.add(route); }
-  @override
+  Future<void> remember(CameraRoute route) async { remembered.add(route); }
   Future<String> httpGet(Uri uri) async {
     calls.add('http:$uri');
     if (httpError != null) throw httpError!;
@@ -30,14 +31,33 @@ class FakeNetworkPorts implements SonyNetworkPorts {
   void trace(String stage, [String detail = '']) { calls.add('$stage $detail'); }
 }
 
+class _FakeNet extends TestPlatform {
+  _FakeNet(this.ports);
+  final FakeNetworkPorts ports;
+  @override
+  Future<List<LocalAddress>> addresses() async {
+    ports.calls.add('wifi');
+    return [for (final ip in ports.addresses) LocalAddress('wlan0', ip)];
+  }
+}
+
+RouteResolver makeResolver(FakeNetworkPorts ports, [SsdpDiscovery? discovery]) =>
+    RouteResolver(
+      network: LocalNetwork(_FakeNet(ports)),
+      ports: ports,
+      discovery: discovery ?? SsdpDiscovery(validate: SonyDescription.check),
+      httpGet: ports.httpGet,
+      validate: SonyDescription.check,
+    );
+
 void main() {
   test('saved host uses HTTP directly, validates identity and remembers', () async {
     final ports = FakeNetworkPorts();
-    final service = SonyNetworkService(ports: ports, discovery: SonySsdpDiscovery(
+    final service = makeResolver(ports, SsdpDiscovery(validate: SonyDescription.check, 
       socketFactory: (_) async => throw StateError('SSDP must not run'),
     ));
     final route = await service.resolve(expectedUdn: 'UUID:PAIRED');
-    expect(route.source, SonyRouteSource.savedHost);
+    expect(route.source, RouteSource.savedHost);
     expect(route.localAddress, '10.0.0.2');
     expect(route.cameraHost, '10.0.0.15');
     expect(route.descriptionUrl, Uri.parse('http://10.0.0.15:64321/dd.xml'));
@@ -47,9 +67,9 @@ void main() {
 
   test('manual precedes saved host and SSDP', () async {
     final ports = FakeNetworkPorts();
-    final route = await SonyNetworkService(ports: ports).resolve(
+    final route = await makeResolver(ports).resolve(
       manualHost: '10.0.0.20', expectedUdn: 'uuid:paired');
-    expect(route.source, SonyRouteSource.manual);
+    expect(route.source, RouteSource.manual);
     expect(route.cameraHost, '10.0.0.20');
     expect(ports.calls, isNot(contains('saved')));
     expect(ports.remembered, [route]);
@@ -59,8 +79,8 @@ void main() {
     for (final host in ['', 'camera.local', '127.0.0.1', '0.0.0.0',
         '256.1.1.1', '10.0.0.15:64321', 'http://10.0.0.15', '224.0.0.1', '::1']) {
       final ports = FakeNetworkPorts();
-      await expectLater(SonyNetworkService(ports: ports).resolve(manualHost: host),
-          throwsA(isA<SonyNetworkFailure>()
+      await expectLater(makeResolver(ports).resolve(manualHost: host),
+          throwsA(isA<RouteFailure>()
               .having((e) => e.stage, 'stage', 'manual')
               .having((e) => e.reason, 'reason', 'invalid_host')));
       expect(ports.calls.where((s) => s == 'wifi' || s == 'saved' || s.startsWith('http:')), isEmpty);
@@ -70,16 +90,16 @@ void main() {
   test('saved UDN mismatch falls through to SSDP and reports trace', () async {
     final ports = FakeNetworkPorts()..xml = cameraXml('uuid:other');
     var binds = 0;
-    final discovery = SonySsdpDiscovery(socketFactory: (_) async {
+    final discovery = SsdpDiscovery(validate: SonyDescription.check, socketFactory: (_) async {
       binds++;
       final socket = FakeSsdpSocket();
       socket.onSend = socket.reply;
       return socket;
     }, httpGet: (_) async => cameraXml());
-    final route = await SonyNetworkService(ports: ports, discovery: discovery)
+    final route = await makeResolver(ports, discovery)
         .resolve(expectedUdn: 'uuid:paired');
     expect(binds, 2);
-    expect(route.source, SonyRouteSource.ssdp);
+    expect(route.source, RouteSource.ssdp);
     expect(route.localAddress, '10.0.0.2');
     expect(ports.calls.join('\n'), contains('saved_host reason=udn_mismatch'));
     expect(ports.remembered, [route]);
@@ -87,9 +107,9 @@ void main() {
 
   test('refresh skips saved host but still honors manual', () async {
     final ports = FakeNetworkPorts();
-    final route = await SonyNetworkService(ports: ports).resolve(
+    final route = await makeResolver(ports).resolve(
       refresh: true, manualHost: '10.0.0.20');
-    expect(route.source, SonyRouteSource.manual);
+    expect(route.source, RouteSource.manual);
     expect(ports.calls, isNot(contains('saved')));
   });
 
@@ -98,16 +118,16 @@ void main() {
       ['10.0.0.15'], ['192.168.1.2'], ['10.0.0.2', '10.0.0.3'],
       ['127.0.0.1', '169.254.0.1'],
     ]) {
-      expect(SonyDiscovery.preferredLocalAddress(addresses, '10.0.0.15'), isNull);
+      expect(addressOnSubnet(addresses, '10.0.0.15'), isNull);
     }
-    expect(SonyDiscovery.preferredLocalAddress(
+    expect(addressOnSubnet(
       ['10.0.0.15', '10.0.0.2', '10.0.0.2'], '10.0.0.15'), '10.0.0.2');
   });
 
   test('failed local selection cannot be returned from saved host or SSDP', () async {
     for (final addresses in [['10.0.0.15'], ['10.0.0.2', '10.0.0.3'], ['192.168.1.2']]) {
       final ports = FakeNetworkPorts()..addresses = addresses;
-      final discovery = SonySsdpDiscovery(
+      final discovery = SsdpDiscovery(validate: SonyDescription.check, 
         timeout: const Duration(milliseconds: 5), retries: 0,
         socketFactory: (_) async {
           final socket = FakeSsdpSocket();
@@ -115,8 +135,8 @@ void main() {
           return socket;
         }, httpGet: (_) async => cameraXml(),
       );
-      await expectLater(SonyNetworkService(ports: ports, discovery: discovery).resolve(),
-          throwsA(isA<SonyNetworkFailure>().having((e) => e.stage, 'stage', 'ssdp')));
+      await expectLater(makeResolver(ports, discovery).resolve(),
+          throwsA(isA<RouteFailure>().having((e) => e.stage, 'stage', 'ssdp')));
       expect(ports.remembered, isEmpty);
       expect(ports.calls.join('\n'), contains('saved_host reason=local_address_unavailable'));
     }
@@ -124,12 +144,12 @@ void main() {
 
   test('HTTP failure falls through and final failure has stage/reason and trace', () async {
     final ports = FakeNetworkPorts()..httpError = TimeoutException('secret');
-    final discovery = SonySsdpDiscovery(
+    final discovery = SsdpDiscovery(validate: SonyDescription.check, 
       timeout: const Duration(milliseconds: 5), retries: 0,
       socketFactory: (_) async => FakeSsdpSocket(),
     );
-    await expectLater(SonyNetworkService(ports: ports, discovery: discovery).resolve(
-      manualHost: '10.0.0.20'), throwsA(isA<SonyNetworkFailure>()
+    await expectLater(makeResolver(ports, discovery).resolve(
+      manualHost: '10.0.0.20'), throwsA(isA<RouteFailure>()
         .having((e) => e.stage, 'stage', 'ssdp')
         .having((e) => e.reason, 'reason', 'timeout')));
     final trace = ports.calls.join('\n');
@@ -141,13 +161,13 @@ void main() {
 
   test('refresh actually bypasses the saved HTTP fast path', () async {
     final ports = FakeNetworkPorts();
-    final discovery = SonySsdpDiscovery(socketFactory: (_) async {
+    final discovery = SsdpDiscovery(validate: SonyDescription.check, socketFactory: (_) async {
       final socket = FakeSsdpSocket();
       socket.onSend = socket.reply;
       return socket;
     }, httpGet: (_) async => cameraXml());
-    final route = await SonyNetworkService(ports: ports, discovery: discovery).resolve(refresh: true);
-    expect(route.source, SonyRouteSource.ssdp);
+    final route = await makeResolver(ports, discovery).resolve(refresh: true);
+    expect(route.source, RouteSource.ssdp);
     expect(ports.calls.where((s) => s == 'saved' || s.startsWith('http:')), isEmpty);
   });
 
@@ -173,7 +193,7 @@ void main() {
       await target.close(force: true);
     });
     await expectLater(
-      sonyDescriptionHttpGet(
+      localHttpGet(
         Uri.parse('http://127.0.0.1:${redirect.port}/dd.xml'),
       ),
       throwsA(isA<Exception>()),

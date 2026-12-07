@@ -2,7 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:dapple/services/sony/sony_discovery.dart';
+import 'package:dapple/camera/net/ssdp.dart';
+import 'package:dapple/camera/sony/sony_description.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 String cameraXml([String udn = 'uuid:paired']) =>
@@ -10,7 +11,7 @@ String cameraXml([String udn = 'uuid:paired']) =>
     '<serviceType>urn:schemas-sony-com:service:DigitalImaging:1</serviceType>'
     '<SCPDURL>/did</SCPDURL></service></root>';
 
-class FakeSsdpSocket implements SonySsdpSocket {
+class FakeSsdpSocket implements SsdpSocket {
   final bus = StreamController<Datagram>();
   final sends = <String>[];
   void Function()? onSend;
@@ -40,7 +41,7 @@ class FakeSsdpSocket implements SonySsdpSocket {
 void main() {
   test('binds each candidate separately and returns the responding socket address', () async {
     final bound = <String, FakeSsdpSocket>{};
-    final discovery = SonySsdpDiscovery(
+    final discovery = SsdpDiscovery(validate: SonyDescription.check, 
       socketFactory: (address) async {
         final socket = FakeSsdpSocket();
         bound[address] = socket;
@@ -68,7 +69,7 @@ void main() {
     final sockets = <FakeSsdpSocket>[];
     final waits = <Duration>[];
     final trace = <String>[];
-    final discovery = SonySsdpDiscovery(
+    final discovery = SsdpDiscovery(validate: SonyDescription.check, 
       timeout: const Duration(milliseconds: 5),
       delay: (duration) async { waits.add(duration); },
       trace: (stage, [detail = '']) => trace.add('$stage $detail'),
@@ -92,7 +93,7 @@ void main() {
   test('timeout is bounded and bind failures do not hide other candidates', () async {
     var binds = 0;
     final sockets = <FakeSsdpSocket>[];
-    final discovery = SonySsdpDiscovery(
+    final discovery = SsdpDiscovery(validate: SonyDescription.check, 
       timeout: const Duration(milliseconds: 5),
       delay: (_) async {},
       socketFactory: (address) async {
@@ -114,7 +115,7 @@ void main() {
     for (final mode in ['udn', 'location', 'ambiguous', 'wrong_socket', 'self']) {
       final trace = <String>[];
       var requests = 0;
-      final discovery = SonySsdpDiscovery(
+      final discovery = SsdpDiscovery(validate: SonyDescription.check, 
         retries: 0, timeout: const Duration(milliseconds: 20),
         trace: (stage, [detail = '']) => trace.add('$stage $detail'),
         socketFactory: (_) async {
@@ -140,7 +141,7 @@ void main() {
   test('a hanging HTTP probe cannot win after its attempt timed out', () async {
     final pending = Completer<String>();
     final sockets = <FakeSsdpSocket>[];
-    final discovery = SonySsdpDiscovery(
+    final discovery = SsdpDiscovery(validate: SonyDescription.check, 
       retries: 0, timeout: const Duration(milliseconds: 5),
       socketFactory: (_) async {
         final socket = FakeSsdpSocket()..onSend = null;

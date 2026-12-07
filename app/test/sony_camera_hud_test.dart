@@ -1,8 +1,8 @@
 ﻿import 'dart:typed_data';
 
 import 'package:dapple/screens/home/sony_camera_hud.dart';
-import 'package:dapple/services/sony/sony_frame_metadata.dart';
-import 'package:dapple/services/sony/sony_properties.dart';
+import 'package:dapple/camera/sony/ptp/sony_frame_metadata.dart';
+import 'package:dapple/camera/sony/ptp/sony_properties.dart';
 import 'package:dapple/theme/tokens.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';

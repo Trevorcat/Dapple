@@ -5,7 +5,7 @@ import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 
-import '../../platform/sony_camera.dart';
+import '../ble/sony_gatt.dart';
 import 'sony_liveview.dart';
 
 /// Ephemeral credentials obtained over the already paired BLE connection.

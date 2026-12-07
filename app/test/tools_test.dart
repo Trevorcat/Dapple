@@ -6,6 +6,7 @@ import 'package:dapple/models.dart';
 import 'package:dapple/platform/platform_services.dart';
 import 'package:dapple/services/detection.dart';
 import 'package:dapple/services/ftp_ingest.dart';
+import 'package:dapple/camera/receiver/ftp_backend.dart';
 import 'package:dapple/services/ingest.dart';
 import 'package:dapple/services/live_bridge.dart';
 import 'package:dapple/services/merge_check.dart';
@@ -19,6 +20,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:dapple/camera/net/local_network.dart';
 
 import 'support/harness.dart';
 
@@ -151,7 +153,7 @@ void main() {
       final pw = generateFtpPassword();
       expect(pw.length, 8);
       expect(RegExp(r'^[a-zA-Z0-9]+$').hasMatch(pw), isTrue);
-      expect(preferredAddress([FtpAddress('wlan0', '192.168.1.5'), FtpAddress('ap0', '192.168.43.1')])!.ip, '192.168.43.1');
+      expect(preferredAddress([LocalAddress('wlan0', '192.168.1.5'), LocalAddress('ap0', '192.168.43.1')])!.ip, '192.168.43.1');
     });
 
     test('draft: base falls back to the middle frame, nextBase cycles, signature changes', () {
@@ -800,7 +802,7 @@ void main() {
   group('camera FTP settings', () {
     testWidgets('section: switch, address, credentials, A7R V card', (tester) async {
       final (app, _) = await _open(tester);
-      app.ftpAddresses = [FtpAddress('wlan0', '192.168.1.23')];
+      app.ftpAddresses = [LocalAddress('wlan0', '192.168.1.23')];
       await tester.tap(find.byKey(const ValueKey('nav-2')));
       await _settle(tester);
       expect(find.text('相机无线接收'), findsWidgets);

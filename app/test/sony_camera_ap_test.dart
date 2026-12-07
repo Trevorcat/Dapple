@@ -2,11 +2,11 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:dapple/services/sony/sony_controller.dart';
-import 'package:dapple/services/sony/sony_protocol.dart';
+import 'package:dapple/camera/sony/ble/sony_ble.dart';
+import 'package:dapple/camera/sony/ptp/sony_protocol.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-import 'sony_controller_test.dart' show FakeGatt;
+import 'sony_ble_test.dart' show FakeGatt;
 
 class CameraApGatt extends FakeGatt {
   int state = 2;
@@ -56,8 +56,8 @@ class CameraApGatt extends FakeGatt {
 }
 
 void main() {
-  Future<SonyController> connect(CameraApGatt f) async {
-    final c = SonyController(f, timeout: const Duration(milliseconds: 150));
+  Future<SonyBle> connect(CameraApGatt f) async {
+    final c = SonyBle(f, timeout: const Duration(milliseconds: 150));
     await c.connect(const SonyDevice('camera', 'Sony'), previouslyPaired: true);
     addTearDown(c.dispose);
     return c;

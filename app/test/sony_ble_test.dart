@@ -3,8 +3,8 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:dapple/services/sony/sony_controller.dart';
-import 'package:dapple/services/sony/sony_protocol.dart';
+import 'package:dapple/camera/sony/ble/sony_ble.dart';
+import 'package:dapple/camera/sony/ptp/sony_protocol.dart';
 
 class FakeGatt implements SonyGatt {
   final bus = StreamController<Map<dynamic, dynamic>>.broadcast(sync: true);
@@ -144,7 +144,7 @@ class FakeGatt implements SonyGatt {
 void main() {
   test('smartphone remote preparation confirms CC0E before caching per BLE connection', () async {
     final f = FakeGatt();
-    final camera = SonyController(f);
+    final camera = SonyBle(f);
     await camera.connect(const SonyDevice('1', 'Sony'), previouslyPaired: true);
     await Future.wait([
       camera.prepareRemoteControl(),
@@ -173,7 +173,7 @@ void main() {
   });
   test('remote preparation rejects missing capability, refusal, and timeout without caching success', () async {
     final f = FakeGatt()..remoteControlSupported = false;
-    final camera = SonyController(f, timeout: const Duration(milliseconds: 50));
+    final camera = SonyBle(f, timeout: const Duration(milliseconds: 50));
     await camera.connect(const SonyDevice('1', 'Sony'), previouslyPaired: true);
     await expectLater(camera.prepareRemoteControl(), throwsUnsupportedError);
     expect(f.writes, isEmpty);
@@ -199,7 +199,7 @@ void main() {
       'FTP port $port uses UTF8 text while numeric selectors keep digit bytes',
       () async {
         final f = FakeGatt();
-        final c = SonyController(f);
+        final c = SonyBle(f);
         await c.connect(const SonyDevice('1', 'Sony'), previouslyPaired: true);
         await c.configureFtp(
           SonyFtpSettings(
@@ -239,7 +239,7 @@ void main() {
   }
   test('paired reconnect verifies CC0B without reading rejected EE04 or pairing again', () async {
     final f = FakeGatt()..rejectEe04 = true;
-    final c = SonyController(f);
+    final c = SonyBle(f);
     await c.connect(const SonyDevice('1', 'Sony'), previouslyPaired: true);
     expect(c.peerDeviceModel, 'ILCE-7RM5');
     expect(c.paired, true);
@@ -252,7 +252,7 @@ void main() {
     'paired reconnect does not require pairing-only characteristics',
     () async {
       final f = FakeGatt()..includePairingCharacteristics = false;
-      final c = SonyController(f);
+      final c = SonyBle(f);
       await c.connect(const SonyDevice('1', 'Sony'), previouslyPaired: true);
       expect(c.paired, true);
       expect(f.writes, isEmpty);
@@ -261,7 +261,7 @@ void main() {
   );
   test('paired reconnect rejects mismatched CC0B model before reading slots or writing', () async {
     final f = FakeGatt()..connectionModel = 'ILCE-1';
-    final c = SonyController(f);
+    final c = SonyBle(f);
     await expectLater(
       c.connect(const SonyDevice('1', 'ILCE-7RM5'), previouslyPaired: true),
       throwsUnsupportedError,
@@ -276,7 +276,7 @@ void main() {
     'NUL slot is unavailable and later real slot keeps its physical number',
     () async {
       final f = FakeGatt()..slotText = 'FTP1\n\u0000\n\n\u0000';
-      final c = SonyController(f);
+      final c = SonyBle(f);
       await c.connect(const SonyDevice('1', 'Sony'), previouslyPaired: true);
       expect(c.slots, ['FTP1', '\u0000', '']);
       await expectLater(
@@ -309,7 +309,7 @@ void main() {
     final f = FakeGatt()
       ..slotText =
           '${List.generate(9, (i) => 'FTP${i + 1}').join('\n')}\n\u0000';
-    final c = SonyController(f);
+    final c = SonyBle(f);
     await c.connect(const SonyDevice('1', 'Sony'), previouslyPaired: true);
     expect(c.slots.length, 9);
     await expectLater(
@@ -332,7 +332,7 @@ void main() {
     final f = FakeGatt()
       ..respond = false
       ..disconnectGate = gate;
-    final c = SonyController(f, timeout: const Duration(milliseconds: 100));
+    final c = SonyBle(f, timeout: const Duration(milliseconds: 100));
     final pairing = c.connect(const SonyDevice('1', 'Sony'));
     final failure = expectLater(pairing, throwsA(isA<TimeoutException>()));
     while (f.disconnects == 0) {
@@ -349,7 +349,7 @@ void main() {
   });
   test('failed pairing closes native GATT before retry and ignores its cleanup event', () async {
     final f = FakeGatt()..respond = false;
-    final c = SonyController(f, timeout: const Duration(milliseconds: 20));
+    final c = SonyBle(f, timeout: const Duration(milliseconds: 20));
     await expectLater(
       c.connect(const SonyDevice('1', 'Sony')),
       throwsA(isA<TimeoutException>()),
@@ -366,7 +366,7 @@ void main() {
     'wrong model closes native GATT and a later supported camera can connect',
     () async {
       final f = FakeGatt()..modelName = 'ILCE-1';
-      final c = SonyController(f);
+      final c = SonyBle(f);
       await expectLater(
         c.connect(const SonyDevice('1', 'Sony')),
         throwsUnsupportedError,
@@ -380,7 +380,7 @@ void main() {
   );
   test('disconnect cancels pairing without a stale failed phase replacing disconnected', () async {
     final f = FakeGatt()..respond = false;
-    final c = SonyController(f);
+    final c = SonyBle(f);
     final pairing = c.connect(const SonyDevice('1', 'Sony'));
     final failure = expectLater(pairing, throwsStateError);
     while (f.writes.isEmpty) {
@@ -395,9 +395,9 @@ void main() {
   test(
     'reconnect reuses authenticated camera and explicit slot transaction',
     () async {
-      final f = FakeGatt(), c = SonyController(FakeGatt());
+      final f = FakeGatt(), c = SonyBle(FakeGatt());
       await c.dispose();
-      final controller = SonyController(f);
+      final controller = SonyBle(f);
       await controller.connect(
         const SonyDevice('1', 'Sony'),
         previouslyPaired: true,
@@ -423,7 +423,7 @@ void main() {
   );
   test('pairing timeout never reports paired', () async {
     final f = FakeGatt()..respond = false;
-    final c = SonyController(f, timeout: const Duration(milliseconds: 20));
+    final c = SonyBle(f, timeout: const Duration(milliseconds: 20));
     await expectLater(
       c.connect(const SonyDevice('1', 'Sony')),
       throwsA(isA<TimeoutException>()),
@@ -435,7 +435,7 @@ void main() {
     'AP preflight rejects long write before starting camera transaction',
     () async {
       final f = FakeGatt()..limit = 20;
-      final c = SonyController(f);
+      final c = SonyBle(f);
       await c.connect(const SonyDevice('1', 'Sony'), previouslyPaired: true);
       await expectLater(
         c.configureAccessPoint(ssid: 'x', password: 'x' * 30),

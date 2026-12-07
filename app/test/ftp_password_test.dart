@@ -1,4 +1,4 @@
-import 'package:dapple/services/ftp_ingest.dart';
+import 'package:dapple/camera/receiver/ftp_backend.dart';
 import 'package:dapple/state/app_state.dart';
 import 'package:flutter_test/flutter_test.dart';
 

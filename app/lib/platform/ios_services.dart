@@ -8,9 +8,8 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
-import '../services/capture.dart';
-import '../services/ftp_ingest.dart';
-import '../services/foreground_ftp.dart';
+import '../services/capture.dart';import '../camera/receiver/ftp_backend.dart';
+import '../camera/receiver/foreground_ftp.dart';
 import '../services/ingest.dart';
 import '../services/live_bridge.dart';
 import '../services/media_permission.dart';

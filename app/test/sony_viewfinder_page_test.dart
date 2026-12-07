@@ -3,13 +3,13 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:dapple/screens/home/sony_viewfinder_page.dart';
-import 'package:dapple/services/sony/sony_liveview.dart';
-import 'package:dapple/services/sony/sony_control.dart';
-import 'package:dapple/services/sony/sony_frame_metadata.dart';
-import 'package:dapple/services/sony/sony_properties.dart';
+import 'package:dapple/camera/sony/ptp/sony_liveview.dart';
+import 'package:dapple/camera/sony/ptp/sony_control.dart';
+import 'package:dapple/camera/sony/ptp/sony_frame_metadata.dart';
+import 'package:dapple/camera/sony/ptp/sony_properties.dart';
 import 'package:dapple/screens/home/sony_camera_hud.dart';
-import 'package:dapple/platform/sony_camera.dart';
-import 'package:dapple/state/sony_connection.dart';
+import 'package:dapple/camera/sony/ble/sony_gatt.dart';
+import 'package:dapple/camera/camera_session.dart';
 import 'package:dapple/state/app_state.dart';
 import 'package:dapple/models.dart';
 import 'package:dapple/screens/editor/editor_page.dart';
@@ -17,6 +17,7 @@ import 'package:dapple/theme/tokens.dart';
 import 'package:dapple/widgets/icons.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'support/camera_fakes.dart';
 
 import 'support/harness.dart';
 
@@ -96,7 +97,7 @@ List<(int, int)> controlSequence(FakeView view) => [
   for (final command in view.commands) (command.code, command.data.first),
 ];
 
-class PagePlatform extends ChannelSonyCameraPlatform {
+class PagePlatform extends TestPlatform {
   final source = StreamController<Map<dynamic, dynamic>>.broadcast();
   @override
   Stream<Map<dynamic, dynamic>> get events => source.stream;
@@ -332,10 +333,10 @@ void main() {
     'integrated entry starts automatically but streaming requires decoded pixels',
     (tester) async {
       final platform = PagePlatform();
-      final connection = SonyConnection(
+      final connection = buildSession(
         platform: platform,
         startReceiver: () async =>
-            const SonyReceiverInfo('192.168.1.2', 2121, 'dapple', 'secret'),
+            const ReceiverInfo('192.168.1.2', 2121, 'dapple', 'secret'),
       );
       final app = AppState.demo()..ftpRunning = true;
       app.settings.ftpEnabled = true;
@@ -600,7 +601,7 @@ void main() {
       await tester.pumpWidget(
         themedApp(
           home: SonyViewfinderPage(
-            platform: const ChannelSonyCameraPlatform(),
+            platform: const ChannelSonyGatt(),
             viewFactory: () => view,
             prepareRemote: () async {
               prepares++;

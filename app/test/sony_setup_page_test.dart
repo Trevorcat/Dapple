@@ -1,21 +1,22 @@
 import 'dart:async';
 
-import 'package:dapple/services/sony/sony_controller.dart';
-import 'package:dapple/services/sony/sony_protocol.dart';
-import 'package:dapple/state/sony_connection.dart';
+import 'package:dapple/camera/sony/ble/sony_ble.dart';
+import 'package:dapple/camera/sony/ptp/sony_protocol.dart';
+import 'package:dapple/camera/camera_session.dart';
 import 'package:dapple/screens/home/sony_setup_page.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'support/camera_fakes.dart';
 import 'package:dapple/widgets/controls.dart';
 import 'package:dapple/theme/tokens.dart';
 
-class SetupPlatform extends ChannelSonyCameraPlatform {
+class SetupPlatform extends TestPlatform {
   final source = StreamController<Map<dynamic, dynamic>>.broadcast();
-  List<Map<dynamic, dynamic>> addresses = [
+  List<Map<dynamic, dynamic>> addressRows = [
     {'iface': 'wlan2', 'ip': '192.168.1.2', 'hotspot': true},
   ];
   @override
-  Future<List<Map<dynamic, dynamic>>> networkAddresses() async => addresses;
+  Future<List<Map<dynamic, dynamic>>> networkAddresses() async => addressRows;
   @override
   Stream<Map<dynamic, dynamic>> get events => source.stream;
   @override
@@ -28,7 +29,7 @@ class SetupPlatform extends ChannelSonyCameraPlatform {
   Future<void> disconnect() async {}
 }
 
-class OccupiedCamera extends SonyController {
+class OccupiedCamera extends SonyBle {
   OccupiedCamera(super.platform) {
     slots = ['FTP1', 'Studio', '\u0000'];
   }
@@ -50,12 +51,22 @@ class OccupiedCamera extends SonyController {
   }
 }
 
-class SheetConnection extends SonyConnection {
-  SheetConnection(ChannelSonyCameraPlatform platform)
+class SheetConnection extends CameraSession {
+  SheetConnection(TestPlatform platform)
+    : this._(
+        sessionParts(
+          platform: platform,
+          startReceiver: () async =>
+              const ReceiverInfo('192.168.1.2', 2121, 'u', 'p'),
+        ),
+      );
+  SheetConnection._(SessionParts p)
     : super(
-        platform: platform,
-        startReceiver: () async =>
-            const SonyReceiverInfo('192.168.1.2', 2121, 'u', 'p'),
+        camera: p.camera,
+        leases: p.leases,
+        resolver: p.resolver,
+        receiver: p.receiver,
+        profiles: p.profiles,
       );
   bool enabled = false;
   int toggles = 0;
@@ -157,12 +168,12 @@ void main() {
         ..slots = ['Dapple']
         ..apError = SonyApConfigurationFailure(3, 4);
       final state =
-          SonyConnection(
+          buildSession(
               platform: platform,
               controller: camera,
               automaticHotspot: false,
               startReceiver: () async =>
-                  const SonyReceiverInfo('192.168.1.2', 2121, 'u', 'p'),
+                  const ReceiverInfo('192.168.1.2', 2121, 'u', 'p'),
             )
             ..slot = 1
             ..ssid = 'wifi'
@@ -194,14 +205,14 @@ void main() {
     (tester) async {
       final platform = SetupPlatform();
       final camera = OccupiedCamera(platform);
-      final state = SonyConnection(
+      final state = buildSession(
         platform: platform,
         controller: camera,
         resolveCameraNetwork: () async =>
-            const SonyCameraNetwork('192.168.1.5', '192.168.1.2'),
+            const FixedRoute('192.168.1.5', '192.168.1.2'),
         automaticHotspot: false,
         startReceiver: () async =>
-            const SonyReceiverInfo('192.168.1.2', 2121, 'dapple', 'password'),
+            const ReceiverInfo('192.168.1.2', 2121, 'dapple', 'password'),
       )..ssid = 'wifi';
       await tester.pumpWidget(
         MaterialApp(
@@ -246,11 +257,11 @@ void main() {
     'iPhone setup explains hotspot prerequisite and masks its password',
     (tester) async {
       final platform = SetupPlatform();
-      final state = SonyConnection(
+      final state = buildSession(
         platform: platform,
         automaticHotspot: false,
         startReceiver: () async =>
-            const SonyReceiverInfo('192.168.1.2', 2121, 'dapple', 'password'),
+            const ReceiverInfo('192.168.1.2', 2121, 'dapple', 'password'),
       );
       await tester.pumpWidget(
         MaterialApp(

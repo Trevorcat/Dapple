@@ -1,25 +1,26 @@
-import 'package:dapple/services/ftp_ingest.dart';
+import 'package:dapple/camera/receiver/ftp_backend.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:dapple/camera/net/local_network.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   test('FTP never advertises a cellular or VPN address to the camera', () {
-    expect(preferredAddress([FtpAddress('rmnet_data0', '10.0.0.2'), FtpAddress('tun0', '10.8.0.1')]), isNull);
+    expect(preferredAddress([LocalAddress('rmnet_data0', '10.0.0.2'), LocalAddress('tun0', '10.8.0.1')]), isNull);
   });
 
   test('interface enumeration order does not change the camera address', () {
-    final a = FtpAddress('ap0', '192.168.43.1');
-    final b = FtpAddress('ap1', '192.168.44.1');
+    final a = LocalAddress('ap0', '192.168.43.1');
+    final b = LocalAddress('ap1', '192.168.44.1');
     expect(preferredAddress([a, b])?.ip, a.ip);
     expect(preferredAddress([b, a])?.ip, a.ip);
   });
 
   test('hotspot wins over Wi-Fi, and unusable IPv4 addresses are ignored', () {
-    final hotspot = FtpAddress('swlan0', '192.168.55.1');
-    expect(preferredAddress([FtpAddress('wlan0', '192.168.1.20'), hotspot])?.ip, hotspot.ip);
-    expect(preferredAddress([FtpAddress('ap0', '169.254.3.1'), FtpAddress('ap1', '0.0.0.0')]), isNull);
+    final hotspot = LocalAddress('swlan0', '192.168.55.1');
+    expect(preferredAddress([LocalAddress('wlan0', '192.168.1.20'), hotspot])?.ip, hotspot.ip);
+    expect(preferredAddress([LocalAddress('ap0', '169.254.3.1'), LocalAddress('ap1', '0.0.0.0')]), isNull);
   });
 
   test('native status hides cellular and VPN addresses in settings too', () async {

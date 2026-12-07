@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:dapple/services/local_ftp_backend.dart';
+import 'package:dapple/camera/receiver/local_ftp_backend.dart';
 
 void main() {
   test(

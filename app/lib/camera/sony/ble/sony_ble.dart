@@ -4,51 +4,18 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show debugPrint, kDebugMode;
 
-import '../../platform/sony_camera.dart';
-import 'sony_protocol.dart';
-export '../../platform/sony_camera.dart';
+import 'sony_ble_types.dart';
+import 'sony_gatt.dart';
+import '../ptp/sony_protocol.dart';
+export 'sony_gatt.dart';
 
-enum SonyPhase {
-  disconnected,
-  connecting,
-  pairing,
-  paired,
-  configuringAccessPoint,
-  accessPointApplied,
-  configuringFtp,
-  configured,
-  failed,
-}
+export 'sony_ble_types.dart';
 
-class SonyCameraAccessPoint {
-  const SonyCameraAccessPoint({
-    required this.ssid,
-    required this.password,
-    this.bssid,
-  });
-  final String ssid, password;
-  final String? bssid;
-  @override
-  String toString() => 'SonyCameraAccessPoint(credentials redacted)';
-}
+part 'sony_ble_access_point.dart';
 
-class SonyFtpSettings {
-  const SonyFtpSettings({
-    required this.slot,
-    required this.host,
-    required this.port,
-    required this.user,
-    required this.password,
-    this.name = 'Dapple',
-    this.autoTransfer = true,
-  });
-  final int slot, port;
-  final String host, user, password, name;
-  final bool autoTransfer;
-}
 
-class SonyController {
-  SonyController(this.platform, {this.timeout = const Duration(seconds: 30)}) {
+class SonyBle with SonyBleAccessPoint {
+  SonyBle(this.platform, {this.timeout = const Duration(seconds: 30)}) {
     _subscription = platform.events.listen(
       _event,
       onError: (Object e) {
@@ -56,7 +23,9 @@ class SonyController {
       },
     );
   }
+  @override
   final SonyGatt platform;
+  @override
   final Duration timeout;
   final _changes = StreamController<SonyPhase>.broadcast();
   late final StreamSubscription<Map<dynamic, dynamic>> _subscription;
@@ -66,12 +35,11 @@ class SonyController {
   String? error, peerDeviceModel;
   bool get paired => _paired;
   bool get supportsAutoTransfer => _chars.contains(SonyProtocol.uuid('cc2d'));
-  bool _paired = false, _busy = false;
+  @override
+  bool _paired = false;
+  bool _busy = false;
   bool _remoteControlPrepared = false;
   Future<void>? _remotePreparing;
-  Future<SonyCameraAccessPoint>? _cameraApPreparing;
-  void Function(Uint8List)? _cameraWifiListener;
-  void Function()? _cameraApAbort;
   bool _cleaningFailedConnect = false;
   Future<void>? _disconnecting;
   Future<void> _disconnectNative() {
@@ -84,7 +52,10 @@ class SonyController {
     return task;
   }
 
-  int _generation = 0, _maxWrite = 20;
+  @override
+  int _generation = 0;
+  int _maxWrite = 20;
+  @override
   Set<String> _chars = {};
   List<String> slots = [];
   void _phase(SonyPhase p) {
@@ -136,159 +107,6 @@ class SonyController {
 
   Future<List<SonyDevice>> scan() => platform.scan().timeout(timeout);
 
-  /// Starts the camera's own AP using CC08, independently of FTP provisioning
-  /// and CCA3 remote-control permission. Completed credentials are never cached.
-  /// Cancellation leaves BLE connected and never sends a Wi-Fi OFF command.
-  Future<SonyCameraAccessPoint> prepareCameraAccessPoint({
-    Future<void>? cancelled,
-  }) {
-    if (_cameraApPreparing != null) {
-      if (cancelled != null) {
-        final abort = _cameraApAbort;
-        unawaited(cancelled.then((_) => abort?.call()));
-      }
-      return _cameraApPreparing!;
-    }
-    late final Future<SonyCameraAccessPoint> preparing;
-    preparing =
-        _run((g) async {
-          if (!_paired) throw StateError('Connect and pair the camera first');
-          _require(['cc06', 'cc07', 'cc08', 'cc09']);
-          final uuid = SonyProtocol.uuid('cc09');
-          SonyCameraWifiStatus? status;
-          Object? failure;
-          var finished = false,
-              revision = 0,
-              started = false,
-              readingCredentials = false;
-          var changed = Completer<void>();
-          void wake() {
-            if (!changed.isCompleted) changed.complete();
-          }
-
-          void abort() {
-            if (finished) return;
-            failure ??= StateError('Camera AP preparation cancelled');
-            wake();
-          }
-
-          void check() {
-            if (g != _generation) {
-              throw StateError('Camera operation cancelled');
-            }
-            if (failure != null) throw failure!;
-          }
-
-          void observe(Uint8List bytes) {
-            if (finished) return;
-            try {
-              final next = SonyProtocol.cameraWifiStatus(bytes);
-              if (next == null) return;
-              if (status?.state != next.state || status?.error != next.error) {
-                debugPrint(
-                  'SonyCameraAP stage=wifi_status state=${next.state} reason=${next.error}',
-                );
-              }
-              status = next;
-              revision++;
-              if (next.state == 3 ||
-                  (started &&
-                      next.state == 0 &&
-                      (next.error != 0 || readingCredentials))) {
-                failure ??= StateError(
-                  'Camera Wi-Fi unavailable (reason ${next.error})',
-                );
-              }
-            } catch (e) {
-              failure ??= e;
-            }
-            wake();
-          }
-
-          // A single operation deadline bounds repeated nonterminal notifications.
-          final timer = Timer(timeout, () {
-            failure ??= TimeoutException('Camera Wi-Fi launch timed out');
-            wake();
-          });
-          _cameraWifiListener = observe;
-          _cameraApAbort = abort;
-          if (cancelled != null) unawaited(cancelled.then((_) => abort()));
-          Future<T> step<T>(Future<T> Function() action) async {
-            check();
-            // Do not abandon an in-flight native operation on caller cancellation:
-            // its ACK must finish before another serialized GATT operation starts.
-            final value = await _step(action(), g);
-            check();
-            return value;
-          }
-
-          Future<void> waitStatus(bool Function() ready) async {
-            while (true) {
-              check();
-              if (ready()) return;
-              final wait = changed.future;
-              await wait;
-              changed = Completer<void>();
-            }
-          }
-
-          try {
-            await step(() => platform.notify(uuid, true));
-            final beforeRead = revision;
-            final initial = await step(() => platform.read(uuid));
-            // A notification received during the read is newer than its snapshot.
-            if (revision == beforeRead) observe(initial);
-            await waitStatus(() => status != null);
-            check();
-            if (status!.state == 3) {
-              throw StateError('Camera Wi-Fi is terminating');
-            }
-            started = true;
-            if (status!.state != 1) {
-              // Original TurningWifiOnState also writes ON for an already launched
-              // AP, then reuses that state after the successful write callback.
-              await step(() => _write('cc08', Uint8List.fromList([1]), g));
-            }
-            await waitStatus(() => status?.state == 2);
-            readingCredentials = true;
-            final ssid = SonyProtocol.cameraWifiCredential(
-              await step(() => platform.read(SonyProtocol.uuid('cc06'))),
-            );
-            final password = SonyProtocol.cameraWifiCredential(
-              await step(() => platform.read(SonyProtocol.uuid('cc07'))),
-            );
-            final bssid = _chars.contains(SonyProtocol.uuid('cc0c'))
-                ? SonyProtocol.cameraWifiBssid(
-                    await step(() => platform.read(SonyProtocol.uuid('cc0c'))),
-                  )
-                : null;
-            check();
-            if (status?.state != 2) throw StateError('Camera Wi-Fi stopped');
-            debugPrint('SonyCameraAP stage=credentials result=ready');
-            return SonyCameraAccessPoint(
-              ssid: ssid,
-              password: password,
-              bssid: bssid,
-            );
-          } finally {
-            finished = true;
-            timer.cancel();
-            _cameraWifiListener = null;
-            _cameraApAbort = null;
-            try {
-              await platform.notify(uuid, false).timeout(timeout);
-            } catch (_) {}
-          }
-        }).whenComplete(() {
-          if (identical(_cameraApPreparing, preparing)) {
-            _cameraApPreparing = null;
-          }
-        });
-    _cameraApPreparing = preparing;
-    return preparing;
-  }
-
-  /// Temporary smartphone-control permission is owned by the BLE connection.
   /// Viewfinder cancellation never sends OFF, so an old view cannot disable a
   /// later attempt sharing this same connection.
   Future<void> prepareRemoteControl() {
@@ -337,6 +155,7 @@ class SonyController {
     return preparing;
   }
 
+  @override
   void _require(Iterable<String> ids) {
     for (final id in ids) {
       if (!_chars.contains(SonyProtocol.uuid(id))) {
@@ -347,6 +166,7 @@ class SonyController {
     }
   }
 
+  @override
   Future<T> _run<T>(
     Future<T> Function(int generation) body, {
     bool closeOnFailure = false,
@@ -384,6 +204,7 @@ class SonyController {
     }
   }
 
+  @override
   Future<T> _step<T>(Future<T> action, int g) async {
     if (g != _generation) throw StateError('Camera operation cancelled');
     final r = await action.timeout(timeout);
@@ -391,6 +212,7 @@ class SonyController {
     return r;
   }
 
+  @override
   Future<void> _write(String id, Uint8List b, int g) async {
     if (g != _generation) {
       throw StateError('Camera operation cancelled');

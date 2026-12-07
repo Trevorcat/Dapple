@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import '../../models.dart';
 import '../../services/usb_ingest.dart';
 import '../../state/app_state.dart';
-import '../../state/sony_connection.dart';
+import '../../camera/camera_session.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/controls.dart';
 import '../../widgets/icons.dart';
@@ -73,7 +73,7 @@ class ConnCard extends StatelessWidget {
       );
     }
     if (!wired && !app.needsMediaPermission && cameraActionsAvailable(app)) {
-      final sony = app.sonyOrNull;
+      final sony = app.cameraOrNull;
       if (sony != null) {
         return ListenableBuilder(
           listenable: sony,
@@ -157,7 +157,7 @@ class ConnCard extends StatelessWidget {
     );
   }
 
-  Widget _cameraCard(BuildContext context, SonyConnection? sony) {
+  Widget _cameraCard(BuildContext context, CameraSession? sony) {
     final c = context.c;
     final network = sony?.networkConnected == true;
     final busy = sony?.connectionBusy == true;

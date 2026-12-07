@@ -2,12 +2,14 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:dapple/camera/sony/sony_description.dart';
+import 'package:dapple/camera/net/local_network.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:dapple/services/sony/sony_controller.dart';
-import 'package:dapple/services/sony/sony_protocol.dart';
-import 'package:dapple/services/sony/sony_discovery.dart';
+import 'package:dapple/camera/sony/ble/sony_ble.dart';
+import 'package:dapple/camera/sony/ptp/sony_protocol.dart';
+import 'package:dapple/camera/net/ssdp.dart';
 
-import 'sony_controller_test.dart' show FakeGatt;
+import 'sony_ble_test.dart' show FakeGatt;
 
 class UuidGatt extends FakeGatt {
   List<int> uuid = List.generate(16, (i) => i);
@@ -20,7 +22,7 @@ class UuidGatt extends FakeGatt {
 void main() {
   test('CCA2 UUID preserves byte order and rejects partial values', () async {
     final gatt = UuidGatt();
-    final camera = SonyController(gatt);
+    final camera = SonyBle(gatt);
     await camera.connect(const SonyDevice('1', 'Sony'), previouslyPaired: true);
     expect(
       await camera.readCameraUuid(),
@@ -58,10 +60,14 @@ void main() {
     });
     final routes = <String>[];
     try {
-      final url = await SonyDiscovery(port: udp.port, allowLoopback: true).find(
+      final url = await SsdpDiscovery(
+        port: udp.port,
+        allowLoopback: true,
+        validate: SonyDescription.check,
+      ).locate(
         cameraHost: '127.0.0.1',
         sourceAddress: '127.0.0.1',
-        expectedUuid: 'UUID:PAIRED',
+        expectedUdn: 'UUID:PAIRED',
         onReachable: (peer, local) => routes.add('$peer/$local'),
       );
       expect(url.path, '/paired');
@@ -77,36 +83,36 @@ void main() {
   // camera was told to upload to itself and FTP reception stopped silently.
   test('local source is the interface on the camera subnet, never the peer', () {
     expect(
-      SonyDiscovery.preferredLocalAddress([
+      addressOnSubnet([
         '192.168.50.139',
         '10.209.62.184',
       ], '10.209.62.15'),
       '10.209.62.184',
     );
     expect(
-      SonyDiscovery.preferredLocalAddress([
+      addressOnSubnet([
         '10.209.62.15',
         '10.209.62.184',
       ], '10.209.62.15'),
       '10.209.62.184',
     );
     expect(
-      SonyDiscovery.preferredLocalAddress(['10.209.62.15'], '10.209.62.15'),
+      addressOnSubnet(['10.209.62.15'], '10.209.62.15'),
       isNull,
     );
     expect(
-      SonyDiscovery.preferredLocalAddress(['192.168.50.139'], '10.209.62.15'),
+      addressOnSubnet(['192.168.50.139'], '10.209.62.15'),
       isNull,
     );
     expect(
-      SonyDiscovery.preferredLocalAddress([
+      addressOnSubnet([
         '10.209.62.184',
         '10.209.62.99',
       ], '10.209.62.15'),
       isNull,
     );
     expect(
-      SonyDiscovery.preferredLocalAddress([
+      addressOnSubnet([
         '127.0.0.1',
         '169.254.10.20',
       ], '10.209.62.15'),

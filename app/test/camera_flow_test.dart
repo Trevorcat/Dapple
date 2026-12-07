@@ -7,17 +7,18 @@ import 'package:dapple/screens/home/sony_setup_page.dart';
 import 'package:dapple/screens/home/sony_viewfinder_page.dart';
 import 'package:dapple/models.dart';
 import 'package:dapple/state/app_state.dart';
-import 'package:dapple/state/sony_connection.dart';
-import 'package:dapple/services/sony/sony_controller.dart';
+import 'package:dapple/camera/camera_session.dart';
+import 'package:dapple/camera/sony/ble/sony_ble.dart';
 import 'package:dapple/theme/tokens.dart';
 import 'package:dapple/widgets/icons.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'support/camera_fakes.dart';
 
 import 'support/fake_usb.dart';
 import 'support/harness.dart';
 
-class CameraPlatform extends ChannelSonyCameraPlatform {
+class CameraPlatform extends TestPlatform {
   Future<String?>? storedProfile;
   final source = StreamController<Map<dynamic, dynamic>>.broadcast();
   @override
@@ -30,12 +31,22 @@ class CameraPlatform extends ChannelSonyCameraPlatform {
   Future<void> releaseHotspot() async {}
 }
 
-class CameraConnection extends SonyConnection {
+class CameraConnection extends CameraSession {
   CameraConnection(CameraPlatform platform)
+    : this._(
+        sessionParts(
+          platform: platform,
+          startReceiver: () async =>
+              const ReceiverInfo('192.168.1.2', 2121, 'dapple', 'secret'),
+        ),
+      );
+  CameraConnection._(SessionParts p)
     : super(
-        platform: platform,
-        startReceiver: () async =>
-            const SonyReceiverInfo('192.168.1.2', 2121, 'dapple', 'secret'),
+        camera: p.camera,
+        leases: p.leases,
+        resolver: p.resolver,
+        receiver: p.receiver,
+        profiles: p.profiles,
       );
   int preparations = 0;
   int connections = 0;
@@ -81,9 +92,9 @@ class CameraApp extends AppState {
   ConnState get connState =>
       reportConnected ? ConnState.connected : super.connState;
   @override
-  SonyConnection? get sonyOrNull => created ? connection : null;
+  CameraSession? get cameraOrNull => created ? connection : null;
   @override
-  SonyConnection get sony {
+  CameraSession get camera {
     created = true;
     creations++;
     return connection;
@@ -170,7 +181,7 @@ void main() {
       final page = tester.widget<SonyViewfinderPage>(
         find.byType(SonyViewfinderPage),
       );
-      expect(page.platform, same(connection.platform));
+      expect(page.platform, same(connection.camera.platform));
       expect(page.connection, same(connection));
       expect(page.app, same(app));
       expect(page.openNetwork, isNotNull);
@@ -268,7 +279,7 @@ void main() {
       useWindow(tester, phoneSize);
       final (app, connection) = await create(tester);
       final stored = Completer<String?>();
-      (connection.platform as CameraPlatform).storedProfile = stored.future;
+      (connection.camera.platform as CameraPlatform).storedProfile = stored.future;
       await pump(tester, app);
       await tester.tap(find.byKey(const ValueKey('camera-more')));
       await tester.pump();

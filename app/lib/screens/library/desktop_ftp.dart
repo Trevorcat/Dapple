@@ -5,7 +5,7 @@ import '../../model/bases.dart';
 import '../../platform/mac_services.dart';
 import '../../platform/platform_services.dart';
 import '../../state/app_state.dart';
-import '../../services/ftp_issue.dart';
+import '../../camera/receiver/ftp_issue.dart';
 
 class DesktopFtpCard extends StatelessWidget {
   const DesktopFtpCard(this.app, {super.key});

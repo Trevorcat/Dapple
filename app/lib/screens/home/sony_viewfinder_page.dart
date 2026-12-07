@@ -5,15 +5,18 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 
-import '../../platform/sony_camera.dart';
-import '../../services/sony/sony_liveview.dart';
-import '../../services/sony/sony_control.dart';
-import '../../services/sony/sony_discovery.dart' show SonyDiscoveryCancellation;
-import '../../services/sony/sony_frame_metadata.dart';
-import '../../services/sony/sony_ssh.dart';
-import '../../state/sony_connection.dart'
+import '../../camera/sony/ble/sony_gatt.dart';
+import '../../camera/sony/ptp/sony_liveview.dart';
+import '../../camera/sony/ptp/sony_control.dart';
+import '../../camera/net/cancellation.dart';
+import '../../camera/net/local_network.dart';
+import '../../camera/net/network_platform.dart';
+import '../../camera/net/ssdp.dart';
+import '../../camera/sony/ptp/sony_frame_metadata.dart';
+import '../../camera/sony/ptp/sony_ssh.dart';
+import '../../camera/camera_session.dart'
     show
-        SonyConnection,
+        CameraSession,
         SonyPreparationFailure,
         SonyViewfinderNetworkSession,
         SonyViewfinderPhase;
@@ -42,7 +45,7 @@ class SonyViewfinderPage extends StatefulWidget {
     this.connection,
   });
   final AppState? app;
-  final SonyConnection? connection;
+  final CameraSession? connection;
   final String initialHost;
   final String? sourceAddress;
   final String? Function()? sourceAddressProvider;
@@ -64,7 +67,7 @@ class _Attempt {
   _Attempt(this.view, this.cancelled);
   final SonyLiveView view;
   final Completer<void> cancelled;
-  final discoveryCancellation = SonyDiscoveryCancellation();
+  final discoveryCancellation = Cancellation();
   StreamSubscription<SonyLiveViewFrame>? subscription;
   SonyViewfinderNetworkSession? network;
   StreamSubscription<void>? networkLost;
@@ -387,7 +390,7 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
         description = resolvedDescription;
       } else {
         // Legacy injected pages may still provide discovery seams. Production
-        // obtains its complete network/description session from SonyConnection.
+        // obtains its complete network/description session from CameraSession.
         final host =
             (!_hostEdited && widget.cameraHostProvider != null
                     ? widget.cameraHostProvider!() ?? ''
@@ -414,7 +417,11 @@ class _SonyViewfinderPageState extends State<SonyViewfinderPage> {
               await (widget.findDescription?.call(
                     currentHost.isEmpty ? null : currentHost,
                   ) ??
-                  SonyDiscovery().find(
+                  (widget.connection?.resolver.discovery ??
+                      SsdpDiscovery(
+                        network: LocalNetwork(const ChannelNetworkPlatform()),
+                        validate: SonyDescription.check,
+                      )).locate(
                     cameraHost: currentHost.isEmpty ? null : currentHost,
                     sourceAddress: sourceAddress,
                     cancellation: attempt.discoveryCancellation,

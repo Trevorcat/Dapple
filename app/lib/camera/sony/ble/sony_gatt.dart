@@ -17,8 +17,8 @@ abstract class SonyGatt {
   Future<bool> beginPairing() async => false;
 }
 
-class ChannelSonyCameraPlatform implements SonyGatt {
-  const ChannelSonyCameraPlatform();
+class ChannelSonyGatt implements SonyGatt {
+  const ChannelSonyGatt();
   static const _channel = MethodChannel('dapple/sony');
   static const _events = EventChannel('dapple/sony_events');
   static final Stream<Map<dynamic, dynamic>> _eventStream = _events
@@ -70,43 +70,4 @@ class ChannelSonyCameraPlatform implements SonyGatt {
     await _channel.invokeMethod<dynamic>('disconnect');
   }
 
-  Future<Map<String, dynamic>> createHotspot() async =>
-      await _channel.invokeMapMethod<String, dynamic>('createHotspot') ?? {};
-  Future<void> releaseHotspot() async {
-    await _channel.invokeMethod<dynamic>('releaseHotspot');
-  }
-
-  Future<Map<String, dynamic>> joinCameraWifi({
-    required String ssid,
-    required String password,
-    String? bssid,
-  }) async =>
-      await _channel.invokeMapMethod<String, dynamic>('joinCameraWifi', {
-        'ssid': ssid,
-        'password': password,
-        'bssid': ?bssid,
-      }) ??
-      {};
-
-  Future<void> releaseCameraWifi({String? leaseId}) async {
-    await _channel.invokeMethod<dynamic>('releaseCameraWifi', {
-      'leaseId': ?leaseId,
-    });
-  }
-
-  Future<List<Map<dynamic, dynamic>>> networkAddresses() async =>
-      (await _channel.invokeListMethod<dynamic>('networkAddresses') ?? [])
-          .cast<Map<dynamic, dynamic>>();
-  Future<String?> readSecret(String key) =>
-      _channel.invokeMethod<String>('readSecret', {'key': key});
-  Future<void> writeSecret(String key, String value) async {
-    await _channel.invokeMethod<dynamic>('writeSecret', {
-      'key': key,
-      'value': value,
-    });
-  }
-
-  Future<void> deleteSecret(String key) async {
-    await _channel.invokeMethod<dynamic>('deleteSecret', {'key': key});
-  }
 }
