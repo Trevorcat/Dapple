@@ -1,6 +1,6 @@
-// Design tokens from docs/design/guidelines.md section 2 (light / dark), plus
-// fixed colours, type scale, spacing and radii. Single source: every widget
-// reads colours through `context.c`; nothing hard-codes a theme colour.
+// Design tokens: the colour roles every page reads through `context.c`, plus fixed colours, type scale, spacing and radii.
+// Colour values come from docs/design/ui/color.md (the new visual language, MAT-04..06): a neutral stage / ceramic / paper
+// base, and two glazes (primary, tertiary) derived from the system theme seed. Nothing here is a system-platform copy.
 
 import 'package:flutter/cupertino.dart' show CupertinoPageTransitionsBuilder;
 import 'package:flutter/material.dart';
@@ -21,7 +21,7 @@ class DC extends ThemeExtension<DC> {
     required this.accent,
     required this.accentBtn,
     required this.accentSoft,
-    this.onAccent = const Color(0xFFFFFFFF),
+    required this.onAccent,
     required this.track,
     required this.glass,
     required this.chip,
@@ -50,11 +50,16 @@ class DC extends ThemeExtension<DC> {
     required this.paletteMid,
     required this.paletteBot,
     required this.dark,
+    required this.ceramic,
+    required this.glaze,
+    required this.paperBg,
+    required this.paperText,
+    this.highContrast = false,
   });
 
   final Color bg, surface, surfaceHi, text, text2, sep, accent, accentBtn, accentSoft, track, glass, chip;
 
-  /// Text and icons on an `accentBtn` fill (guidelines 2.1: white on the primary button; 2.4: 5.81 / 4.96).
+  /// Text and icons on an `accentBtn` fill (the primary glaze's ink; white on the light glaze, tone 20 on the dark one).
   final Color onAccent;
   final Color stage, focusStage, placeholder, warn, warnBg, okBg, okIcon, danger, scrim, navAnd;
   final Color primaryContainer, onPrimaryContainer, secContainer, onSecContainer, outline;
@@ -62,86 +67,76 @@ class DC extends ThemeExtension<DC> {
   final Color paletteTop, paletteMid, paletteBot;
   final bool dark;
 
-  static const light = DC(
-    bg: Color(0xFFF2F2F2),
-    surface: Color(0xFFFFFFFF),
-    surfaceHi: Color(0xFFF4F4F6),
-    text: Color(0xFF111111),
-    text2: Color(0xFF5E5E63),
-    sep: Color(0x14000000),
-    accent: Color(0xFF1F5FD1),
-    accentBtn: Color(0xFF1F5FD1),
-    accentSoft: Color(0xFFE8EFFC),
-    track: Color(0x24000000),
-    glass: Color(0xCCFFFFFF),
-    chip: Color(0xFFEDEDEF),
-    stage: Color(0xFFE6E6E6),
-    focusStage: Color(0xFF808080),
-    placeholder: Color(0xFFE2E2E2),
-    warn: Color(0xFF8A4B00),
-    warnBg: Color(0xFFFFF3E0),
-    okBg: Color(0xFFE3F4E8),
-    okIcon: Color(0xFF1E7A3D),
-    danger: Color(0xFFC62828),
-    scrim: Color(0x52000000),
-    navAnd: Color(0xFFECECEE),
-    primaryContainer: Color(0xFFD8E2FF),
-    onPrimaryContainer: Color(0xFF001A41),
-    secContainer: Color(0xFFDDE3F2),
-    onSecContainer: Color(0xFF151C2C),
-    outline: Color(0xFF76777D),
-    histFill: Color(0x2E111111),
-    zoneA: Color(0x12000000),
-    snackBg: Color(0xFF313033),
-    snackText: Color(0xFFF4EFF4),
-    snackAct: Color(0xFFAAC7FF),
-    tick: Color(0x66000000),
-    paletteTop: Color(0xFFFFBE7A),
-    paletteMid: Color(0xFFF6EFE6),
-    paletteBot: Color(0xFF8FB8EF),
-    dark: false,
-  );
+  /// The materials of this theme (docs/design/ui/material.md): ceramic values, both glazes, the paper colours.
+  final Ceramic ceramic;
+  final GlazeSet glaze;
+  final Color paperBg, paperText;
 
-  static const darkTheme = DC(
-    bg: Color(0xFF0E0E0F),
-    surface: Color(0xFF1C1C1E),
-    surfaceHi: Color(0xFF262628),
-    text: Color(0xFFF2F2F2),
-    text2: Color(0xFFA3A3A8),
-    sep: Color(0x1AFFFFFF),
-    accent: Color(0xFF6B9BF2),
-    accentBtn: Color(0xFF2D6BDB),
-    accentSoft: Color(0xFF1B2A44),
-    track: Color(0x38FFFFFF),
-    glass: Color(0xD1242426),
-    chip: Color(0xFF2C2C2E),
-    stage: Color(0xFF161616),
-    focusStage: Color(0xFF3A3A3A),
-    placeholder: Color(0xFF2A2A2A),
-    warn: Color(0xFFF0B65A),
-    warnBg: Color(0xFF3A2A12),
-    okBg: Color(0xFF173322),
-    okIcon: Color(0xFF5FD08A),
-    // guidelines 2.4: #D8453F gives only 4.34:1 with white text; use the deeper variant.
-    danger: Color(0xFFC93B36),
-    scrim: Color(0x99000000),
-    navAnd: Color(0xFF1E1F22),
-    primaryContainer: Color(0xFF2B4678),
-    onPrimaryContainer: Color(0xFFD8E2FF),
-    secContainer: Color(0xFF3B4252),
-    onSecContainer: Color(0xFFDDE3F2),
-    outline: Color(0xFF8E9099),
-    histFill: Color(0x38F2F2F2),
-    zoneA: Color(0x17FFFFFF),
-    snackBg: Color(0xFFE6E1E5),
-    snackText: Color(0xFF313033),
-    snackAct: Color(0xFF1F5FD1),
-    tick: Color(0x80FFFFFF),
-    paletteTop: Color(0xFF8A5A2A),
-    paletteMid: Color(0xFF3A3633),
-    paletteBot: Color(0xFF2C4668),
-    dark: true,
-  );
+  /// System "increase contrast" (material.md 3): ceramic and paper get a 1 dp text-colour outline, glaze is flat, no gradient.
+  final bool highContrast;
+
+  /// The colour role set for [seed] (the system theme's primary seed, or [kDefaultSeed]).
+  factory DC.build({Color seed = kDefaultSeed, required bool dark, bool highContrast = false}) {
+    final cer = dark ? Ceramic.dark : Ceramic.light;
+    final g = buildGlaze(seed, dark: dark, flat: highContrast);
+    final paperBg = dark ? Paper.bgDark : Paper.bgLight;
+    final paperText = dark ? Paper.textDark : Paper.textLight;
+    return DC(
+      bg: cer.stage,
+      surface: cer.glaze[1],
+      surfaceHi: dark ? cer.glaze[0] : cer.glaze[2],
+      text: cer.text,
+      text2: cer.text2,
+      sep: dark ? const Color(0x12FFFFFF) : const Color(0x1A5A503C),
+      accent: g.action.text,
+      accentBtn: g.action.b,
+      accentSoft: cer.wellTop,
+      onAccent: g.action.ink,
+      track: cer.wellTop,
+      glass: cer.glaze[1],
+      chip: cer.wellTop,
+      stage: cer.stage,
+      focusStage: dark ? const Color(0xFF3A3A3A) : const Color(0xFF808080),
+      placeholder: dark ? const Color(0xFF1F1F1E) : const Color(0xFFD9D8D4),
+      warn: dark ? const Color(0xFFF0B65A) : const Color(0xFF8A4B00),
+      warnBg: paperBg,
+      okBg: paperBg,
+      okIcon: dark ? const Color(0xFF5FD08A) : const Color(0xFF1E7A3D),
+      danger: dark ? const Color(0xFFF2736D) : const Color(0xFFC62828),
+      scrim: dark ? const Color(0x99000000) : const Color(0x52000000),
+      navAnd: cer.glaze[1],
+      primaryContainer: g.action.b,
+      onPrimaryContainer: g.action.ink,
+      secContainer: g.on.b,
+      onSecContainer: g.on.ink,
+      outline: const Color(0xFF8A867E),
+      histFill: dark ? const Color(0x38ECEAE5) : const Color(0x2E24221E),
+      zoneA: dark ? const Color(0x17ECEAE5) : const Color(0x1224221E),
+      snackBg: paperBg,
+      snackText: paperText,
+      snackAct: g.action.text,
+      tick: dark ? const Color(0x80ECEAE5) : const Color(0x6624221E),
+      paletteTop: dark ? const Color(0xFF8A5A2A) : const Color(0xFFFFBE7A),
+      paletteMid: dark ? const Color(0xFF3A3633) : const Color(0xFFF6EFE6),
+      paletteBot: dark ? const Color(0xFF2C4668) : const Color(0xFF8FB8EF),
+      dark: dark,
+      ceramic: cer,
+      glaze: g,
+      paperBg: paperBg,
+      paperText: paperText,
+      highContrast: highContrast,
+    );
+  }
+
+  /// The default-seed sets (tests, and pages that are built without the app theme).
+  static final light = DC.build(dark: false);
+  static final darkTheme = DC.build(dark: true);
+
+  /// The changed mark's red glaze (fixed colour, does not follow the system theme).
+  List<Color> get changedGlaze => dark ? MatFixed.changedDark : MatFixed.changedLight;
+
+  /// A photo-badge background: dark translucent, raised to 0.75 when transparency should be reduced (material.md 3).
+  Color badge(Color base) => highContrast ? base.withValues(alpha: base.a < 0.75 ? 0.75 : base.a) : base;
 
   @override
   DC copyWith() => this;
@@ -153,20 +148,27 @@ extension DappleContext on BuildContext {
   DC get c => Theme.of(this).extension<DC>()!;
 }
 
-/// Colours that do not change with the theme (guidelines 2.2).
+/// Colours that do not change with the theme.
 class Fx {
   static const amber = Color(0xFFF0A020);
   static const onAmber = Color(0xFF1D1200);
-  static const adjusted = Color(0xFF4C8DFF);
+
+  /// The "adjusted" mark on a photo tile: the middle stop of the changed red glaze (color.md 1.5); use [Dot.changed] to draw it.
+  static const adjusted = Color(0xFFC23A26);
   static const disconnected = Color(0xFFD64545);
-  static const star = Color(0xFFFFD60A);
-  static const onStar = Color(0xFF1D1700);
+
+  /// The base-frame star, set: Dapple's own amber (color.md 1.5; the star sits in a dark badge).
+  static const star = amber;
+  static const onStar = onAmber;
   static const overlay35 = Color(0x59000000);
   static const overlay45 = Color(0x73000000);
   static const overlay55 = Color(0x8C000000);
   static const overlay60 = Color(0x99000000);
   static const onPhoto = Color(0xFFFFFFFF);
-  static const chRgb = Color(0xFF8E8E93);
+
+  /// Curve channels: the master channel is "no colour" (a neutral grey; color.md 1.5 says ceramic text2, a fixed neutral here
+  /// because this const is theme-less); red / green / blue are the real channels.
+  static const chRgb = Color(0xFF8A867E);
   static const chR = Color(0xFFE5484D);
   static const chG = Color(0xFF30A46C);
   static const chB = Color(0xFF0091FF);
@@ -177,7 +179,7 @@ class Fx {
   /// Distance band (远近): near (warm, strong) -> far (hazy blue), an air-perspective hint.
   static const depthTrack = [Color(0xFF6B4A33), Color(0xFFB9A58F), Color(0xFFCFDCE8)];
 
-  /// A name label on a pad (the colour-style dots): the pad is a light gradient in both themes (guidelines 2.2).
+  /// A name label on a pad (the colour-style dots): the pad is a light gradient in both themes.
   static const padLabel = Color(0xE6FFFFFF);
   static const onPadLabel = Color(0xFF15171A);
 
@@ -185,19 +187,22 @@ class Fx {
   static const handle = Color(0xFFFFFFFF);
   static const handleRim = Color(0x59000000);
 
-  /// Shadows (guidelines 10.8 / 15.2.3): a docked panel, and a surface that floats over the photo (tool strip, popup).
-  static const shadowPanel = [BoxShadow(color: Color(0x1F000000), blurRadius: 16, offset: Offset(0, 4))];
-  static const shadowFloat = [BoxShadow(color: Color(0x38000000), blurRadius: 24, offset: Offset(0, 6))];
+  /// Shadows of a docked panel and of a surface floating over the photo: ceramic's contact + drop pair (material.md 1.1),
+  /// neutral enough to read on the light and the dark stage alike (the big diffuse shadows of the old guide are gone).
+  static const shadowPanel = [
+    BoxShadow(color: Color(0x24282319), blurRadius: 2, offset: Offset(0, 1)),
+    BoxShadow(color: Color(0x1A282319), blurRadius: 20, offset: Offset(0, 8)),
+  ];
+  static const shadowFloat = [
+    BoxShadow(color: Color(0x33000000), blurRadius: 2, offset: Offset(0, 1)),
+    BoxShadow(color: Color(0x40000000), blurRadius: 24, offset: Offset(0, 10)),
+  ];
 
   static const tintTrack = [Color(0xFF22C55E), Color(0xFFE5E7EB), Color(0xFFD946EF)];
-  static const hueTrack = [
-    Color(0xFFFF3B30),
-    Color(0xFFFFCC00),
-    Color(0xFF34C759),
-    Color(0xFF00C7BE),
-    Color(0xFF007AFF),
-    Color(0xFFAF52DE),
-    Color(0xFFFF3B30),
+
+  /// The hue bar: seven stops every 60 degrees, HSL(hue, 78 %, 52 %) (color.md 1.5; the same formula as the mixing dot).
+  static final hueTrack = [
+    for (var h = 0; h <= 360; h += 60) HSLColor.fromAHSL(1, h.toDouble() % 360, 0.78, 0.52).toColor(),
   ];
 }
 
@@ -259,16 +264,19 @@ class T {
   static TextStyle capL(Color c, {FontWeight w = FontWeight.w400, bool tabular = false}) => _s(12, 18, c, w, tabular: tabular);
 }
 
-ThemeData buildTheme(Brightness b) {
-  final c = b == Brightness.dark ? DC.darkTheme : DC.light;
+/// The app theme for [b]. [seed] is the system theme seed (null = [kDefaultSeed]); [highContrast] is the system increase-contrast
+/// switch (material.md 3).
+ThemeData buildTheme(Brightness b, {Color? seed, bool highContrast = false}) {
+  final dark = b == Brightness.dark;
+  final c = seed == null && !highContrast ? (dark ? DC.darkTheme : DC.light) : DC.build(seed: seed ?? kDefaultSeed, dark: dark, highContrast: highContrast);
   final scheme = ColorScheme(
     brightness: b,
     primary: c.accentBtn,
-    onPrimary: Colors.white,
-    secondary: c.accent,
-    onSecondary: Colors.white,
+    onPrimary: c.onAccent,
+    secondary: c.secContainer,
+    onSecondary: c.onSecContainer,
     error: c.danger,
-    onError: Colors.white,
+    onError: dark ? const Color(0xFF2B0A09) : Colors.white,
     surface: c.surface,
     onSurface: c.text,
     primaryContainer: c.primaryContainer,
@@ -286,6 +294,25 @@ ThemeData buildTheme(Brightness b) {
     canvasColor: c.bg,
     dividerColor: c.sep,
     splashFactory: InkRipple.splashFactory,
+    // Menus, sheets and dialogs are ceramic with smooth corners (panels.md); the floating-with-an-8-dp-margin layout comes with each page.
+    dialogTheme: DialogThemeData(
+      backgroundColor: c.surface,
+      surfaceTintColor: Colors.transparent,
+      shape: const RoundedSuperellipseBorder(borderRadius: BorderRadius.all(Radius.circular(MatRadii.dialog))),
+    ),
+    bottomSheetTheme: BottomSheetThemeData(
+      backgroundColor: c.surface,
+      modalBackgroundColor: c.surface,
+      surfaceTintColor: Colors.transparent,
+      shape: const RoundedSuperellipseBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(MatRadii.panel))),
+    ),
+    popupMenuTheme: PopupMenuThemeData(
+      color: c.surface,
+      surfaceTintColor: Colors.transparent,
+      shadowColor: const Color(0x66000000),
+      elevation: 6,
+      shape: const RoundedSuperellipseBorder(borderRadius: BorderRadius.all(Radius.circular(MatRadii.menu))),
+    ),
     extensions: [c],
     textTheme: Typography.material2021(platform: TargetPlatform.android)
         .black
@@ -298,12 +325,11 @@ ThemeData buildTheme(Brightness b) {
 }
 
 // =====================================================================================================================
-// 新视觉语言（docs/design/ui/…），页面尚未接入。
+// 新视觉语言的取值表（docs/design/ui/…）。
 //
-// Everything below is the value table of the new visual language (MAT-01..07 of the design repository, material-language
-// 0.3.2, trial), written down in code so the pages can adopt it later. NO page reads these yet; the DC / Fx / Rd / Mo tokens
-// above stay the ones in use. Values come from docs/design/ui/*.md; the dp / pt numbers are Dapple's own (the prototype's
-// 360-wide layout numbers are not product numbers). Nothing here is verified on a device.
+// The value tables of the new visual language (MAT-01..07 of the design repository, material-language 0.3.2, trial). `DC` above
+// is built from them, and the material widgets (lib/widgets/material/) draw with them. The dp / pt numbers are Dapple's own (the
+// prototype's 360-wide layout numbers are not product numbers). Nothing here is verified on a device.
 // =====================================================================================================================
 
 /// MAT-06 ceramic (a held, raised, opaque component) for one theme: the glaze runs top -> bottom through three stops.
@@ -319,6 +345,7 @@ class Ceramic {
     required this.stage,
     required this.text,
     required this.text2,
+    required this.raisedText,
   });
 
   /// Ceramic glaze, top -> middle (45 %) -> bottom.
@@ -336,6 +363,9 @@ class Ceramic {
   /// Photo stage (MAT-05) and text on ceramic.
   final Color stage, text, text2;
 
+  /// Text on the raised current item (dark: #F4F2EC, 4.63 on the raised block; secondary text is not used there, color.md 2).
+  final Color raisedText;
+
   static const light = Ceramic(
     glaze: [Color(0xFFFFFFFF), Color(0xFFF6F5F0), Color(0xFFEEECE5)],
     wellTop: Color(0xFFE7E5DE),
@@ -347,6 +377,7 @@ class Ceramic {
     stage: Color(0xFFE5E5E4),
     text: Color(0xFF24221E),
     text2: Color(0xFF66625A),
+    raisedText: Color(0xFF24221E),
   );
 
   /// "Neutral black glaze": not warm; layered by depth and a thin bright edge instead of shadows.
@@ -361,6 +392,7 @@ class Ceramic {
     stage: Color(0xFF0D0D0D),
     text: Color(0xFFECEAE5),
     text2: Color(0xFFADA9A1),
+    raisedText: Color(0xFFF4F2EC),
   );
 
   /// Knob shadow, light theme (MAT-03 0.3.2): no outline; a hair of shade hugging the knob, a contact shadow, a soft drop.
@@ -409,24 +441,25 @@ const Color kDefaultSeed = Color(0xFF2F6656);
 
 /// Glaze tones of a TonalSpot scheme: light 45 / 40 / 33 with white ink; dark 85 / 78 / 70 with the tone-20 ink.
 /// On Android 12+ pass the system's primary seed; elsewhere [kDefaultSeed].
-GlazeSet buildGlaze(Color seed, {required bool dark}) {
+GlazeSet buildGlaze(Color seed, {required bool dark, bool flat = false}) {
   final scheme = SchemeTonalSpot(sourceColorHct: Hct.fromInt(seed.toARGB32()), isDark: dark, contrastLevel: 0);
   Color p(int tone) => Color(scheme.primaryPalette.get(tone));
   Color t(int tone) => Color(scheme.tertiaryPalette.get(tone));
-  final tones = dark ? const [85, 78, 70] : const [45, 40, 33];
+  // increase-contrast: one flat tone (light 30, dark 90), ink white / tone 10 (material.md 3)
+  final tones = flat ? (dark ? const [90, 90, 90] : const [30, 30, 30]) : (dark ? const [85, 78, 70] : const [45, 40, 33]);
   return GlazeSet(
     action: GlazeTones(
       a: p(tones[0]),
       b: p(tones[1]),
       c: p(tones[2]),
-      ink: dark ? p(20) : const Color(0xFFFFFFFF),
+      ink: dark ? p(flat ? 10 : 20) : const Color(0xFFFFFFFF),
       text: dark ? p(85) : p(40),
     ),
     on: GlazeTones(
       a: t(tones[0]),
       b: t(tones[1]),
       c: t(tones[2]),
-      ink: dark ? t(20) : const Color(0xFFFFFFFF),
+      ink: dark ? t(flat ? 10 : 20) : const Color(0xFFFFFFFF),
       text: dark ? t(85) : t(40),
     ),
   );

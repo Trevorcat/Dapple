@@ -116,6 +116,9 @@ class MainActivity : FlutterActivity() {
         memoryPlugin?.dispose()
         memoryPlugin = MemoryPlugin(applicationContext, messenger)
 
+        // System accent for the app theme (ThemeSeedPlugin.kt), channel dapple/theme
+        ThemeSeedPlugin(this, messenger)
+
         // Editor landmark haptics (requirements 4.15.9): View.performHapticFeedback with the
         // finest constant the OS offers. Numeric values so this compiles against any compileSdk.
         MethodChannel(messenger, "dapple/haptics").setMethodCallHandler { call, result ->

@@ -1,4 +1,5 @@
-// Physics springs for the editor (requirements 4.15.13, guidelines 15.3). mass = 1 everywhere.
+// Physics springs for the editor (requirements 4.15.13; docs/design/ui/motion.md 3). mass = 1 everywhere. Displacement springs are
+// critically damped (c = 2 * sqrt(k)): the old tiers (c = 40 / 30 / 17, damping ratio about 0.6) overshot and bounced, which MAT-07 forbids.
 // Every spring is interruptible: retargeting keeps the current position AND velocity.
 import 'package:flutter/foundation.dart';
 import 'package:flutter/physics.dart';
@@ -14,21 +15,21 @@ class SpringTier {
   /// 150 ms: readout fade, highlight bar, auto-mark flash, pill <-> readout line.
   static const small = SpringTier(
     'small',
-    SpringDescription(mass: 1, stiffness: 1100, damping: 40),
+    SpringDescription(mass: 1, stiffness: 1100, damping: 66.33),
     SpringDescription(mass: 1, stiffness: 1100, damping: 66),
   );
 
   /// 200 ms: window expand / collapse, content swap, near snaps (<= 200 dp).
   static const medium = SpringTier(
     'medium',
-    SpringDescription(mass: 1, stiffness: 600, damping: 30),
+    SpringDescription(mass: 1, stiffness: 600, damping: 48.99),
     SpringDescription(mass: 1, stiffness: 600, damping: 49),
   );
 
   /// 350 ms: handedness switch, long snaps (> 200 dp), page settle, photo avoidance shift.
   static const large = SpringTier(
     'large',
-    SpringDescription(mass: 1, stiffness: 200, damping: 17),
+    SpringDescription(mass: 1, stiffness: 200, damping: 28.28),
     SpringDescription(mass: 1, stiffness: 200, damping: 28),
   );
 
