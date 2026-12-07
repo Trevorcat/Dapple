@@ -67,7 +67,6 @@ class ViewfinderController extends ChangeNotifier
 
   bool _current(ViewfinderAttempt a) => !_disposed && identical(_attempt, a);
 
-  // ------------------------------------------------------------ lifecycle
   Future<void> start() async {
     final generation = ++_generation;
     _retries = 0;
@@ -119,7 +118,10 @@ class ViewfinderController extends ChangeNotifier
         cancellation: attempt.cancellation,
       ));
       attempt.link = link;
-      if (!_current(attempt)) return;
+      if (!_current(attempt)) {
+        await link.close();
+        return;
+      }
       attempt.frames = link.frames.listen(
         (f) => _queueFrame(attempt, f),
         onError: (Object _) => _dropped(attempt, '取景连接中断'),
@@ -208,7 +210,6 @@ class ViewfinderController extends ChangeNotifier
     super.dispose();
   }
 
-  // --------------------------------------------------------------- frames
   void _queueFrame(ViewfinderAttempt a, LiveFrame frame) {
     if (!_current(a)) return;
     a.pending = frame;
@@ -229,6 +230,7 @@ class ViewfinderController extends ChangeNotifier
           }
           _streamedOnce = true;
           _retries = 0;
+          a.badFrames = 0;
           _set(_state.copyWith(
             phase: ViewfinderPhase.streaming,
             frame: decoded.image,
@@ -236,9 +238,12 @@ class ViewfinderController extends ChangeNotifier
             focusFrames: decoded.focus,
             reconnectAttempt: 0,
           ));
-        } catch (_) {
-          _fail(a, '画面无法解码');
-          return;
+        } on Object {
+          // One undecodable picture is dropped; the viewfinder only counts a frame it decoded. A stream of them fails.
+          if (++a.badFrames >= 5) {
+            _fail(a, '画面无法解码');
+            return;
+          }
         }
       }
     } finally {
@@ -246,7 +251,6 @@ class ViewfinderController extends ChangeNotifier
     }
   }
 
-  // ------------------------------------------------------------- settings
   void _onTick() {
     final a = _attempt;
     if (a == null || !a.ready) return;
@@ -309,7 +313,6 @@ class ViewfinderController extends ChangeNotifier
     });
   }
 
-  // -------------------------------------------------------------- shutter
   bool get _canControl {
     final a = _attempt;
     return a != null && a.ready && !a.closing && _state.live && !_state.shooting;
@@ -324,7 +327,7 @@ class ViewfinderController extends ChangeNotifier
     unawaited(a.enqueue(() async {
       if (!await a.link!.halfPress() && _current(a)) {
         a.focusHeld = false;
-        _set(_state.copyWith(halfPressed: false, message: '相机没有响应'));
+        _set(_state.copyWith(halfPressed: false));
       }
     }));
   }
@@ -376,7 +379,6 @@ class ViewfinderController extends ChangeNotifier
     }));
   }
 
-  // ---------------------------------------------------------- touch / movie
   /// Tap on the picture: [point] is normalised to the image (see touch_map).
   Future<void> touchFocus(ui.Offset point) async {
     final a = _attempt;
@@ -384,7 +386,7 @@ class ViewfinderController extends ChangeNotifier
     _set(_state.copyWith(touchPoint: point, clearMessage: true));
     await a.enqueue(() async {
       if (!await a.link!.touchFocus(point) && _current(a)) {
-        _set(_state.copyWith(clearTouch: true, message: '相机没有接受对焦位置'));
+        _set(_state.copyWith(clearTouch: true));
       }
     });
   }

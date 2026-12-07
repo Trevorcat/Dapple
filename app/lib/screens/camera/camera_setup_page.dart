@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 
+import '../../camera/core/copy.dart';
 import '../../camera/session/camera_session.dart';
 import '../../state/app_state.dart';
 import '../../theme/tokens.dart';
@@ -164,10 +165,10 @@ class _CameraSetupPageState extends State<CameraSetupPage> {
     final busy = state is CameraPairing || state is CameraConnecting;
     final name = d.cameraName ?? brand;
     Widget line(String t, {bool warn = false, Key? key}) =>
-        Text(t, key: key, style: T.bodyL(warn ? c.warn : c.text2));
+        Text(spaced(t), key: key, style: T.bodyL(warn ? c.warn : c.text2));
     if (state is CameraFailed) {
       return [
-        Text(name, style: T.body17(c.text)),
+        Text(spaced(name), style: T.body17(c.text)),
         const SizedBox(height: Sp.s),
         line(state.message, warn: true, key: const ValueKey('camera-status')),
         const SizedBox(height: Sp.l),
@@ -180,14 +181,14 @@ class _CameraSetupPageState extends State<CameraSetupPage> {
     }
     if (state is CameraPairing || (state is CameraConnecting && state.stage == 'bluetooth')) {
       return [
-        line('在$brand上确认配对', key: const ValueKey('camera-status')),
+        line('在 $brand 上确认配对', key: const ValueKey('camera-status')),
         const SizedBox(height: Sp.l),
         SecondaryButton('取消', key: const ValueKey('camera-cancel'), onPressed: () => _act(session.disconnect)),
       ];
     }
     if (state is CameraConnecting) {
       return [
-        Text(name, style: T.body17(c.text)),
+        Text(spaced(name), style: T.body17(c.text)),
         const SizedBox(height: Sp.s),
         line('正在连接', key: const ValueKey('camera-status')),
         const SizedBox(height: Sp.l),
@@ -196,7 +197,7 @@ class _CameraSetupPageState extends State<CameraSetupPage> {
     }
     if (state is CameraReady) {
       return [
-        Text(name, style: T.body17(c.text)),
+        Text(spaced(name), style: T.body17(c.text)),
         const SizedBox(height: Sp.s),
         line(state.online ? '已连接' : '已配对 · 等待网络', key: const ValueKey('camera-status')),
         const SizedBox(height: Sp.l),
@@ -212,12 +213,12 @@ class _CameraSetupPageState extends State<CameraSetupPage> {
     final hasCamera = state is CameraUnpaired && state.hasCamera;
     return [
       if (hasCamera) ...[
-        Text(name, style: T.body17(c.text)),
+        Text(spaced(name), style: T.body17(c.text)),
         const SizedBox(height: Sp.l),
         PrimaryButton('连接', key: const ValueKey('camera-connect'), onPressed: () => _act(session.connectAndReceive)),
         const SizedBox(height: Sp.m),
       ],
-      line(hasCamera ? '换一台相机' : '打开$brand的蓝牙配对，再查找', key: const ValueKey('camera-status')),
+      line(hasCamera ? '换一台相机' : '在相机上打开蓝牙配对，然后点查找', key: const ValueKey('camera-status')),
       const SizedBox(height: Sp.m),
       hasCamera
           ? SecondaryButton('查找相机', key: const ValueKey('camera-scan'), onPressed: () => _act(session.scan))
@@ -284,7 +285,7 @@ class _CameraSetupPageState extends State<CameraSetupPage> {
             onPressed: !d.paired || busy || d.selectedSlot == null ? null : () => _configure(d),
           ),
           if (d.configured && d.serverHost.isNotEmpty)
-            Padding(padding: const EdgeInsets.only(top: Sp.s), child: Text('接收地址 ${d.serverHost}', style: T.small(c.text2, tabular: true))),
+            Padding(padding: const EdgeInsets.only(top: Sp.s), child: Text(spaced('接收地址 ${d.serverHost}'), style: T.small(c.text2, tabular: true))),
           if (widget.app != null)
             TextAction('手动接收设置…', onPressed: () => openWirelessImport(context, widget.app!)),
           TextAction(busy ? '取消连接' : '断开相机', onPressed: () => _act(session.disconnect)),
@@ -346,7 +347,7 @@ class _Row extends StatelessWidget {
           child: Container(
             constraints: const BoxConstraints(minHeight: 52),
             child: Row(children: [
-              Expanded(child: Text(label, style: T.body(c.text))),
+              Expanded(child: Text(spaced(label), style: T.body(c.text))),
               if (trailing != null) DIcon(trailing!, size: 20, color: c.text2) else DIcon(DI.forward, size: 18, color: c.text2),
             ]),
           ),

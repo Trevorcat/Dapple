@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../camera/core/copy.dart';
 import '../../camera/viewfinder/touch_map.dart';
 import '../../camera/viewfinder/viewfinder_state.dart';
 import '../../theme/tokens.dart';
@@ -26,7 +27,7 @@ class ViewfinderCanvas extends StatelessWidget {
   final String brand;
 
   String? get _line => switch (state.phase) {
-    ViewfinderPhase.idle || ViewfinderPhase.connecting => '正在连接$brand',
+    ViewfinderPhase.idle || ViewfinderPhase.connecting => '正在连接 $brand',
     ViewfinderPhase.waitingForFrame => '等待取景画面',
     ViewfinderPhase.reconnecting => '正在重新连接',
     ViewfinderPhase.failed => state.message ?? '取景没有连上',
@@ -79,7 +80,7 @@ class ViewfinderCanvas extends StatelessWidget {
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Text(
-                          line,
+                          spaced(line),
                           key: const ValueKey('viewfinder-line'),
                           textAlign: TextAlign.center,
                           style: T.body(Colors.white70),

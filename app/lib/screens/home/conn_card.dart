@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../models.dart';
 import '../../services/usb_ingest.dart';
 import '../../state/app_state.dart';
+import '../../camera/core/copy.dart';
 import '../../camera/session/camera_session.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/controls.dart';
@@ -219,8 +220,8 @@ class ConnCard extends StatelessWidget {
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(title, maxLines: 1, overflow: TextOverflow.ellipsis, style: T.body17(c.text)),
-                    Text(status, maxLines: 2, overflow: TextOverflow.ellipsis, style: T.small(failed != null ? c.warn : c.text2, tabular: true)),
+                    Text(spaced(title), maxLines: 1, overflow: TextOverflow.ellipsis, style: T.body17(c.text)),
+                    Text(spaced(status), maxLines: 2, overflow: TextOverflow.ellipsis, style: T.small(failed != null ? c.warn : c.text2, tabular: true)),
                     if (online && app.arrivingProgress != null) ...[
                       const SizedBox(height: Sp.xs),
                       DProgress(app.arrivingProgress!),
@@ -233,21 +234,14 @@ class ConnCard extends StatelessWidget {
               big
                   ? DIconButton(online && liveView ? DI.viewfinder : DI.camera, key: ValueKey(actionKey), label: action, onPressed: act)
                   : ActionChip32(action, key: ValueKey(actionKey), onPressed: act),
-            if (ready != null) ...[
-              const SizedBox(width: Sp.s),
-              SizedBox(
-                height: kHit,
-                child: Center(
-                  child: DSwitch(
-                    key: const ValueKey('camera-auto-receive-card'),
-                    label: '自动收图',
-                    value: ready.receiving || d.automaticReceive,
-                    onChanged: (v) => session!.setAutomaticReceive(v),
-                  ),
-                ),
+            // A state button, labelled (guidelines 10.5: switches live in settings rows). The sheet holds the same choice.
+            if (ready != null && !big)
+              FilterChip32(
+                '自动收图',
+                key: const ValueKey('camera-auto-receive-card'),
+                selected: ready.receiving || d.automaticReceive,
+                onTap: () => session!.setAutomaticReceive(!(ready.receiving || d.automaticReceive)),
               ),
-              const SizedBox(width: Sp.s),
-            ],
           ],
         ),
       ),

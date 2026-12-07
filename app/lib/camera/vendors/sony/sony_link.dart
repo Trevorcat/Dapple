@@ -19,16 +19,24 @@ import 'sony_shutter.dart';
   (point.dy.clamp(0.0, 1.0) * 479).round(),
 );
 
+/// A frame never leaves the picture, whatever the camera reports at the edge.
+Rect _inPicture(Rect r) => Rect.fromLTRB(
+  r.left.clamp(0.0, 1.0),
+  r.top.clamp(0.0, 1.0),
+  r.right.clamp(0.0, 1.0),
+  r.bottom.clamp(0.0, 1.0),
+);
+
 /// AF frames as normalised rectangles; status 2 = in focus (unverified on
 /// hardware: taken from the camera's frame-state enumeration).
 List<FocusFrame> sonyFocusFrames(SonyFrameMetadata m) => [
   for (final f in m.afFrames)
     FocusFrame(
-      Rect.fromCenter(
+      _inPicture(Rect.fromCenter(
         center: Offset(f.rect.x / f.rect.xDenominator, f.rect.y / f.rect.yDenominator),
         width: f.rect.w / f.rect.xDenominator,
         height: f.rect.h / f.rect.yDenominator,
-      ),
+      )),
       locked: f.status == 2,
     ),
 ];

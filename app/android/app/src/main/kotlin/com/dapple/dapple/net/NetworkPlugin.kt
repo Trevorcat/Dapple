@@ -38,7 +38,7 @@ class NetworkPlugin(private val activity: Activity, messenger: BinaryMessenger, 
     private var hotspotInfo: Map<String, String>? = null
     private var fixedHotspotRejectedThisSession = false
     private var disposed = false
-    private val cameraWifi = SonyCameraWifi(activity) { leaseId, reason ->
+    private val cameraWifi = CameraWifi(activity) { leaseId, reason ->
         sink?.success(mapOf("type" to "networkLost", "leaseId" to leaseId, "reason" to reason))
     }
 
@@ -152,7 +152,7 @@ class NetworkPlugin(private val activity: Activity, messenger: BinaryMessenger, 
                 val requestedSsidBytes = configuration.wifiSsid?.bytes
                 val actualSsidBytes = actualConfiguration.wifiSsid?.bytes
                 val deprecatedSsidBytes = ssid?.toByteArray(Charsets.UTF_8)
-                Log.i("DappleSonyBle", "stage=hotspotConfiguration " +
+                Log.i("DappleNet", "stage=hotspotConfiguration " +
                     "expectedSsidEqualsDeprecated=${identity.ssid == ssid} " +
                     "expectedSsidEqualsWifiBytes=${actualSsidBytes?.contentEquals(expectedSsidBytes) == true} " +
                     "expectedSsidByteLength=${expectedSsidBytes.size} " +
@@ -171,7 +171,7 @@ class NetworkPlugin(private val activity: Activity, messenger: BinaryMessenger, 
                 if (!identity.matches(ssid, password)) {
                     fixedHotspotRejectedThisSession = true
                     try { fixedHotspotCapability.markRejected() } catch (_: Exception) {
-                        Log.w("DappleSonyBle", "stage=hotspotCapabilityPersistenceFailed")
+                        Log.w("DappleNet", "stage=hotspotCapabilityPersistenceFailed")
                     }
                     hotspotFailure("系统未采用固定热点配置。请使用系统个人热点或共同 Wi-Fi；不会向相机添加新热点。")
                     return
@@ -193,27 +193,27 @@ class NetworkPlugin(private val activity: Activity, messenger: BinaryMessenger, 
         })
         main.postDelayed({ if (generation == hotspotGeneration && hotspotResult != null) hotspotFailure("Hotspot start timed out") }, 30_000)
     }
-    private val fixedHotspotCapability: SonyHotspotCapabilityCache
+    private val fixedHotspotCapability: HotspotCapabilityCache
         get() {
-            val preferences = activity.getSharedPreferences("sony_platform_capabilities", Context.MODE_PRIVATE)
-            return SonyHotspotCapabilityCache(
+            val preferences = activity.getSharedPreferences(CAPABILITY_PREFS, Context.MODE_PRIVATE)
+            return HotspotCapabilityCache(
                 Build.FINGERPRINT,
                 read = { preferences.getString("fixed_hotspot_rejected_build", null) },
                 write = { build -> check(preferences.edit().putString("fixed_hotspot_rejected_build", build).commit()) },
             )
         }
-    private fun stableHotspotIdentity(): SonyHotspotCredentials = SonyHotspotProfileStore(
+    private fun stableHotspotIdentity(): HotspotCredentials = HotspotProfileStore(
         read = {
             secrets.read(HOTSPOT_PROFILE_KEY)?.let { raw ->
                 val saved = JSONObject(raw)
-                SonyHotspotCredentials(saved.getString("ssid"), saved.getString("password"))
+                HotspotCredentials(saved.getString("ssid"), saved.getString("password"))
             }
         },
         write = { credentials ->
             secrets.write(HOTSPOT_PROFILE_KEY, JSONObject().put("ssid", credentials.ssid).put("password", credentials.password).toString())
         },
         legacy = {
-            secrets.read("sony.alpha7rv.profile.v1")?.let { raw ->
+            secrets.read(LEGACY_PROFILE_KEY)?.let { raw ->
                 val profile = JSONObject(raw)
                 // Current ssid/password are saved BEFORE CC71 succeeds and may
                 // describe an AP the camera rejected. Only apProfile is written
@@ -223,7 +223,7 @@ class NetworkPlugin(private val activity: Activity, messenger: BinaryMessenger, 
                 else {
                     val pair = JSONArray(confirmed)
                     require(pair.length() == 2)
-                    SonyHotspotCredentials(pair.getString(0), pair.getString(1))
+                    HotspotCredentials(pair.getString(0), pair.getString(1))
                 }
             }
         },
@@ -231,7 +231,7 @@ class NetworkPlugin(private val activity: Activity, messenger: BinaryMessenger, 
             val random = SecureRandom()
             val suffix = ByteArray(6).also(random::nextBytes).joinToString("") { "%02x".format(it.toInt() and 255) }
             val password = Base64.encodeToString(ByteArray(18).also(random::nextBytes), Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
-            SonyHotspotCredentials("Dapple-$suffix", password)
+            HotspotCredentials("Dapple-$suffix", password)
         },
     ).loadOrCreate()
     private fun hotspotFailure(message: String) { val result = hotspotResult; hotspotResult = null; releaseHotspot(); result?.error("hotspot", message, null) }
@@ -252,6 +252,10 @@ class NetworkPlugin(private val activity: Activity, messenger: BinaryMessenger, 
     }
     companion object {
         private const val PERMISSION_REQUEST = 7514
+        // Storage names written by the first release (it only knew one brand). Kept byte for byte so the hotspot choice,
+        // the capability cache and the pre-driver profile of a phone that already paired keep working.
         private const val HOTSPOT_PROFILE_KEY = "sony.hotspot.stable.v1"
+        private const val CAPABILITY_PREFS = "sony_platform_capabilities"
+        private const val LEGACY_PROFILE_KEY = "sony.alpha7rv.profile.v1"
     }
 }

@@ -31,11 +31,15 @@ class ParamDock extends StatelessWidget {
     required this.selected,
     required this.onTap,
     this.vertical = false,
+    this.compact = false,
   });
   final List<DockEntry> entries;
   final SettingKey? selected;
   final ValueChanged<SettingKey> onTap;
   final bool vertical;
+
+  /// Item height 52 instead of 56 (short landscape).
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -46,6 +50,7 @@ class ParamDock extends StatelessWidget {
           on: e.setting.key == selected,
           onTap: () => onTap(e.setting.key),
           vertical: vertical,
+          compact: compact,
         ),
     ];
     return GlassCapsule(
@@ -64,9 +69,9 @@ class ParamDock extends StatelessWidget {
 }
 
 class _DockItem extends StatelessWidget {
-  const _DockItem(this.entry, {required this.on, required this.onTap, required this.vertical});
+  const _DockItem(this.entry, {required this.on, required this.onTap, required this.vertical, required this.compact});
   final DockEntry entry;
-  final bool on, vertical;
+  final bool on, vertical, compact;
   final VoidCallback onTap;
 
   @override
@@ -87,7 +92,7 @@ class _DockItem extends StatelessWidget {
         child: Opacity(
           opacity: entry.settable ? 1 : .38,
           child: Container(
-            constraints: BoxConstraints(minHeight: 56, minWidth: vertical ? 72 : 48),
+            constraints: BoxConstraints(minHeight: compact ? 52 : 56, minWidth: vertical ? 72 : 48),
             margin: const EdgeInsets.all(2),
             padding: const EdgeInsets.symmetric(horizontal: Sp.xs, vertical: Sp.xs),
             decoration: BoxDecoration(
@@ -124,8 +129,11 @@ class _DockItem extends StatelessWidget {
 /// The ruler for one setting: the camera's own values, centre = current,
 /// snapping with a tick per step, applied when it settles.
 class ValueStrip extends StatefulWidget {
-  const ValueStrip({super.key, required this.setting, required this.onPick, this.pending = false});
+  const ValueStrip({super.key, required this.setting, required this.onPick, this.pending = false, this.vertical = false});
   final CameraSetting setting;
+
+  /// A vertical ruler for the side column of a short landscape screen.
+  final bool vertical;
   final ValueChanged<int> onPick;
   final bool pending;
 
@@ -164,17 +172,19 @@ class _ValueStripState extends State<ValueStrip> {
     final s = widget.setting;
     return SizedBox(
       key: ValueKey('strip-${s.key.name}'),
-      height: 56,
+      height: widget.vertical ? null : 56,
+      width: widget.vertical ? 64 : null,
       child: LayoutBuilder(
         builder: (context, box) {
-          const itemW = 72.0;
-          if (_ctl == null || _width != box.maxWidth) {
+          final itemW = widget.vertical ? 48.0 : 72.0;
+          final extent = widget.vertical ? box.maxHeight : box.maxWidth;
+          if (_ctl == null || _width != extent) {
             _ctl?.dispose();
-            _width = box.maxWidth;
+            _width = extent;
             _page = _current;
             _ctl = PageController(
               initialPage: _current,
-              viewportFraction: (itemW / box.maxWidth).clamp(.1, 1.0),
+              viewportFraction: (itemW / extent).clamp(.1, 1.0),
             );
           }
           return Stack(
@@ -190,8 +200,8 @@ class _ValueStripState extends State<ValueStrip> {
                 ),
               ),
               Container(
-                width: itemW - 8,
-                height: 40,
+                width: widget.vertical ? 56 : itemW - 8,
+                height: widget.vertical ? itemW - 8 : 40,
                 decoration: BoxDecoration(
                   color: c.accentSoft,
                   borderRadius: BorderRadius.circular(Rd.block),
@@ -209,6 +219,7 @@ class _ValueStripState extends State<ValueStrip> {
                 },
                 child: PageView.builder(
                   controller: _ctl,
+                  scrollDirection: widget.vertical ? Axis.vertical : Axis.horizontal,
                   itemCount: s.options.length,
                   onPageChanged: (i) {
                     _page = i;
@@ -328,9 +339,12 @@ class ShutterButton extends StatelessWidget {
 final _none = ChangeNotifier();
 
 class RecentThumb extends StatelessWidget {
-  const RecentThumb({super.key, required this.app, required this.onOpen});
+  const RecentThumb({super.key, required this.app, required this.onOpen, required this.onLibrary});
   final AppState? app;
   final ValueChanged<Photo> onOpen;
+
+  /// No photo has arrived yet: the slot leads to the library instead.
+  final VoidCallback onLibrary;
 
   @override
   Widget build(BuildContext context) {
@@ -342,14 +356,26 @@ class RecentThumb extends StatelessWidget {
           ..sort((l, r) => r.addedMs.compareTo(l.addedMs));
         final c = context.c;
         if (received.isEmpty) {
-          return Container(
-            width: 48,
-            height: 48,
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(Rd.thumb),
-              border: Border.all(color: c.sep),
+          return Semantics(
+            button: true,
+            label: '照片',
+            excludeSemantics: true,
+            child: GestureDetector(
+              key: const ValueKey('recent-library'),
+              behavior: HitTestBehavior.opaque,
+              onTap: onLibrary,
+              child: SizedBox(
+                width: 48,
+                height: 56,
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    DIcon(DI.photos, size: 24, color: c.text2),
+                    Text('照片', maxLines: 1, style: T.cap(c.text2)),
+                  ],
+                ),
+              ),
             ),
-            child: Center(child: DIcon(DI.photos, size: 20, color: c.text2)),
           );
         }
         final photo = received.first;

@@ -17,13 +17,13 @@ import java.util.UUID
 
 /** Public Android peer Wi-Fi API; credentials stay in memory and are never logged. */
 @SuppressLint("MissingPermission")
-internal class SonyCameraWifi(activity: Activity, onLost: (String, String) -> Unit) {
+internal class CameraWifi(activity: Activity, onLost: (String, String) -> Unit) {
     private val manager = activity.getSystemService(ConnectivityManager::class.java)
     private val main = Handler(Looper.getMainLooper())
-    private val session = SonyCameraWifiSession(object : SonyWifiBackend<Network> {
+    private val session = CameraWifiSession(object : CameraWifiBackend<Network> {
         override fun currentBinding(): Network? = manager.boundNetworkForProcess
         override fun bind(network: Network?) = manager.bindProcessToNetwork(network)
-        override fun request(target: SonyWifiTarget, callbacks: SonyWifiCallbacks<Network>): () -> Unit {
+        override fun request(target: CameraWifiTarget, callbacks: CameraWifiCallbacks<Network>): () -> Unit {
             val specifier = WifiNetworkSpecifier.Builder().setSsid(target.ssid).setWpa2Passphrase(target.password)
             target.bssid?.let { specifier.setBssid(MacAddress.fromString(it)) }
             val request = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
@@ -37,7 +37,7 @@ internal class SonyCameraWifi(activity: Activity, onLost: (String, String) -> Un
                     val iface = properties.interfaceName ?: return
                     val gateway = properties.routes.mapNotNull { it.gateway }.filterIsInstance<Inet4Address>()
                         .firstOrNull { !it.isAnyLocalAddress && !it.isLoopbackAddress }?.hostAddress
-                    callbacks.properties(network, SonyWifiInfo(ip, iface, gateway))
+                    callbacks.properties(network, CameraWifiInfo(ip, iface, gateway))
                 }
                 override fun onLost(network: Network) { callbacks.lost(network) }
                 override fun onUnavailable() { callbacks.unavailable() }
@@ -53,7 +53,7 @@ internal class SonyCameraWifi(activity: Activity, onLost: (String, String) -> Un
             require(ssid.toByteArray(Charsets.UTF_8).size in 1..32 && !ssid.contains('\u0000'))
             require(password.length in 8..63 && password.all { it.code in 0x20..0x7e })
             val normalizedBssid = bssid?.takeIf { it.isNotBlank() }?.let { MacAddress.fromString(it).toString() }
-            SonyWifiTarget(ssid, password, normalizedBssid)
+            CameraWifiTarget(ssid, password, normalizedBssid)
         } catch (_: Exception) { result.error("wifi_parameters", "Camera Wi-Fi credentials are invalid", null); return }
         val id = UUID.randomUUID().toString()
         val deadline = Runnable { session.timeout(id) }

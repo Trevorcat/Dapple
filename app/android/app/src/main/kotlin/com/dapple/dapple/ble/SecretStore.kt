@@ -12,7 +12,7 @@ import javax.crypto.spec.GCMParameterSpec
 
 /** AES-GCM values in private preferences, keyed by an Android Keystore key. The key name is bound as AAD. */
 class SecretStore(private val context: Context) {
-    private val secrets get() = context.getSharedPreferences("sony_encrypted_secrets", Context.MODE_PRIVATE)
+    private val secrets get() = context.getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE)
 
     private fun secretKey(): SecretKey {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -41,5 +41,10 @@ class SecretStore(private val context: Context) {
 
     fun delete(key: String) { check(secrets.edit().remove(key).commit()) }
 
-    private companion object { const val KEY_ALIAS = "dapple.sony.secrets.v1" }
+    private companion object {
+        // Storage names of the first release, which only held the Sony credentials. They are kept byte for byte so that
+        // credentials already stored on a phone keep working; the strings name the storage, not a brand-specific code path.
+        const val PREFS_FILE = "sony_encrypted_secrets"
+        const val KEY_ALIAS = "dapple.sony.secrets.v1"
+    }
 }

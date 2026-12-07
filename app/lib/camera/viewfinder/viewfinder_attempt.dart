@@ -19,7 +19,7 @@ class ViewfinderAttempt {
   StreamSubscription<void>? networkLost;
   LiveFrame? pending;
   bool decoding = false, ready = false, closing = false, focusHeld = false;
-  int _queued = 0;
+  int _queued = 0, badFrames = 0;
   Future<void> _tail = Future<void>.value();
 
   bool get busy => _queued > 0;

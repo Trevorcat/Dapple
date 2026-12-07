@@ -1,5 +1,7 @@
+import 'package:dapple/camera/core/camera_link.dart';
 import 'package:dapple/camera/core/camera_settings.dart';
 import 'package:dapple/camera/core/capabilities.dart';
+import 'package:dapple/camera/viewfinder/touch_map.dart';
 import 'package:dapple/camera/viewfinder/viewfinder_state.dart';
 import 'package:dapple/screens/camera/camera_viewfinder_page.dart';
 import 'package:dapple/theme/tokens.dart';
@@ -15,10 +17,11 @@ const inner904 = Size(904, 832), land805 = Size(805, 351);
 
 /// Sends one picture and lets the engine decode it (real time) while the
 /// widget clock is pumped.
-Future<void> feed(WidgetTester t, Rig rig) async {
-  final frame = (await t.runAsync(() => fakeFrame()))!;
-  rig.link.source.add(frame);
-  for (var i = 0; i < 100 && rig.controller.value.phase != ViewfinderPhase.streaming; i++) {
+Future<void> feed(WidgetTester t, Rig rig, {LiveFrame? frame}) async {
+  final f = frame ?? (await t.runAsync(() => fakeFrame()))!;
+  final before = rig.controller.value.frame;
+  rig.link.source.add(f);
+  for (var i = 0; i < 100 && (rig.controller.value.phase != ViewfinderPhase.streaming || identical(rig.controller.value.frame, before)); i++) {
     await t.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
     await t.pump();
   }
@@ -87,6 +90,10 @@ void main() {
           expect(r.left >= 0 && r.right <= size.width, isTrue, reason: '$k off screen');
         }
         expect(rect(t, find.byKey(const ValueKey('shutter'))).width, 72);
+        if (size == land805) {
+          expect(image.width, greaterThanOrEqualTo(520), reason: 'the picture takes the width of the screen');
+          expect(image.height, greaterThanOrEqualTo(300));
+        }
         if (scale == 1.0) await camShot(t, 'vf_streaming_$name');
         await t.pumpWidget(const SizedBox());
       });
@@ -129,6 +136,9 @@ void main() {
     await t.pump(const Duration(milliseconds: 50));
     expect(rig.link.log, ['half']);
     expect(rig.controller.value.halfPressed, isTrue);
+    // The camera locks focus and the frame arrives green.
+    await feed(t, rig, frame: (await t.runAsync(() => rig.link.lockedFrame()))!);
+    expect(rig.controller.value.hasFocusLock, isTrue);
     await camShot(t, 'vf_halfpress_phone412');
     await g.up();
     await t.pump(const Duration(milliseconds: 500));
@@ -215,6 +225,63 @@ void main() {
     await t.pump(const Duration(milliseconds: 100));
     expect(find.text('等待取景画面'), findsOneWidget);
     expect(find.byKey(const ValueKey('viewfinder-retry')), findsNothing);
+  });
+
+
+  testWidgets('touch focus draws the camera frame at the tapped point (golden)', (t) async {
+    final rig = await open(t, phone412);
+    final image = rect(t, find.byKey(const ValueKey('viewfinder-image')));
+    final pic = containRect(image.size, const Size(600, 400)).shift(image.topLeft);
+    final at = pic.topLeft + Offset(pic.width * .62, pic.height * .4);
+    await t.tapAt(at);
+    await t.pump(const Duration(milliseconds: 50));
+    expect(rig.link.log.single, startsWith('touch 0.62,0.40'));
+    await feed(t, rig, frame: (await t.runAsync(() => rig.link.lockedFrame(at: const Offset(.62, .4))))!);
+    await camShot(t, 'vf_touch_phone412');
+  });
+
+  testWidgets('with no received photo the slot leads to the library and says so', (t) async {
+    await open(t, phone412);
+    expect(find.byKey(const ValueKey('recent-library')), findsOneWidget);
+    expect(find.text('照片'), findsOneWidget);
+    expect(rect(t, find.byKey(const ValueKey('recent-library'))).height, greaterThanOrEqualTo(48));
+  });
+
+  testWidgets('short landscape: the value strip is a vertical ruler beside the parameters, the picture stays wide', (t) async {
+    final rig = await open(t, land805);
+    await t.tap(find.byKey(const ValueKey('dock-iso')));
+    await t.pump(const Duration(milliseconds: 250));
+    final strip = rect(t, find.byKey(const ValueKey('strip-iso')));
+    final image = rect(t, find.byKey(const ValueKey('viewfinder-image')));
+    expect(strip.height, greaterThan(strip.width));
+    expect(strip.overlaps(image), isFalse);
+    expect(image.width, greaterThanOrEqualTo(480));
+    expect(t.takeException(), isNull);
+    await t.drag(find.byKey(const ValueKey('strip-iso')), const Offset(0, -48));
+    await t.pump(const Duration(milliseconds: 600));
+    await t.pump(const Duration(milliseconds: 600));
+    expect(rig.link.log.where((l) => l.startsWith('set iso')), ['set iso 4']);
+    await camShot(t, 'vf_strip_iso_land805');
+  });
+
+  testWidgets('a cancelled pointer on the shutter releases focus once', (t) async {
+    final rig = await open(t, phone412);
+    final g = await t.startGesture(t.getCenter(find.byKey(const ValueKey('shutter'))));
+    await t.pump(const Duration(milliseconds: 50));
+    await g.cancel();
+    await t.pump(const Duration(milliseconds: 100));
+    expect(rig.link.log.where((l) => l != 'refresh'), ['half', 'cancel']);
+  });
+
+  testWidgets('leaving the page with the shutter held releases the half press', (t) async {
+    final rig = await open(t, phone412);
+    final g = await t.startGesture(t.getCenter(find.byKey(const ValueKey('shutter'))));
+    await t.pump(const Duration(milliseconds: 50));
+    await t.pumpWidget(const SizedBox());
+    await t.pump(const Duration(milliseconds: 200));
+    expect(rig.link.log.where((l) => l != 'refresh'), ['half', 'cancel']);
+    expect(rig.link.closed, isTrue);
+    await g.up();
   });
 }
 

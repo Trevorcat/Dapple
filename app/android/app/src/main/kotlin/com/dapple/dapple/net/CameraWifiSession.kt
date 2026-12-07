@@ -1,41 +1,41 @@
 package com.dapple.dapple
 
-internal data class SonyWifiTarget(val ssid: String, val password: String, val bssid: String?) {
-    override fun toString() = "SonyWifiTarget(redacted)"
+internal data class CameraWifiTarget(val ssid: String, val password: String, val bssid: String?) {
+    override fun toString() = "CameraWifiTarget(redacted)"
 }
-internal data class SonyWifiInfo(val ip: String, val iface: String, val cameraHost: String?)
-internal data class SonyWifiOutcome(val leaseId: String? = null, val info: SonyWifiInfo? = null, val error: String? = null)
-internal interface SonyWifiCallbacks<N> {
+internal data class CameraWifiInfo(val ip: String, val iface: String, val cameraHost: String?)
+internal data class CameraWifiOutcome(val leaseId: String? = null, val info: CameraWifiInfo? = null, val error: String? = null)
+internal interface CameraWifiCallbacks<N> {
     fun available(network: N)
-    fun properties(network: N, info: SonyWifiInfo)
+    fun properties(network: N, info: CameraWifiInfo)
     fun lost(network: N)
     fun unavailable()
 }
-internal interface SonyWifiBackend<N> {
+internal interface CameraWifiBackend<N> {
     fun currentBinding(): N?
     fun bind(network: N?): Boolean
-    fun request(target: SonyWifiTarget, callbacks: SonyWifiCallbacks<N>): () -> Unit
+    fun request(target: CameraWifiTarget, callbacks: CameraWifiCallbacks<N>): () -> Unit
 }
 
 /** One owned network lease. All calls/callbacks are serialized on the main thread. */
-internal class SonyCameraWifiSession<N>(
-    private val backend: SonyWifiBackend<N>,
+internal class CameraWifiSession<N>(
+    private val backend: CameraWifiBackend<N>,
     private val onLost: (leaseId: String, reason: String) -> Unit,
 ) {
     private var generation = 0
     private var lease: String? = null
-    private var target: SonyWifiTarget? = null
+    private var target: CameraWifiTarget? = null
     private var originalBinding: N? = null
     private var ownedNetwork: N? = null
-    private var info: SonyWifiInfo? = null
-    private var pending: ((SonyWifiOutcome) -> Unit)? = null
+    private var info: CameraWifiInfo? = null
+    private var pending: ((CameraWifiOutcome) -> Unit)? = null
     private var cancelRequest: (() -> Unit)? = null
     val active get() = lease != null
 
-    fun join(id: String, requested: SonyWifiTarget, result: (SonyWifiOutcome) -> Unit) {
+    fun join(id: String, requested: CameraWifiTarget, result: (CameraWifiOutcome) -> Unit) {
         if (active) {
-            result(if (target == requested && info != null) SonyWifiOutcome(lease, info)
-                else SonyWifiOutcome(error = "busy"))
+            result(if (target == requested && info != null) CameraWifiOutcome(lease, info)
+                else CameraWifiOutcome(error = "busy"))
             return
         }
         val currentGeneration = ++generation
@@ -43,7 +43,7 @@ internal class SonyCameraWifiSession<N>(
         try { originalBinding = backend.currentBinding() }
         catch (_: SecurityException) { end("permission"); return }
         catch (_: Exception) { end("request_failed"); return }
-        val callbacks = object : SonyWifiCallbacks<N> {
+        val callbacks = object : CameraWifiCallbacks<N> {
             private fun current() = generation == currentGeneration && lease == id
             override fun available(network: N) {
                 if (!current()) return
@@ -51,7 +51,7 @@ internal class SonyCameraWifiSession<N>(
                 try { if (!backend.bind(network)) end("routing") }
                 catch (_: Exception) { end("routing") }
             }
-            override fun properties(network: N, value: SonyWifiInfo) {
+            override fun properties(network: N, value: CameraWifiInfo) {
                 if (!current() || network != ownedNetwork) return
                 val previous = info
                 if (previous != null && (previous.ip != value.ip || previous.iface != value.iface)) {
@@ -61,7 +61,7 @@ internal class SonyCameraWifiSession<N>(
                 }
                 info = value
                 val callback = pending; pending = null
-                callback?.invoke(SonyWifiOutcome(id, value))
+                callback?.invoke(CameraWifiOutcome(id, value))
             }
             override fun lost(network: N) {
                 if (!current() || network != ownedNetwork) return
@@ -93,6 +93,6 @@ internal class SonyCameraWifiSession<N>(
                 if (!backend.bind(original)) backend.bind(null)
             }
         } catch (_: Exception) { /* Network disappeared; request is still released. */ }
-        callback?.invoke(SonyWifiOutcome(error = error))
+        callback?.invoke(CameraWifiOutcome(error = error))
     }
 }

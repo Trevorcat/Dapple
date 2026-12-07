@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:typed_data';
+
 import 'package:dapple/camera/core/camera_link.dart';
 import 'package:dapple/camera/core/camera_settings.dart';
 import 'package:dapple/camera/viewfinder/viewfinder_state.dart';
@@ -115,10 +118,11 @@ void main() {
     rig.controller.shutterUp();
     await rig.until(() => rig.controller.value.message != null);
     expect(rig.controller.value.shots, 0);
+    // A half press the camera did not take stays silent and lets go.
     rig.link.commandsFail = true;
     rig.controller.shutterDown();
-    await rig.until(() => rig.controller.value.message == '相机没有响应');
-    expect(rig.controller.value.halfPressed, isFalse);
+    await rig.until(() => !rig.controller.value.halfPressed);
+    expect(rig.controller.value.message, isNull);
   });
 
   test('touch focus passes the image point; tap again moves it; cancel clears it', () async {
@@ -184,5 +188,117 @@ void main() {
     expect(rig.link.closed, isTrue);
     expect(rig.networkCloses, 1);
     expect(rig.controller.value.phase, ViewfinderPhase.idle);
+  });
+
+  group('robustness', () {
+    test('a press while the camera is busy is queued: the release goes out after the pending press', () async {
+      await streaming();
+      rig.link.halfGate = Completer<void>();
+      rig.controller.shutterDown();
+      await rig.until(() => rig.link.log.contains('half'));
+      rig.controller.shutterCancel();
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(rig.link.log, ['half'], reason: 'the release waits for the pending press');
+      rig.link.halfGate!.complete();
+      await rig.until(() => rig.link.log.contains('cancel'));
+      expect(rig.link.log, ['half', 'cancel']);
+    });
+
+    test('pointer cancellation releases focus exactly once', () async {
+      await streaming();
+      rig.controller.shutterDown();
+      rig.controller.shutterCancel();
+      rig.controller.shutterCancel();
+      rig.controller.shutterUp();
+      await rig.until(() => rig.link.log.contains('cancel'));
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(rig.link.log, ['half', 'cancel']);
+    });
+
+    test('stopping during a shot waits for the S2 release before the link closes', () async {
+      await streaming();
+      rig.link.shootGate = Completer<void>();
+      rig.controller.shutterDown();
+      rig.controller.shutterUp();
+      await rig.until(() => rig.link.log.contains('shoot'));
+      final stopped = rig.controller.stop();
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(rig.link.closed, isFalse);
+      rig.link.shootGate!.complete();
+      await stopped;
+      expect(rig.link.closed, isTrue);
+      expect(rig.link.log.first, 'half');
+    });
+
+    test('an explicit rejection and a timeout are reported differently', () async {
+      await streaming();
+      rig.link.outcome = ShotOutcome.refused;
+      rig.controller.shutterDown();
+      rig.controller.shutterUp();
+      await rig.until(() => rig.controller.value.message != null);
+      final refused = rig.controller.value.message;
+      rig.link.outcome = ShotOutcome.unknown;
+      rig.controller.shutterDown();
+      rig.controller.shutterUp();
+      await rig.until(() => rig.controller.value.message?.contains('不要直接重拍') == true);
+      expect(rig.controller.value.message, contains('不要直接重拍'));
+      expect(refused, isNot(contains('不要直接重拍')));
+    });
+
+    test('focus failures stay silent; a shutter failure reports once and does not retry', () async {
+      await streaming();
+      rig.link.commandsFail = true;
+      rig.controller.shutterDown();
+      await rig.until(() => !rig.controller.value.halfPressed);
+      await rig.controller.touchFocus(const Offset(.5, .5));
+      expect(rig.controller.value.message, isNull);
+      expect(rig.controller.value.touchPoint, isNull);
+      rig.link.commandsFail = false;
+      rig.link.outcome = ShotOutcome.refused;
+      rig.controller.shutterDown();
+      rig.controller.shutterUp();
+      await rig.until(() => rig.controller.value.message != null);
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      expect(rig.link.log.where((l) => l == 'shoot').length, 1);
+    });
+
+    test('bytes that are not a picture never count as a decoded frame', () async {
+      await rig.controller.start();
+      for (var i = 0; i < 3; i++) {
+        rig.link.source.add(LiveFrame(Uint8List.fromList([1, 2, 3, i]), const []));
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+      }
+      expect(rig.controller.value.phase, ViewfinderPhase.waitingForFrame);
+      expect(rig.controller.value.frame, isNull);
+      // A real picture afterwards still works.
+      rig.link.source.add(await fakeFrame());
+      await rig.until(() => rig.controller.value.phase == ViewfinderPhase.streaming);
+      // A stream of garbage eventually fails instead of waiting forever.
+      final r2 = Rig();
+      await r2.controller.start();
+      for (var i = 0; i < 5; i++) {
+        r2.link.source.add(LiveFrame(Uint8List.fromList([9, i]), const []));
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+      }
+      expect(r2.controller.value.phase, ViewfinderPhase.failed);
+      r2.controller.dispose();
+    });
+
+    test('a slow connection that finishes after stop and a new start cannot touch the newer attempt', () async {
+      final gate = Completer<void>();
+      rig.networkGate = gate;
+      final first = rig.controller.start();
+      await rig.until(() => rig.networkOpens == 1);
+      await rig.controller.stop();
+      await rig.controller.start();
+      await rig.until(() => rig.links.length == 1 && rig.links.first.opened);
+      gate.complete();
+      await first;
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(rig.links.length, 1, reason: 'the stale attempt opened no link');
+      expect(rig.links.first.closed, isFalse);
+      expect(rig.controller.value.phase, ViewfinderPhase.waitingForFrame);
+      expect(rig.networkCloses, 1, reason: 'the stale attempt released its own network');
+    });
   });
 }

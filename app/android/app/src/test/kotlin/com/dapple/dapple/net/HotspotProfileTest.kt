@@ -3,10 +3,10 @@ package com.dapple.dapple
 import org.junit.Assert.*
 import org.junit.Test
 
-class SonyHotspotProfileTest {
+class HotspotProfileTest {
     @Test fun rejectedFixedConfigurationIsRememberedAcrossRestartsForTheSamePlatformBuild() {
         var saved: String? = null
-        fun cache(build: String) = SonyHotspotCapabilityCache(build, read = { saved }, write = { saved = it })
+        fun cache(build: String) = HotspotCapabilityCache(build, read = { saved }, write = { saved = it })
         assertFalse(cache("rom-build-1").isRejected())
         cache("rom-build-1").markRejected()
         assertTrue(cache("rom-build-1").isRejected())
@@ -14,9 +14,9 @@ class SonyHotspotProfileTest {
     }
 
     @Test fun legacyCameraAccessPointIsMigratedAndReusedAcrossStoreInstances() {
-        var saved: SonyHotspotCredentials? = null
-        val legacy = SonyHotspotCredentials("Existing-Dapple-AP", "old-password")
-        fun store() = SonyHotspotProfileStore(
+        var saved: HotspotCredentials? = null
+        val legacy = HotspotCredentials("Existing-Dapple-AP", "old-password")
+        fun store() = HotspotProfileStore(
             read = { saved }, write = { saved = it }, legacy = { legacy },
             generate = { error("Must not create a new camera AP") },
         )
@@ -26,11 +26,11 @@ class SonyHotspotProfileTest {
     }
 
     @Test fun newInstallationGeneratesAndPersistsExactlyOneIdentity() {
-        var saved: SonyHotspotCredentials? = null
+        var saved: HotspotCredentials? = null
         var generated = 0
-        val store = SonyHotspotProfileStore(
+        val store = HotspotProfileStore(
             read = { saved }, write = { saved = it }, legacy = { null },
-            generate = { generated++; SonyHotspotCredentials("Dapple-private", "private-password") },
+            generate = { generated++; HotspotCredentials("Dapple-private", "private-password") },
         )
         val first = store.loadOrCreate()
         assertSame(first, store.loadOrCreate())
@@ -41,8 +41,8 @@ class SonyHotspotProfileTest {
 
     @Test fun invalidStoredIdentityNeverSilentlyRotatesToANewAccessPoint() {
         var generated = false
-        val store = SonyHotspotProfileStore(
-            read = { SonyHotspotCredentials("Dapple-existing", "short") },
+        val store = HotspotProfileStore(
+            read = { HotspotCredentials("Dapple-existing", "short") },
             write = { error("Must not overwrite existing identity") }, legacy = { null },
             generate = { generated = true; error("Must not rotate") },
         )
@@ -51,19 +51,19 @@ class SonyHotspotProfileTest {
     }
 
     @Test fun persistenceFailurePreventsReturningUnstableCredentials() {
-        val store = SonyHotspotProfileStore(
+        val store = HotspotProfileStore(
             read = { null }, write = { throw IllegalStateException("Secure storage unavailable") },
-            legacy = { null }, generate = { SonyHotspotCredentials("Dapple-new", "new-password") },
+            legacy = { null }, generate = { HotspotCredentials("Dapple-new", "new-password") },
         )
         assertThrows(IllegalStateException::class.java) { store.loadOrCreate() }
     }
 
     @Test fun credentialValidationAndReservationComparisonRequireExactIdentity() {
-        val expected = SonyHotspotCredentials("Dapple-stable", "password123")
+        val expected = HotspotCredentials("Dapple-stable", "password123")
         assertTrue(expected.matches("Dapple-stable", "password123"))
         assertFalse(expected.matches("Dapple-other", "password123"))
         assertFalse(expected.matches("Dapple-stable", "password124"))
-        assertThrows(IllegalArgumentException::class.java) { SonyHotspotCredentials("界".repeat(11), "password123").validated() }
-        assertThrows(IllegalArgumentException::class.java) { SonyHotspotCredentials("Dapple", "密碼123456789").validated() }
+        assertThrows(IllegalArgumentException::class.java) { HotspotCredentials("界".repeat(11), "password123").validated() }
+        assertThrows(IllegalArgumentException::class.java) { HotspotCredentials("Dapple", "密碼123456789").validated() }
     }
 }

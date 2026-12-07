@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../camera/core/camera_settings.dart';
+import '../../camera/core/copy.dart';
 import '../../camera/core/capabilities.dart';
 import '../../camera/viewfinder/viewfinder_controller.dart';
 import '../../camera/viewfinder/viewfinder_state.dart';
@@ -91,7 +92,7 @@ class _CameraViewfinderPageState extends State<CameraViewfinderPage> {
     ];
   }
 
-  Widget _strip(ViewfinderState s) {
+  Widget _strip(ViewfinderState s, {bool vertical = false}) {
     final key = _selected;
     final setting = key == null ? null : s.settings.byKey(key);
     if (setting == null) return const SizedBox.shrink();
@@ -99,14 +100,15 @@ class _CameraViewfinderPageState extends State<CameraViewfinderPage> {
         .where((e) => e.setting.key == key)
         .firstOrNull;
     if (entry == null || !entry.settable) {
-      return Padding(
-        padding: const EdgeInsets.fromLTRB(Sp.m, 0, Sp.m, Sp.s),
-        child: StripHint('${setting.label} · ${setting.reason ?? '现在不能更改'}'),
-      );
+      final hint = spaced('${setting.label} · ${setting.reason ?? '现在不能更改'}');
+      return vertical
+          ? SizedBox(width: 88, child: Center(child: Text(hint, textAlign: TextAlign.center, style: T.cap(context.c.text2))))
+          : Padding(padding: const EdgeInsets.fromLTRB(Sp.m, 0, Sp.m, Sp.s), child: StripHint(hint));
     }
     return Padding(
-      padding: const EdgeInsets.fromLTRB(Sp.m, 0, Sp.m, Sp.s),
+      padding: vertical ? const EdgeInsets.symmetric(vertical: Sp.s) : const EdgeInsets.fromLTRB(Sp.m, 0, Sp.m, Sp.s),
       child: ValueStrip(
+        vertical: vertical,
         setting: setting,
         pending: entry.pending,
         onPick: (raw) => ctl.setSetting(setting.key, raw),
@@ -133,7 +135,7 @@ class _CameraViewfinderPageState extends State<CameraViewfinderPage> {
           : ctl.shoot,
       onCancel: ctl.shutterCancel,
     );
-    final thumb = RecentThumb(app: widget.app, onOpen: _openRecent);
+    final thumb = RecentThumb(app: widget.app, onOpen: _openRecent, onLibrary: _close);
     return column
         ? Column(mainAxisSize: MainAxisSize.min, children: [shutter, const SizedBox(height: Sp.l), thumb])
         : Row(
@@ -181,7 +183,7 @@ class _CameraViewfinderPageState extends State<CameraViewfinderPage> {
                       ],
                       Flexible(
                         child: Text(
-                          text,
+                          spaced(text),
                           key: const ValueKey('vf-status'),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
@@ -237,6 +239,7 @@ class _CameraViewfinderPageState extends State<CameraViewfinderPage> {
     Widget divider() => Container(height: 1, margin: const EdgeInsets.symmetric(vertical: Sp.xs), color: c.sep);
     return Container(
       width: 224,
+      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height - 24),
       padding: const EdgeInsets.symmetric(vertical: Sp.s),
       decoration: BoxDecoration(
         color: c.surface,
@@ -279,6 +282,80 @@ class _CameraViewfinderPageState extends State<CameraViewfinderPage> {
     );
   }
 
+  List<Widget> _menuLayer(ViewfinderState s, {bool short = false}) => [
+    if (_menu) ...[
+      Positioned.fill(
+        child: GestureDetector(
+          key: const ValueKey('menu-scrim'),
+          behavior: HitTestBehavior.opaque,
+          onTap: () => setState(() => _menu = false),
+        ),
+      ),
+      Positioned(
+        top: short ? Sp.s : 56,
+        left: short ? 64 : null,
+        right: short ? null : Sp.m,
+        child: _menuPanel(s),
+      ),
+    ],
+  ];
+
+  Widget _shortBody(BuildContext context, ViewfinderState s, Widget canvas, List<DockEntry> dockEntries) {
+    final c = context.c;
+    final rec = s.recordElapsed ?? (s.settings.recording ? Duration.zero : null);
+    final rail = SizedBox(
+      width: 56,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(Sp.s, Sp.s, 0, Sp.s),
+        child: Column(
+          children: [
+            GlassCapsule(radius: 24, child: DIconButton(DI.back, label: '返回', key: const ValueKey('vf-back'), onPressed: _close)),
+            const SizedBox(height: Sp.s),
+            if (rec != null) ...[
+              const Dot(Fx.disconnected, size: 8),
+              const SizedBox(height: Sp.xs),
+              Text(_clock(rec), style: T.cap(Colors.white, tabular: true)),
+            ] else if (s.phase == ViewfinderPhase.reconnecting)
+              const Dot(Fx.amber, size: 8),
+            const Spacer(),
+            GlassCapsule(
+              radius: 24,
+              child: DIconButton(DI.more, label: '更多', key: const ValueKey('vf-more'), pressed: _menu, onPressed: () => setState(() => _menu = !_menu)),
+            ),
+          ],
+        ),
+      ),
+    );
+    final params = dockEntries.isEmpty
+        ? const SizedBox.shrink()
+        : SingleChildScrollView(
+            child: ParamDock(entries: dockEntries, selected: _selected, onTap: _toggle, vertical: true, compact: true),
+          );
+    final shutter = SizedBox(
+      width: 96,
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          _shutterRow(s, column: true),
+          if (s.message != null)
+            Padding(
+              padding: const EdgeInsets.only(top: Sp.s),
+              child: Text(spaced(s.message!), key: const ValueKey('vf-status'), maxLines: 4, overflow: TextOverflow.ellipsis, textAlign: TextAlign.center, style: T.cap(c.warn)),
+            ),
+        ],
+      ),
+    );
+    return Row(
+      children: [
+        rail,
+        Expanded(child: canvas),
+        _strip(s, vertical: true),
+        Padding(padding: const EdgeInsets.symmetric(vertical: Sp.s), child: params),
+        shutter,
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final dark = buildTheme(Brightness.dark);
@@ -301,8 +378,7 @@ class _CameraViewfinderPageState extends State<CameraViewfinderPage> {
     final size = mq.size;
     final side = size.width > size.height || size.width >= 600;
     final caps = widget.capabilities;
-    final canvas = Positioned.fill(
-      child: ViewfinderCanvas(
+    final canvas = ViewfinderCanvas(
         state: s,
         grid: _grid,
         brand: widget.brand,
@@ -310,7 +386,6 @@ class _CameraViewfinderPageState extends State<CameraViewfinderPage> {
         onTapImage: ctl.touchFocus,
         onCancelTouch: ctl.cancelTouch,
         onRetry: () => ctl.start(),
-      ),
     );
     final dockEntries = _entries(s);
     final main = Column(
@@ -319,7 +394,7 @@ class _CameraViewfinderPageState extends State<CameraViewfinderPage> {
           padding: const EdgeInsets.fromLTRB(Sp.m, Sp.s, Sp.m, Sp.s),
           child: _topBar(s),
         ),
-        Expanded(child: Stack(children: [canvas])),
+        Expanded(child: canvas),
       ],
     );
     final Widget content;
@@ -341,33 +416,23 @@ class _CameraViewfinderPageState extends State<CameraViewfinderPage> {
         ],
       );
     } else {
-      // A short landscape screen cannot hold a vertical dock: the dock goes
-      // under the picture and only the shutter and thumbnail take the column.
-      final short = size.height < 440;
+      // A short landscape screen: the top bar is a rail on the left edge, the picture takes the full height, the
+      // parameters are a column and the shutter a column on the right (like the editor's landscape).
+      if (size.height < 440) return SafeArea(child: Stack(children: [_shortBody(context, s, canvas, dockEntries), ..._menuLayer(s, short: true)]));
       final dock = dockEntries.isEmpty
           ? const SizedBox.shrink()
-          : ParamDock(entries: dockEntries, selected: _selected, onTap: _toggle, vertical: !short);
-      final panel = short
-          ? _shutterRow(s, column: true)
-          : Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [dock, const SizedBox(height: Sp.xl), _shutterRow(s, column: true)],
-            );
+          : ParamDock(entries: dockEntries, selected: _selected, onTap: _toggle, vertical: true);
       content = Row(
         children: [
-          Expanded(
-            child: Column(
-              children: [
-                Expanded(child: main),
-                _strip(s),
-                if (short)
-                  Padding(padding: const EdgeInsets.fromLTRB(Sp.m, 0, Sp.m, Sp.s), child: dock),
-              ],
-            ),
-          ),
+          Expanded(child: Column(children: [Expanded(child: main), _strip(s)])),
           Padding(
             padding: const EdgeInsets.fromLTRB(Sp.s, Sp.s, Sp.m, Sp.m),
-            child: Center(child: panel),
+            child: Center(
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [dock, const SizedBox(height: Sp.xl), _shutterRow(s, column: true)],
+              ),
+            ),
           ),
         ],
       );
@@ -376,16 +441,7 @@ class _CameraViewfinderPageState extends State<CameraViewfinderPage> {
       child: Stack(
         children: [
           content,
-          if (_menu) ...[
-            Positioned.fill(
-              child: GestureDetector(
-                key: const ValueKey('menu-scrim'),
-                behavior: HitTestBehavior.opaque,
-                onTap: () => setState(() => _menu = false),
-              ),
-            ),
-            Positioned(top: 56, right: Sp.m, child: _menuPanel(s)),
-          ],
+          ..._menuLayer(s),
         ],
       ),
     );

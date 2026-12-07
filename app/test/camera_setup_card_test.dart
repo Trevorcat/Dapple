@@ -72,7 +72,23 @@ void main() {
           data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(scale)),
           child: child!,
         ),
-        home: Scaffold(body: CameraSetupPage(session: session, onViewfinder: () {})),
+        home: Scaffold(
+          backgroundColor: Colors.black54,
+          body: Align(
+            alignment: Alignment.bottomCenter,
+            // The page lives in a modal sheet in the app (showDragHandle, rounded top): frame it the same way.
+            child: ClipRRect(
+              borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
+              child: ColoredBox(
+                color: dark ? const Color(0xFF1E1E1E) : Colors.white,
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  const SizedBox(height: 22),
+                  CameraSetupPage(session: session, onViewfinder: () {}),
+                ]),
+              ),
+            ),
+          ),
+        ),
       ),
     ));
     await t.pump();
@@ -86,7 +102,7 @@ void main() {
     await pumpSheet(t);
     expect(find.byKey(const ValueKey('camera-steps')), findsOneWidget);
     expect(find.text('找到相机'), findsOneWidget);
-    expect(find.text('打开Fakeflex的蓝牙配对，再查找'), findsOneWidget);
+    expect(find.text('在相机上打开蓝牙配对，然后点查找'), findsOneWidget);
     await camShot(t, 'setup_1_phone412');
     await t.tap(find.byKey(const ValueKey('camera-scan')));
     await t.pump(const Duration(milliseconds: 100));
@@ -102,7 +118,7 @@ void main() {
     await t.pump(const Duration(milliseconds: 100));
     await t.tap(find.byKey(const ValueKey('camera-device-fake-1')));
     await t.pump(const Duration(milliseconds: 100));
-    expect(find.text('在Fakeflex上确认配对'), findsOneWidget);
+    expect(find.text('在 Fakeflex 上确认配对'), findsOneWidget);
     await camShot(t, 'setup_2_phone412');
     driver.pairGate!.complete();
     await t.pump(const Duration(milliseconds: 200));

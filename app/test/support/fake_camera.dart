@@ -62,9 +62,16 @@ class FakeLink implements CameraLink {
   final source = StreamController<LiveFrame>.broadcast();
   final log = <String>[];
   CameraSettings _settings;
+  /// Hold a command until the test completes the gate (a slow camera).
+  Completer<void>? halfGate, shootGate;
   Object? writeError;
   bool commandsFail = false, closed = false, opened = false;
   ShotOutcome outcome = ShotOutcome.fired;
+
+  /// The frame a half press produces: the camera locks focus at the centre.
+  Future<LiveFrame> lockedFrame({Offset at = const Offset(.5, .5)}) => fakeFrame(
+    focus: [FocusFrame(Rect.fromCenter(center: at, width: .12, height: .16), locked: true)],
+  );
 
   /// What the camera reports after a write: null keeps the old value.
   CameraSettings Function(SettingKey key, int raw)? onWrite;
@@ -92,12 +99,14 @@ class FakeLink implements CameraLink {
   @override
   Future<bool> halfPress() async {
     log.add('half');
+    await halfGate?.future;
     return !commandsFail;
   }
 
   @override
   Future<ShotOutcome> release({required bool fire, bool waitForFocus = true}) async {
     log.add(fire ? 'shoot${waitForFocus ? '' : ' mf'}' : 'cancel');
+    if (fire) await shootGate?.future;
     return fire ? outcome : ShotOutcome.unknown;
   }
 
@@ -222,6 +231,9 @@ class Rig {
   final links = <FakeLink>[];
   int networkOpens = 0, networkCloses = 0;
   Object? networkError;
+
+  /// Holds the next network preparation (a slow connection).
+  Completer<void>? networkGate;
   final lost = StreamController<void>.broadcast();
 
   FakeLink get link => links.last;
@@ -230,6 +242,9 @@ class Rig {
     ViewfinderDeps(
       openNetwork: (direct, cancelled) async {
         networkOpens++;
+        final gate = networkGate;
+        networkGate = null;
+        if (gate != null) await gate.future;
         if (networkError != null) throw networkError!;
         return ViewfinderNetwork(
           sourceAddress: '192.168.1.2',
