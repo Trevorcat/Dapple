@@ -133,7 +133,7 @@ bool CpuFrame::canFuseHead() const { return !impl_->exact; }
 bool CpuFrame::hdrActive() const { return impl_->b.hdr.active(); }
 void CpuFrame::hdrBlock(float* px, int n, int x0, int y) const {
   if (!impl_->b.hdr.active()) return;
-  for (int i = 0; i < n; ++i) impl_->hdrPixel(x0 + i, y, px + 3 * i);
+  impl_->hdrRow(x0, n, y, px);
 }
 
 void CpuFrame::headGainTone(float* px, int n, int x0, int y) const {
@@ -143,15 +143,30 @@ void CpuFrame::headGainTone(float* px, int n, int x0, int y) const {
   const float gain[3] = {m.b.gain[0], m.b.gain[1], m.b.gain[2]};
   const float* srcRow = m.b.geo.useGeo ? nullptr : (m.win ? m.win->row(y - m.winY) + 3 * std::ptrdiff_t(x0 - m.winX) : m.in.row(y) + 3 * std::size_t(x0));
   const bool hdrOn = m.b.hdr.active();
+  if (hdrOn) {  // the HDR gain runs on the whole block (hdr::applyRow), gained input first
+    for (int i = 0; i < n; ++i) {
+      float v[3];
+      if (srcRow) {
+        v[0] = srcRow[3 * i], v[1] = srcRow[3 * i + 1], v[2] = srcRow[3 * i + 2];
+      } else {
+        m.fetchPixel(x0 + i, y, v);
+      }
+      for (int c = 0; c < 3; ++c) px[3 * i + c] = std::max(0.f, v[c] * gain[c]);
+    }
+    m.hdrRow(x0, n, y, px);
+  }
   for (int i = 0; i < n; ++i) {
     float v[3];
-    if (srcRow) {
-      v[0] = srcRow[3 * i], v[1] = srcRow[3 * i + 1], v[2] = srcRow[3 * i + 2];
+    if (hdrOn) {
+      v[0] = px[3 * i], v[1] = px[3 * i + 1], v[2] = px[3 * i + 2];
     } else {
-      m.fetchPixel(x0 + i, y, v);
+      if (srcRow) {
+        v[0] = srcRow[3 * i], v[1] = srcRow[3 * i + 1], v[2] = srcRow[3 * i + 2];
+      } else {
+        m.fetchPixel(x0 + i, y, v);
+      }
+      for (int c = 0; c < 3; ++c) v[c] = std::max(0.f, v[c] * gain[c]);
     }
-    for (int c = 0; c < 3; ++c) v[c] = std::max(0.f, v[c] * gain[c]);
-    if (hdrOn) m.hdrPixel(x0 + i, y, v);
     float e3[3], tm[3];
     if (!sample(v, e3, tm)) {
       std::call_once(m.opOnce, [&] { m.overflowOp.emplace(makePointOp(m.r, m.source, m.lutp)); });

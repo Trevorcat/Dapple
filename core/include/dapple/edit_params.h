@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -123,10 +124,12 @@ struct EditParams {
   // without the simulator.
   std::string filmStock;       // stock id (FilmLibrary names, e.g. "kodak_portra_400"), "" = off
   std::string filmPaper;       // print paper id; "" = default for the stock; "none" = scan the film itself
+  std::string filmScanner;     // lab scanner rendering of a scanned (no print) colour negative: "frontier" | "noritsu" | "neutral"; "" = frontier
   float filmStrength = 100.f;  // 0..100, blend of the finished film render against the normal pipeline
   float filmExposure = 0.f;    // EV, -3..3, exposure at the camera on top of `exposure` (print not re-balanced)
   float filmWarmth = 0.f;      // -100..100, print filtration (yellow): positive = warmer print
   float filmTint = 0.f;        // -100..100, print filtration (magenta): positive = more magenta
+  float filmScanSat = 0.f;     // -1..1, the lab scanner's saturation setting of a scanned (no print) colour negative: chroma x 1.4^s in Oklab after the scan
   float filmGrain = 100.f;     // 0..200, grain amount (100 = the stock's reference grain, 0 = none, 200 = twice the amplitude)
   float filmHalation = 100.f;  // 0..200, halation amount (100 = reference; the scatter mix saturates at 100)
   // Internal, not serialised and not a slider: EV the film is exposed on top of `exposure + filmExposure` so that its
@@ -137,7 +140,7 @@ struct EditParams {
   float filmPrintEv = 0.f;
   // Automatic film exposure overrides (docs/engine/pipeline-architecture.md section 18), normalised -1..1, 0 = automatic:
   // filmShoot moves the film EV between the under / over edge of the stock's usable range, filmPrint the print / scan exposure
-  // between a dark and a light median, filmBlack the paper black (-1 matte, 0 a scanned negative black just above display black, +1 display black), filmLatitude the
+  // by +-1 stop of picture brightness (the median's display luminance times 2^filmPrint, +1 lighter, solved per stock and paper; kFilmPrintStops in film_match.h), filmBlack the paper black (-1 matte, 0 a scanned negative black just above display black, +1 display black), filmLatitude the
   // in-range fraction the stock is rescued to (0.55 .. 0.80 .. 0.98).
   float filmShoot = 0.f, filmPrint = 0.f, filmBlack = 0.f, filmLatitude = 0.f;
   // Film white balance (胶片白平衡), -1..1: -1 = the scene light fully neutralised (the scene white reaches the film as its own reference
@@ -151,6 +154,9 @@ struct EditParams {
   std::string filmSkinPhoto;
   // Internal, not serialised: CIE xy of the scene's as-shot illuminant (the C layer sets it from the RAW's white balance; 0 = unknown).
   float filmSceneX = 0.f, filmSceneY = 0.f;
+  // Internal, not serialised: v9, the median L* of the standard render of this edit (film_match.h filmHeadroom), 1 L* steps; the scene range fit in front of the film
+  // places its ramp with it (the match writes it with filmKeyEv / filmPrintEv; NaN = none).
+  float filmTargetL = std::numeric_limits<float>::quiet_NaN();
 
   // Internal, not serialised: the colour space the render is written in. 0 = sRGB (every preview and the default export), 1 = Display P3
   // (export only; set by the C layer from the export option "colorSpace"). Part of every colour cache key.

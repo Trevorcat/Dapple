@@ -16,6 +16,7 @@ import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 
 import '../../model/bases.dart';
+import '../../model/film_names.dart' show kDefaultScanner, kPaperNone, kScannerIds, scannerDisplayName;
 import '../../model/pad_model.dart';
 import '../../model/params.dart';
 import '../../theme/tokens.dart';
@@ -566,7 +567,9 @@ class HeaderReadout extends StatelessWidget {
             final tp = TextPainter(text: TextSpan(text: t, style: style), maxLines: 1, textDirection: TextDirection.ltr, textScaler: MediaQuery.textScalerOf(context))..layout();
             if (cut > 0 && tp.width > cons.maxWidth) t = t.substring(0, cut);
           }
-          return Text(t, key: const ValueKey('header-readout'), maxLines: 1, softWrap: false, overflow: TextOverflow.ellipsis, style: style);
+          final readout = Text(t, key: const ValueKey('header-readout'), maxLines: 1, softWrap: false, overflow: TextOverflow.ellipsis, style: style);
+          // even "强度 100%" alone can be wider than the slot on a 360 dp phone with a long stock name: it shrinks a little, never ellipsises
+          return cons.maxWidth.isFinite ? FittedBox(fit: BoxFit.scaleDown, alignment: Alignment.centerLeft, child: readout) : readout;
         }),
       );
 }
@@ -886,11 +889,21 @@ class PaperEditor extends StatelessWidget {
         if (stock == null) return const SizedBox.shrink();
         final def = cat.defaultPaperOf(stock);
         final cur = ctl.edit.filmPaper ?? def;
+        final scanner = ctl.edit.filmScanner ?? kDefaultScanner;
+        // the papers and the scanner row can be taller than a low pane: they scroll
         return Align(
           alignment: Alignment.topLeft,
-          child: Wrap(spacing: 6, runSpacing: 6, children: [
-            for (final id in cat.paperIds) PanelChip(key: ValueKey('paper-$id'), label: cat.paperName(id), selected: id == cur, onTap: () => ctl.selectPaper(id == def ? null : id)),
-          ]),
+          child: SingleChildScrollView(child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+            Wrap(spacing: 6, runSpacing: 6, children: [
+              for (final id in cat.paperIds) PanelChip(key: ValueKey('paper-$id'), label: cat.paperName(id), selected: id == cur, onTap: () => ctl.selectPaper(id == def ? null : id)),
+            ]),
+            if (cur == kPaperNone) ...[
+              const SizedBox(height: 8),
+              Wrap(spacing: 6, runSpacing: 6, children: [
+                for (final id in kScannerIds) PanelChip(key: ValueKey('scanner-$id'), label: scannerDisplayName(id), selected: id == scanner, onTap: () => ctl.selectScanner(id)),
+              ]),
+            ],
+          ])),
         );
       },
     );

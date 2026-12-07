@@ -1,5 +1,11 @@
 # Samsung Galaxy Note10+ (SM-N9760) device results, 2026-11-12
 
+## 2026-11-20 GPU film rounds 3-4 and the film-model commits (01c7a08 .. 0fa3c3f), native binaries
+
+Native binaries under `/data/local/tmp/dv20` (removed afterwards): HEAD 0fa3c3f, arm64-v8a, android-29, Release, `DAPPLE_GPU=ON DAPPLE_GLES=ON DAPPLE_AI=OFF`; serial RFCMA05Q5ZX, Adreno 640, Vulkan 1.1.128 (`backend: vulkan`). `dapple_gpu_tests`: PASSED (0 failures). `dapple_film_gpu_tests` default, `frames`, `tiles`, `bench`: all ok. Bench (final tier, GPU ms median of 14): 810x1080 app 106.9, 8.6 MP 536.5, 12 MP 772.5.
+
+`dapple_open_bench DSC00002.ARW export`, params `{"film":"kodak_portra_400","film_scan_sat":0.8,"film_print":0.5}`, 1 rep: GPU total 5546 ms, CPU 11203 ms. GPU vs CPU JPEG: mean 0.867, p99 5, max 33 codes (same as on the Redmi).
+
 ## 2026-11-16 (print-table easing): phone measurement not done
 
 The change (section 60b: the interactive coarse print table is eased, 26 of 71 steps on the exposure pad were table-generation-only) was verified on the desktop only (`engine.film_print_ease`). The Note10+ measurement was not run: a public sample pushed to a new directory does not appear in the app's photo grid without a media scan (the grid still listed 40 photos), and the other ways in (the system file picker, `cmd media`, `content query`) are outside the privacy rules of the task. The installed build is the previous one (15:10); the stock selected there was not checked either, so the N400C / N200B mix-up of the previous run is still open. Cleanup: the pushed file and directory removed (`ls` reports the directory absent), the debug property reset to empty, no screenshots kept.

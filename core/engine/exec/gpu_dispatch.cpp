@@ -162,6 +162,9 @@ int EngineSession::renderGpu(FrameJob& job, const ParamSet& ps, const BakedLut& 
   point::Blocks fp = draft.point;
   if (job.hostWorking) engine::point::hdrBind(job.point, *job.hostWorking, fp.hdr, &bake.tone);
   else if (job.point.hdrProxy) engine::point::hdrBind(job.point, *job.point.hdrProxy, fp.hdr, &bake.tone);
+  if (const SourceImage* fitSrc = job.hostWorking ? job.hostWorking : job.point.hdrProxy)  // v8: the film's scene range fit (film_src applies it), measured on the same source as the HDR field
+    engine::point::filmFitBind(job.point, job.point.p, *fitSrc, fp.filmFit);
+  if (fp.supported && fp.filmFit.active() && draft.blocks.local.active()) fp.supported = false, fp.why = "film range fit with local adjustments (local_film_in has no fit)";
   if (!fp.supported) {
     ++stats_.gpuUnsupported;
     totals().gpuFallbacks.fetch_add(1, std::memory_order_relaxed);

@@ -235,7 +235,7 @@ struct PointOp {
   bool scene = true;
   float wb[3]{1, 1, 1};
   float exposureGain = 1.f;
-  float contrast = 0.f, hi = 0.f, sh = 0.f, wh = 0.f, bl = 0.f, sat = 0.f, vib = 0.f;
+  float contrast = 0.f, contrastU = 0.f, hi = 0.f, sh = 0.f, wh = 0.f, bl = 0.f, sat = 0.f, vib = 0.f;
   std::array<HslAdjust, kHslBandCount> hslEff{};
   bool anyHsl = false;
   Grade gS, gM, gH, gG;
@@ -263,26 +263,45 @@ struct PointOp {
     float tm = 0.5f, ym = 0.5f;  // pivot: mid-grey
   } mod;
 
-  // The user's tone edits (contrast / highlights / shadows / whites / blacks) on the exposure value, without the standard toe and shoulder.
-  float userY(float Y) const {
-    float e = std::log2(std::max(Y, 1e-9f) / kMidGrey);
-    e += 0.45f * contrast * e / (1.f + (e / 4.f) * (e / 4.f));
-    if (hi != 0) e += hi * 1.2f * smoothstep(-0.5f, 2.5f, e);
-    if (sh != 0) e += sh * 1.3f * smoothstep(0.5f, -4.f, e);
-    if (wh != 0) e += wh * 0.7f * smoothstep(1.f, 3.f, e);
-    if (bl != 0) e += bl * 0.9f * smoothstep(-3.f, -6.5f, e);
-    return kMidGrey * std::exp2(e);
+  // The user's tone edits (contrast / highlights / shadows / whites / blacks) are built as a displacement `d` (stops) on top of the
+  // curve without them (`eb`, the camera baseline + standard toe), and the displacement is softened before it is added:
+  //  - contrast keeps its mid-grey pivot (the per-photo auto correction picks its contrast against that pivot);
+  //  - darkening fades towards black (soft toe: the mapping near black keeps the slope and the asymptote of the standard curve, where
+  //    the pad's corners used to stack contrast + shadows + blacks into a crush);
+  //  - brightening fades towards white (soft shoulder).
+  // Elsewhere the edit keeps its full strength: highlight recovery darkens bright tones and shadow lifting brightens dark ones, and the
+  // per-photo auto correction (which verifies its result and backs the exposure off when the highlights do not come back) relies on that.
+  // With no user edit the result is `eb` itself (bit-exact).
+  float softEdit(float eb, float d) const {
+    if (d == 0.f) return eb;
+    const float w = d < 0.f ? 0.3f + 0.7f * smoothstep(-6.2f, -3.8f, eb) : 0.3f + 0.7f * (1.f - smoothstep(2.5f, 4.5f, eb));
+    return eb + w * d;
   }
 
+  // Everything user-side on the exposure value e (stops from mid-grey, post-gain), summed as one displacement.
+  float userDisp(float e0, float eAfterBase) const {
+    float e = eAfterBase, d = 0.f;
+    if (contrastU != 0) d += 0.45f * contrastU * e0 / (1.f + (e0 / 4.f) * (e0 / 4.f));
+    if (hi != 0) d += hi * 1.2f * smoothstep(-0.5f, 2.5f, e + d);
+    if (sh != 0) d += sh * 1.3f * smoothstep(0.5f, -4.f, e + d);
+    if (wh != 0) d += wh * 0.7f * smoothstep(1.f, 3.f, e + d);
+    if (bl != 0) d += bl * 0.9f * smoothstep(-3.f, -6.5f, e + d);
+    return d;
+  }
+
+  // The user's tone edits on the exposure value, without the standard toe and shoulder.
+  float userY(float Y) const {
+    float e = std::log2(std::max(Y, 1e-9f) / kMidGrey);
+    const float eb = e + 0.45f * (contrast - contrastU) * e / (1.f + (e / 4.f) * (e / 4.f));
+    e = softEdit(eb, userDisp(e, eb));
+    return kMidGrey * std::exp2(e);
+  }
   // The standard tone curve (before the tonal-class move): display-linear luminance of a post-gain luminance.
   float stdTone(float Y) const {
-    float e = std::log2(Y / kMidGrey);
-    e += 0.45f * contrast * e / (1.f + (e / 4.f) * (e / 4.f));
+    const float e0 = std::log2(Y / kMidGrey);
+    float e = e0 + 0.45f * (contrast - contrastU) * e0 / (1.f + (e0 / 4.f) * (e0 / 4.f));
     if (scene) e -= kToeStops * smoothstep(kToeStart, kToeEnd, e);
-    if (hi != 0) e += hi * 1.2f * smoothstep(-0.5f, 2.5f, e);
-    if (sh != 0) e += sh * 1.3f * smoothstep(0.5f, -4.f, e);
-    if (wh != 0) e += wh * 0.7f * smoothstep(1.f, 3.f, e);
-    if (bl != 0) e += bl * 0.9f * smoothstep(-3.f, -6.5f, e);
+    e = softEdit(e, userDisp(e0, e));
     float Yd = kMidGrey * std::exp2(e);
     if (scene) Yd = shoulder(Yd);
     return Yd;
@@ -462,8 +481,11 @@ struct PointOp {
       }
       if (vib != 0) {
         const float room = 1.f - std::min(C / 0.2f, 1.f);
-        const float skin = std::exp(-((hDeg - 55.f) / 22.f) * ((hDeg - 55.f) / 22.f));
-        C *= 1.f + vib * room * (vib > 0 ? (1.f - 0.6f * skin) : 0.8f);
+        // skin sector (Oklab hue 35..85 deg, smooth edges): vibrance leaves skin almost alone; it also fades out towards white, where a
+        // chroma gain only pushes the colour out of the gamut (clipped highlights)
+        const float skin = smoothstep(25.f, 40.f, hDeg) * (1.f - smoothstep(80.f, 95.f, hDeg));
+        const float hiRoom = 1.f - smoothstep(0.82f, 0.97f, L);
+        C *= 1.f + vib * room * (vib > 0 ? (1.f - 0.9f * skin) * hiRoom : 0.8f);
       }
       if (sat != 0) C *= std::max(0.f, 1.f + sat);
 
@@ -668,6 +690,16 @@ void fillToneTable(std::vector<float>& tone, const Op& op) {
         o[i] = op.toneRatio(y);
       },
       1024);
+  // The user's softened edits are monotone by construction; this only guards against a rounding-level dip (no-op on a monotone table).
+  float top = 0.f;
+  for (int i = 0; i < kToneN; ++i) {
+    const std::uint32_t bits = std::uint32_t(i + kToneBase) << 15;
+    float y;
+    std::memcpy(&y, &bits, 4);
+    const float yd = o[i] * y;
+    if (yd < top) o[i] = top / y;
+    else top = yd;
+  }
 }
 
 // EV range (around mid-grey) that a frame's tone curve shows well (the single-image HDR leaves it alone).
@@ -678,6 +710,7 @@ struct FilmRun {
   std::shared_ptr<const film::FilmLibrary> lib;
   const film::FilmStock* stock = nullptr;
   std::string paper;
+  std::string scanner;   // resolved lab scanner rendering (frontier | noritsu | neutral) of a scanned colour negative
   float strength = 1.f;  // 0..1
 };
 

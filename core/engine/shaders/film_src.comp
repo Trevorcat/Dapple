@@ -1,9 +1,10 @@
 #version 450
 // FilmExposure input of a geometry / region frame: the Catmull-Rom (or exact index) gather of point.comp without gain, tone or
-// colour. Output RGBA32F linear ProPhoto, ungained, clamped at 0 (what point::CpuFrame::Impl::fetchPixel hands to the film).
+// colour. Output RGBA16F linear ProPhoto, ungained, clamped at 0 (what point::CpuFrame::Impl::fetchPixel hands to the film). With FIT the packed fit terms go to a second R32F plane (binding 4).
 #extension GL_GOOGLE_include_directive : enable
 layout(local_size_x = 16, local_size_y = 16, local_size_x_id = 16, local_size_y_id = 17) in;
 layout(constant_id = 0) const int GEO = 2;  // 1 exact index mapping, 2 Catmull-Rom
+layout(constant_id = 1) const bool FIT = false;  // v8: the scene range fit in front of the film (hdr_apply.glsl; the grid is binding 3, ahead of the warp field)
 layout(constant_id = 4) const bool WARP = false;  // portrait reshaping field (warp.glsl, binding 3)
 
 layout(std140, binding = 0) uniform P {
@@ -14,16 +15,24 @@ layout(std140, binding = 0) uniform P {
   vec4 geoC;    // fullW, fullH, 0, 0
   ivec4 c;      // rot, flip, 0, 0
   vec4 q;       // quarter-scale film input (section 59): kx, ky (grid -> reduced picture), reduced size; kx = 0: the full-resolution input
+  vec4 h0;      // FIT: strength, exposure EV, key EV, noise floor
+  vec4 h1;      // FIT: clip luminance, grid w, h, bins
+  vec4 h2;      // FIT: lmin, lstep, black end EV, top end EV
+  vec4 h3;      // FIT: shadow lift peak, highlight pull (EV)
+  vec4 fg;      // FIT: the frame gain (white balance x exposure) the film input is gained by for the fit
   ivec4 wI;
   vec4 wB;
   vec4 wC;
 } u;
 
 layout(binding = 1) uniform sampler2D uSrc;
-layout(binding = 2, rgba32f) uniform writeonly image2D uOut;
+layout(binding = 2, rgba16f) uniform writeonly image2D uOut;
+layout(binding = 4, r32f) uniform writeonly image2D uOutFit;  // FIT: the packed fit terms; a 1 x 1 dummy otherwise
 layout(binding = 3, std430) readonly buffer Warp { float wg[]; };
 #define WARP_AT(i) wg[i]
+#define HDR_AT(i) wg[i]
 #include "warp.glsl"
+#include "hdr_apply.glsl"
 
 vec3 srcAt(int x, int y) {
   const ivec2 lim = u.q.x > 0.0 ? ivec2(u.q.zw) : u.a.xy;
@@ -87,5 +96,11 @@ void main() {
   else if (GEO == 1 && !moved) v = srcAt(int(floor(sx)), int(floor(sy)));
   else if (moved) v = sampleLanczos3(sx, sy);
   else v = sampleCubic(sx, sy);
-  imageStore(uOut, p, vec4(v, 1.0));
+
+  if (FIT) {  // the scene range fit, fused into the film (dapple/film_fit.h): (log10 g, chroma scale - 1) of the gained pixel at the source position (u, v), packed into alpha as two
+    // halves (the upper one xor 0x40000000 so that the float is never denormal / inf); film_point.comp applies them on the log exposure. The rgb stays the film's ungained input.
+    const vec2 t = hdrFitTerms(max(v * u.fg.xyz, vec3(0.0)), vec2(sx, sy) / vec2(u.a.xy));
+    imageStore(uOutFit, p, vec4(uintBitsToFloat(packHalf2x16(t) ^ 0x40000000u)));
+  }
+  imageStore(uOut, p, vec4(min(v, vec3(65504.0)), 1.0));  // RGBA16F: the film input is scene-linear half float (clamped at 0 above, at the largest finite half here)
 }

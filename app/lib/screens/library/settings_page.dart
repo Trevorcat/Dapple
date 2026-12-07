@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 
 import '../../editor/panel_layout.dart';
@@ -162,6 +164,9 @@ class _SettingsPageState extends State<SettingsPage> {
               value: s.ftpEnabled,
               onChanged: (v) => app.setFtpEnabled(v))),
       if (s.ftpEnabled) ...[
+        _row(context, '原片位置', sub: Platform.isIOS
+            ? '文件 → 我的 iPhone 或 iPad → Dapple → Originals（接收时保持 Dapple 在前台）'
+            : '内部共享存储空间 → DCIM → Dapple → Originals'),
         kv('地址', main == null ? '—' : main.ip, key: 'ftp-address'),
         if (addr.length > 1)
           Padding(

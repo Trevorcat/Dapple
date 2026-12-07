@@ -47,11 +47,13 @@ dapple::film::FilmParams makeParams(const FilmResolved& r, int quality) {
   FilmParams fp;
   fp.film = r.stock->stock;
   fp.paper = r.scan ? std::string("none") : r.paper->stock;
+  if (r.scan) fp.scannerProfile = r.scanner == 0 ? "frontier" : r.scanner == 1 ? "noritsu" : "neutral";  // the lab rendering belongs to the no-print scan only
   fp.camera.autoExposure = false;
   dapple::applyFilmPaperMapping(fp, r.black);  // as film_glue.cpp
   fp.camera.filmFormatMm *= r.formatScale;
   fp.enlarger.yFilterShift = -r.warmth / 100.f * kWarmthFilterUnits;
   fp.enlarger.mFilterShift = -r.tint / 100.f * kWarmthFilterUnits;
+  fp.scannerSat = r.scan ? r.scanSat : 0.f;  // the scanner's saturation setting belongs to the no-print scan only
   const double g = std::clamp(r.grainPct / 100.f, 0.f, 2.f);
   if (g <= 0) {
     fp.filmRender.grain.active = false;
@@ -90,6 +92,7 @@ struct ModelEntry {
   const void* paper = nullptr;  // null = scan model
   bool off = false;             // spatial + stochastic effects off (the print LUT then has no mean glare baked in)
   bool split = false;           // enlarger diffusion filter active: the print tables carry the split-path tables
+  int scanner = 2;              // lab scanner rendering of the scan model (FilmResolved::scanner; 2 = none)
   bool bw = false;              // paper-to-screen white / black mapping (filmPaperMappingEnabled at creation)
   std::unique_ptr<fd::FilmModel> model;
   std::mutex m;
@@ -154,12 +157,13 @@ std::shared_ptr<ModelEntry> modelFor(const FilmResolved& r, bool withPaper, std:
   Caches& C = caches();
   const void* paperKey = withPaper && !r.scan ? static_cast<const void*>(r.paper) : nullptr;
   const bool wantSplit = paperKey && r.fx.enlargerFilter != 0 && r.quality != 0;
+  const int scannerKey = r.scan ? int(r.scanner) : 2;
   std::shared_ptr<ModelEntry> e;
   {
     std::lock_guard<std::mutex> lock(C.m);
     for (auto it = C.models.begin(); it != C.models.end(); ++it)
       if ((*it)->lib == r.lib && (*it)->stock == r.stock && (*it)->paper == paperKey && (*it)->off == (r.quality == 0) &&
-          (*it)->split == wantSplit && (*it)->bw == dapple::filmPaperMappingEnabled()) {
+          (*it)->split == wantSplit && (*it)->bw == dapple::filmPaperMappingEnabled() && (*it)->scanner == scannerKey) {
         e = *it;
         C.models.splice(C.models.begin(), C.models, it);
         break;
@@ -173,6 +177,7 @@ std::shared_ptr<ModelEntry> modelFor(const FilmResolved& r, bool withPaper, std:
   ne->off = r.quality == 0;
   ne->split = wantSplit;
   ne->bw = dapple::filmPaperMappingEnabled();
+  ne->scanner = scannerKey;
   dapple::film::FilmParams eff = makeParams(r, r.quality == 0 ? 0 : 2);
   eff.enlarger.yFilterShift = eff.enlarger.mFilterShift = 0;
   const bool scan = !paperKey;
@@ -210,6 +215,7 @@ void resolveFilm(const ParamSet& ps, const FrameGeom& geom, FilmResolved& out) {
   const dapple::film::FilmStock* s = ctx.filmLib->find(e.filmStock);
   if (!s || s->isPrintMedium()) return;
   out.stock = s;
+  out.scanner = std::uint8_t(dapple::film::scannerProfileId(dapple::film::resolveScannerName(e.filmScanner)));
   std::string paper = e.filmPaper;
   if (paper.empty() || (paper != "none" && !(ctx.filmLib->find(paper) && ctx.filmLib->find(paper)->isPrintMedium())))
     paper = dapple::film::defaultPaperFor(*ctx.filmLib, e.filmStock);
@@ -232,6 +238,7 @@ void resolveFilm(const ParamSet& ps, const FrameGeom& geom, FilmResolved& out) {
   }
   out.warmth = e.filmWarmth;
   out.tint = e.filmTint;
+  out.scanSat = e.filmScanSat;
   out.grainPct = e.filmGrain;
   out.halationPct = e.filmHalation;
   out.pitch = geom.scale > 0.f ? geom.scale : 1.f;
@@ -297,6 +304,7 @@ Status bakePrintScanN(const void* resolved, int lutN, void** payloadOut) try {
     const dapple::film::FilmParams fp = makeParams(r, r.quality == 0 ? 0 : 2);
     std::lock_guard<std::mutex> lock(m->m);
     m->model->setBlackMix(fp.scanner.blackMix);
+    m->model->setScanSat(fp.scannerSat);
     m->model->rebalance(fp.enlarger.mFilterShift, fp.enlarger.yFilterShift);
     m->model->setPrintExposure(std::exp2(-double(std::clamp(r.printEv, -9.f, 9.f))));
     m->model->bakePrintScan(t->t, lutN);
@@ -500,8 +508,10 @@ Hash128 diskKeyOf(const FilmResolved& r, int kind, const std::string& salt) {
   if (kind >= 2) {
     h.str(r.paper ? r.paper->stock : std::string());
     h.i32(r.scan);
+    h.i32(r.scan ? r.scanner : -1);
     h.f32(r.warmth);
     h.f32(r.tint);
+    h.f32(r.scan ? r.scanSat : 0.f);
     h.f32(r.printEv);
     h.f32(r.black);
     h.i32(dapple::filmPaperMappingEnabled());
@@ -1000,6 +1010,7 @@ bool tablesFor(const FilmResolved& r, FilmTablesHandle& out, bool advance) {
   hb.hash(ks);
   hb.u64(std::uintptr_t(r.paper));
   hb.i32(r.scan);
+  hb.i32(r.scan ? r.scanner : -1);
   hb.i32(r.quality == 0);
   hb.i32(dapple::filmPaperMappingEnabled());
   hb.i32(r.fx.enlargerFilter != 0 && r.quality != 0 && !r.scan);  // split-path tables
@@ -1008,6 +1019,7 @@ bool tablesFor(const FilmResolved& r, FilmTablesHandle& out, bool advance) {
   hp.hash(base);
   hp.f32(r.warmth);
   hp.f32(r.tint);
+  hp.f32(r.scan ? r.scanSat : 0.f);
   hp.f32(r.printEv);
   hp.f32(r.black);
   Hasher hr;  // the raw table also carries the input matrix: scene illuminant and degree of adaptation (only when the film's own balance is not in use)
@@ -1084,7 +1096,8 @@ bool tablesFor(const FilmResolved& r, FilmTablesHandle& out, bool advance) {
 }
 
 // ---- KView --------------------------------------------------------------------------------------------------------------------------
-fd::KView viewOf(const RawTable* raw, const CurvesTable* cur, const PrintTable* print, const float* gain, float mInStorage[12], bool displayRef) {
+fd::KView viewOf(const RawTable* raw, const CurvesTable* cur, const PrintTable* print, const float* gain, float mInStorage[12], bool displayRef,
+                const dapple::film::FitHook* fit, fd::FitView* fitStorage) {
   fd::KView v{};
   if (raw) {
     const fd::FilmTables& t = raw->t;
@@ -1093,12 +1106,17 @@ fd::KView viewOf(const RawTable* raw, const CurvesTable* cur, const PrintTable* 
     v.rawStride = t.rawN + 2;
     v.raw = t.raw.data();
     if (displayRef) v.dr = &fd::displayInverse();
+    if (fit && *fit && fitStorage) {  // the scene range fit on the log exposure (dapple/film_fit.h): the neutral axis of this film
+      fitStorage->hook = *fit;
+      fd::fitNeutral(v, fitStorage->w, fitStorage->kc);
+    }
     if (gain) {
       for (int c = 0; c < 3; ++c)
         for (int i = 0; i < 4; ++i) mInStorage[c * 4 + i] = t.mIn[c * 4 + i] * std::max(0.f, gain[c]);
       v.mIn = mInStorage;
     }
   }
+  if (fit && *fit && fitStorage && raw) v.fit = fitStorage;
   if (cur) {
     const fd::FilmTables& t = cur->t;
     v.curveN = t.curveN;
@@ -1336,6 +1354,7 @@ StockKeys stockKeys(const FilmResolved& r) {
   hb.hash(k.ks);
   hb.u64(std::uintptr_t(r.paper));
   hb.i32(r.scan);
+  hb.i32(r.scan ? r.scanner : -1);
   hb.i32(r.quality == 0);
   hb.i32(dapple::filmPaperMappingEnabled());
   hb.i32(r.fx.enlargerFilter != 0 && r.quality != 0 && !r.scan);
@@ -1343,6 +1362,7 @@ StockKeys stockKeys(const FilmResolved& r) {
   hp.hash(hb.finish());
   hp.f32(r.warmth);
   hp.f32(r.tint);
+  hp.f32(r.scan ? r.scanSat : 0.f);
   hp.f32(r.printEv);
   hp.f32(r.black);
   k.kp = hp.finish();
@@ -1456,6 +1476,7 @@ void startFilmPrebake() {
         a.lib = lib.get();
         a.stock = id.c_str();
         a.paper = paper.c_str();
+        a.scanner = "frontier";  // the default of the edit
         a.w = a.h = 64;
         a.quality = 1;
         a.coarse = true;

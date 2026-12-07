@@ -703,6 +703,8 @@ std::string photoIdOf(const float* lin,int w,int h){
   return photoIdFromSamples(samples.data(),w,h);
 }
 
+
+
 }  // namespace dapple::aimask
 
 namespace dapple::aimask {

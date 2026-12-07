@@ -50,7 +50,7 @@ static SourceImage proxy(int w, int h) {
 // `seedpool`: the background median seeding (film_match_cache.cpp) renders its proxies without the frame pool. Before the fix the seed thread rendered on
 // ThreadPool::instance(), the pool every frame's parallel job queues on (one job at a time), so a drag frame after a pause waited for seed renders
 // (Redmi: 0.1 - 2.5 s on the first frames of a film drag; Note10+: 3.5 % of film drag frames with 0.3 - 1.5 s of `pre` / `tone` table time). Here a
-// frame-pool job is held for 2 s while the match runs on the background pool, as the session's match worker does; the seed must deliver samples meanwhile.
+// frame-pool job is held until the seed has delivered while the match runs on the background pool, as the session's match worker does; the seed must deliver samples meanwhile.
 static int seedPool(const CameraProfile& cam, const SourceImage& src) {
   EditParams p;
   p.filmStock = "kodak_portra_400";  // a negative with its paper: the print medians are seeded
@@ -74,7 +74,7 @@ static int seedPool(const CameraProfile& cam, const SourceImage& src) {
     matched.store(true);
   });
   std::size_t samples = 0;
-  while (ms() < 2000.0) {
+  while (ms() < 60000.0) {  // the frame pool stays held until the seed has delivered, so only a hang can run this out; the bound is not a speed budget
     if (matched.load() && cache.seed) {
       std::lock_guard<std::mutex> lk(cache.seed->m);
       samples = cache.seed->samples.size();
@@ -88,7 +88,7 @@ static int seedPool(const CameraProfile& cam, const SourceImage& src) {
   matcher.join();
   std::printf("  seeding while the frame pool is busy: match %s, %zu of 7 medians after %.0f ms\n", matched.load() ? "done" : "blocked", samples, tSeed);
   CHECK(matched.load(), "the match on the background pool waited for the frame pool");
-  CHECK(samples >= 7, "the median seeding waited for the frame pool (%zu of 7 medians in 2 s)", samples);
+  CHECK(samples >= 7, "the median seeding waited for the frame pool (%zu of 7 medians before the 60 s bound)", samples);
   if (cache.seed)  // let the detached seed finish before the process exits
     for (int i = 0; i < 2000; ++i) {
       {
@@ -179,7 +179,9 @@ int main(int argc, char** argv) {
   {
     EditParams a = base, b = base;
     b.filmWarmth = 30.f, b.filmTint = -20.f;
-    CHECK(filmMatchKeyLean(a) == filmMatchKeyLean(b), "warmth / tint must not be part of the key without film_print");
+    // v7 solves the print to the target key on every match, so the print filtration is always part of the key (v5: only with film_print)
+    if (FilmMatchOptions::fromEnv().v7) CHECK(filmMatchKeyLean(a) != filmMatchKeyLean(b), "v7: warmth / tint must be part of the key");
+    else CHECK(filmMatchKeyLean(a) == filmMatchKeyLean(b), "warmth / tint must not be part of the key without film_print");
     a.filmPrint = b.filmPrint = 0.3f;
     CHECK(filmMatchKeyLean(a) != filmMatchKeyLean(b), "warmth / tint must be part of the key with film_print");
     EditParams c = base;

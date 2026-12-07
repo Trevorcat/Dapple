@@ -573,9 +573,15 @@ void main() {
       await t.tap(find.byKey(const ValueKey('extra-相纸')));
       await settle(t, 6);
       expect(find.byKey(const ValueKey('paper-kodak_ektacolor_edge')), findsOneWidget);
+      // 直接扫描 ('none') is now the default paper of a still colour negative (kDefaultPaper, commit c6a11cc): choosing the default
+      // clears the override instead of storing it, so pick a real paper first, then go back to the default
+      await t.tap(find.byKey(const ValueKey('paper-kodak_ektacolor_edge')));
+      await settle(t, 3);
+      expect(app.editOf(id).filmPaper, 'kodak_ektacolor_edge');
       await t.tap(find.byKey(const ValueKey('paper-none')));
       await settle(t, 3);
-      expect(app.editOf(id).filmPaper, 'none');
+      expect(app.editOf(id).filmPaper, isNull, reason: 'the default paper is not stored');
+      expect(find.byKey(const ValueKey('paper-none')), findsOneWidget);
     });
 
     testWidgets('back: extra editor, itemised view, close the tool, in that order (a fold is not a layer)', (t) async {
@@ -732,20 +738,34 @@ void _noHorizontalScroll(WidgetTester t) {
 
 
 void _reversalPad() {
-  group('the 曝光 pad on a slide runs 淡 -> 浓 like on a negative', () {
+  group('the 曝光 pad: 淡 is more exposure on every stock; a scanned negative gets its 浓 from the scanner saturation', () {
     const slide = PadCtx(defaultTone: 60, reversal: true);
-    test('right is 浓: a slide gets a negative film_shoot, a negative a positive one; the print axis is the same', () {
-      final neg = padRecipe(PadCat.film, 1, 0.5, 0.5, ctx: ctx), rev = padRecipe(PadCat.film, 1, 0.5, 0.5, ctx: slide);
-      expect(neg['film_shoot'], closeTo(0.8, 1e-9));
-      expect(rev['film_shoot'], closeTo(-0.8, 1e-9));
-      expect(rev['film_print'], neg['film_print']);
-      expect(padRecipe(PadCat.film, -1, 0, 0.5, ctx: slide)['film_shoot'], closeTo(0.8, 1e-9));
+    const scan = PadCtx(defaultTone: 60, negScan: true);
+    test('right is 浓: a slide gets film_shoot -0.4 x, a printed negative -0.8 x, a scanned negative -0.5 x plus film_scan_sat 0.8 x', () {
+      final prn = padRecipe(PadCat.film, 1, 0.5, 0.5, ctx: ctx), rev = padRecipe(PadCat.film, 1, 0.5, 0.5, ctx: slide);
+      final sc = padRecipe(PadCat.film, 1, 0.5, 0.5, ctx: scan);
+      expect(rev['film_shoot'], closeTo(-0.4, 1e-9));
+      expect(prn['film_shoot'], closeTo(-0.8, 1e-9));
+      expect(sc['film_shoot'], closeTo(-0.5, 1e-9));
+      expect(sc['film_scan_sat'], closeTo(0.8, 1e-9));
+      expect(padRecipe(PadCat.film, -1, 0, 0.5, ctx: scan)['film_scan_sat'], closeTo(-0.8, 1e-9));
+      expect(padRecipe(PadCat.film, -1, 0, 0.5, ctx: scan)['film_shoot'], closeTo(0.5, 1e-9));
+      expect(prn['film_scan_sat'], 0);
+      expect(rev['film_scan_sat'], 0);
+      expect(rev['film_print'], prn['film_print']);
+      expect(sc['film_print'], prn['film_print']);
+      expect(padRecipe(PadCat.film, -1, 0, 0.5, ctx: slide)['film_shoot'], closeTo(0.4, 1e-9));
     });
-    test('round trip: the cursor x stays, the stored film_shoot is the engine value', () {
-      for (final c in [ctx, slide]) {
+    test('the scanner saturation item exists only where it applies', () {
+      expect(padItems(PadCat.film, scanned: true).map((i) => i.id), contains('film_scan_sat'));
+      expect(padItems(PadCat.film, scanned: false).map((i) => i.id), isNot(contains('film_scan_sat')));
+    });
+    test('round trip: the cursor x stays, the stored values are the engine values', () {
+      for (final c in [ctx, slide, scan]) {
         final e = applyPadState(const EditState(film: 'x'), PadCat.film, const PadState(x: 0.5, y: 0.2, a: 0.5), c);
         expect(padViewOf(e, PadCat.film, c).x, 0.5);
-        expect(e.value('film_shoot'), closeTo(c.reversal ? -0.4 : 0.4, 1e-9));
+        expect(e.value('film_shoot'), closeTo(c.negScan ? -0.25 : (c.reversal ? -0.2 : -0.4), 1e-9));
+        expect(e.value('film_scan_sat'), closeTo(c.negScan ? 0.4 : 0, 1e-9));
         expect(padStateOf(e, PadCat.film, c).x, 0.5);
       }
     });

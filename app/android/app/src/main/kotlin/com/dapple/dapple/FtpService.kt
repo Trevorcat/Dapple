@@ -111,7 +111,8 @@ class FtpService : Service() {
         val port = intent?.getIntExtra("port", 2121) ?: 2121
         val user = intent?.getStringExtra("user") ?: "dapple"
         val pass = intent?.getStringExtra("pass") ?: ""
-        val root = File(intent?.getStringExtra("root") ?: File(filesDir, "ftp_inbox").path)
+        val originals = CameraOriginals(this)
+        val root = originals.root
         if (pass.any { it == '\r' || it == '\n' || it == '\u0000' }) {
             FtpBus.lastError = "密码不能包含换行或空字符"
             stopSelf()
@@ -148,7 +149,7 @@ class FtpService : Service() {
                     update()
                 }
                 override fun onLog(line: String) { android.util.Log.i("DappleFtp", line) }
-            })
+            }) { file, input, progress -> originals.receive(file, input, progress).file }
             s.start()
             server = s
             FtpBus.port = port

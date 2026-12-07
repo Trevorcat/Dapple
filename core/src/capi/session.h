@@ -186,6 +186,7 @@ GpuWhole gpuWholeCheck(int W, int H, bool film);
 // A lazy FULL session gets its float picture here when a call needs the whole of it (no-op otherwise).
 bool ensureSource(DappleSession* s);
 dapple::Result<std::shared_ptr<dapple::SourceImage>> sourceGuide(DappleSession*,int longEdge);
+const std::string& sessionPhotoId(DappleSession* s);
 using RowSink = std::function<bool(int y0, int n, const std::uint8_t* rgb)>;
 bool exportProgressOk(DappleSession*,float);
 void srgb8RowsToDisplayP3(std::uint8_t*,std::size_t);

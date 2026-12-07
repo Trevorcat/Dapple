@@ -195,6 +195,14 @@ Blocks resolveFrame(const Params& r, int srcW, int srcH, bool sceneReferred, con
 // display-referred or a film stock is selected. `tone`: the frame's 1D tone table (BakedLut::tone); the range the curve shows well is
 // derived from it (null: 8 EV).
 void hdrBind(const Params& r, const SourceImage& source, Hdr& out, const std::vector<float>* tone = nullptr);
+// v8 "scene range fit in front of the film": the single-image HDR curve (same field, same operator) applied to the INPUT of a film stock, in
+// scene-linear after the frame gain; v9: each end of the scene range beyond the headroom of the stock + paper chain around the scene key (film_match.h filmHeadroom, placed by EditParams::filmTargetL) is compressed. Automatic strength,
+// max(auto, the user's hdr). `edit` carries the film (the match renders its proxy with the film cleared). Inactive: no film, display-referred
+// source, scene range inside both headrooms, DAPPLE_FILM_RANGE_FIT=0.
+void filmFitBind(const Params& r, const EditParams& edit, const SourceImage& source, Hdr& out);
+bool filmFitEnabled();
+// Applies an active `fit` to an image (pre-gain domain, normalised position (x + .5) / w) for the match statistics; false when inactive.
+bool filmFitImage(const Hdr& fit, const float gain[3], const ImageF& in, ImageF& out);
 // NodeBehaviour of the Geometry node (resolved: Blocks; identity: no resampling; inputRect: sourceWindow) and of the Hdr node (identity: the
 // HDR block is inactive). Neither has a halo.
 const NodeBehaviour& geometryBehaviour();

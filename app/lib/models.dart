@@ -44,6 +44,8 @@ class Photo {
     this.correctionV,
     this.error,
     this.exported = false,
+    this.favourite = false,
+    this.aiCacheKeys = const {},
     this.progress = 0,
     this.flag = false,
     this.ratio,
@@ -57,6 +59,7 @@ class Photo {
     this.nearest,
     this.takenMs,
     this.pairedJpeg,
+    this.pairedJpegUri,
     this.liveSrc,
     this.liveStartMs,
     this.liveCoverMs,
@@ -76,7 +79,7 @@ class Photo {
   bool get isMerged => kind == PhotoKind.hdr || kind == PhotoKind.pano || kind == PhotoKind.focus;
 
   /// content:// URI (MediaStore) when the file is not directly readable.
-  final String? uri;
+  String? uri;
 
   /// Real file path (imported copy, or MediaStore DATA path when readable).
   String? path;
@@ -92,6 +95,8 @@ class Photo {
   int? correctionV;
   String? error;
   bool exported;
+  bool favourite;
+  Set<String> aiCacheKeys;
 
   /// 0..1 while [PhotoStatus.arriving].
   double progress;
@@ -124,6 +129,7 @@ class Photo {
 
   /// RAW+JPEG pair: the camera JPEG that arrived with this RAW (kept, never listed on its own).
   String? pairedJpeg;
+  String? pairedJpegUri;
 
   /// Motion Photo (kind == live) provenance, so it can be regenerated: source video (MediaStore URI, or a path),
   /// clip start / cover time in ms, mute flag, and the generator revision that wrote the still and clip
@@ -200,6 +206,8 @@ class Photo {
         'correctionV': correctionV,
         'error': error,
         'exported': exported,
+        'favourite': favourite,
+        if (aiCacheKeys.isNotEmpty) 'aiCacheKeys': aiCacheKeys.toList(),
         'flag': flag,
         'ratio': ratio,
         'pxW': pxW,
@@ -208,8 +216,9 @@ class Photo {
         'nearest': nearest,
         'takenMs': takenMs,
         'pairedJpeg': pairedJpeg,
+        if (pairedJpegUri != null) 'pairedJpegUri': pairedJpegUri,
         if (kind == PhotoKind.live) ...{'liveSrc': liveSrc, 'liveStartMs': liveStartMs, 'liveCoverMs': liveCoverMs, 'liveMute': liveMute, 'liveGen': liveGen, 'liveSource': liveSource, 'liveInfo': liveInfo},
-        if (isMerged || kind == PhotoKind.live) ...{'kind': kind.name, 'badge': badge},
+        if (kind != PhotoKind.photo || isMerged) ...{'kind': kind.name, 'badge': badge},
         if (mergeSources.isNotEmpty) 'mergeSources': mergeSources,
         if (mergeReport != null) 'mergeReport': mergeReport,
       };
@@ -228,6 +237,8 @@ class Photo {
         correctionV: (j['correctionV'] as num?)?.toInt(),
         error: j['error'] as String?,
         exported: (j['exported'] as bool?) ?? false,
+        favourite: j['favourite'] == true,
+        aiCacheKeys: (j['aiCacheKeys'] as List? ?? []).whereType<String>().toSet(),
         flag: (j['flag'] as bool?) ?? false,
         ratio: (j['ratio'] as num?)?.toDouble(),
         pxW: (j['pxW'] as num?)?.toInt(),
@@ -236,6 +247,7 @@ class Photo {
         nearest: j['nearest'] as String?,
         takenMs: (j['takenMs'] as num?)?.toInt(),
         pairedJpeg: j['pairedJpeg'] as String?,
+        pairedJpegUri: j['pairedJpegUri'] as String?,
         liveSrc: j['liveSrc'] as String?,
         liveStartMs: (j['liveStartMs'] as num?)?.toInt(),
         liveCoverMs: (j['liveCoverMs'] as num?)?.toInt(),

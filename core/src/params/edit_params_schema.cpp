@@ -94,6 +94,7 @@ const std::vector<ParamField>& paramFields() {
     add("film_exp", d.filmExposure, -3.f, 3.f, "film", 20.f);
     add("film_warmth", d.filmWarmth, -100.f, 100.f, "film");
     add("film_tint", d.filmTint, -100.f, 100.f, "film");
+    add("film_scan_sat", d.filmScanSat, -1.f, 1.f, "film", 1.f);
     add("film_grain", d.filmGrain, 0.f, 200.f, "film", 1.f, false);
     add("film_halation", d.filmHalation, 0.f, 200.f, "film", 1.f, false);
     add("film_shoot", d.filmShoot, -1.f, 1.f, "film", 1.f);
@@ -120,7 +121,7 @@ std::string paramsSchemaJson() {
   o << "],\"crop\":{\"values\":[\"orig\",\"1:1\",\"4:5\",\"3:4\",\"16:9\",\"9:16\"],\"default\":\"orig\"},"
        "\"rot\":{\"values\":[0,90,180,270],\"default\":0},\"flip\":{\"default\":false},"
        "\"palette\":{\"min\":0.04,\"max\":0.96},\"look\":{\"default\":\"std\"},"
-       "\"film\":{\"default\":\"\"},\"film_paper\":{\"default\":\"\"}}";
+       "\"film\":{\"default\":\"\"},\"film_paper\":{\"default\":\"\"},\"film_scanner\":{\"default\":\"\",\"values\":[\"frontier\",\"noritsu\",\"neutral\"]}}";
   return o.str();
 }
 

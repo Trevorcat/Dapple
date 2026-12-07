@@ -123,7 +123,7 @@ foreach(_entry ${DAPPLE_GPU_SHADERS})
             "${_SH}/${_src}" -o "${_spv}"
     COMMAND ${CMAKE_COMMAND} -DSPV=${_spv} -DOUT=${_h} -DNAME=g_${_name}_spv
             -P "${_SH}/cmake/embed_spv.cmake"
-    DEPENDS ${_merge_includes} "${_SH}/${_src}" "${_SH}/common.glsl" "${_SH}/local.glsl" "${_SH}/warp.glsl" "${_SH}/warp_lanczos.glsl"
+    DEPENDS ${_merge_includes} "${_SH}/${_src}" "${_SH}/common.glsl" "${_SH}/local.glsl" "${_SH}/warp.glsl" "${_SH}/warp_lanczos.glsl" "${_SH}/hdr_apply.glsl"
             "${_SH}/cmake/embed_spv.cmake"
     COMMENT "glslc ${_name} (${_src})")
   list(APPEND _spv_headers "${_h}")

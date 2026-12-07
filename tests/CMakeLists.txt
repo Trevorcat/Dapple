@@ -91,7 +91,7 @@ target_compile_definitions(dapple_film_tests PRIVATE DAPPLE_SOURCE_DIR="${PROJEC
 dapple_test_warnings(dapple_film_tests)
 # One ctest entry per test (`dapple_film_tests --list` prints the ids; an unknown id fails with exit code 2, so this
 # list cannot silently drift from the executable).
-set(DAPPLE_FILM_TEST_IDS profiles colorimetry upsample grey spec_vectors baked_vs_direct dir_params render_paths
+set(DAPPLE_FILM_TEST_IDS profiles colorimetry upsample grey negative_scan scan_profile scanner_sat scanner_profiles scan_fit spec_vectors baked_vs_direct dir_params render_paths
     smoke_all gauss_mixture spatial_plans grain_stats spatial_render glare_enlarger spatial_extras editparams_json
     develop_film film_match c_api validation strong_guarantee robust_render render_rows pack_format cache_keys concurrency
     pool_exceptions kernel_exp library_errors print_const)
@@ -408,6 +408,8 @@ if(TARGET dapple_gpu)
   set_tests_properties(film_gpu.parity_small PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
   add_test(NAME film_gpu.frames COMMAND dapple_film_gpu_tests frames WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   set_tests_properties(film_gpu.frames PROPERTIES TIMEOUT 900 SKIP_RETURN_CODE 77)
+  add_test(NAME film_gpu.fit COMMAND dapple_film_gpu_tests fit WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  set_tests_properties(film_gpu.fit PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
 endif()
 
 # Slider-drag timing through the C API (docs/engine/pipeline-architecture.md section 26)
@@ -574,7 +576,7 @@ endif()
 if(TARGET dapple_gpu)  # the GPU executor ids need the GPU export path (DAPPLE_HAVE_GPU comes from this link)
   target_link_libraries(dapple_export_stream_tests PRIVATE dapple_gpu)
 endif()
-foreach(id region rowwalk reductions encoder mixbands mixbands_small filmbands filmbands_small synthetic synthetic_small synthetic_xt_small peak capi filmgpu filmstream cancel policy budget memtrim)
+foreach(id lazy_skin region rowwalk reductions encoder mixbands mixbands_small filmbands filmbands_small synthetic synthetic_small synthetic_xt_small peak capi filmgpu filmstream cancel policy budget memtrim)
   add_test(NAME export_stream.${id} COMMAND dapple_export_stream_tests ${id} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   set_tests_properties(export_stream.${id} PROPERTIES TIMEOUT 1800 SKIP_RETURN_CODE 77)
 endforeach()
@@ -799,3 +801,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
     set_tests_properties(thread_pool.startup_${_workers} PROPERTIES TIMEOUT 30)
   endforeach()
 endif()
+# v8: the scene range fit in front of the film (docs/engine/pipeline-architecture.md section 18)
+add_executable(dapple_film_fit_tests engine/film_fit_tests.cpp)
+target_link_libraries(dapple_film_fit_tests PRIVATE dapple_core)
+target_include_directories(dapple_film_fit_tests PRIVATE ${PROJECT_SOURCE_DIR}/core/include ${PROJECT_SOURCE_DIR}/core/src ${PROJECT_SOURCE_DIR}/core)
+target_compile_definitions(dapple_film_fit_tests PRIVATE DAPPLE_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+add_test(NAME engine.film_fit COMMAND dapple_film_fit_tests WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+set_tests_properties(engine.film_fit PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)

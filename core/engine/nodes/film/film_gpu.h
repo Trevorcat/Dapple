@@ -13,7 +13,7 @@
 namespace dapple::engine::filmnode {
 
 struct GpuFilmTables {
-  hal::ImageH raw;        // RGBA32F (rawN+2)^2, reflect padded
+  hal::ImageH raw;        // RGBA16F (rawN+2)^2, reflect padded
   hal::ImageH lut;        // RGBA32F N^3 print + scan LUT
   hal::BufferH curves;    // dn then d0, [3][curveN] (value, slope)
   hal::BufferH decode;    // 4097 sRGB decode entries
@@ -35,6 +35,7 @@ struct GpuFilmTables {
   // the table constants the passes need (copied at upload so a frame needs no CPU table)
   float mIn[12] = {}, gamma[4] = {}, curveX0 = 0, curveInvDx = 0, dirQ[12] = {}, dirQ0[4] = {}, dmin[4] = {}, dscale[4] = {};
   float glareRgb[4] = {};
+  float fitW[4] = {}, fitK[4] = {};  // the neutral axis of the log exposure (fd::fitNeutral) for the scene range fit
 };
 
 // Uploads the three table payloads (device local). Bit-identical: texels are copied, never recomputed.
@@ -81,15 +82,16 @@ struct FilmImg {
   gpu::H img = -1;  // RGBA16F display image (sRGB encoded, unclamped); -1 on error (`r.err`)
   int ox = 0, oy = 0;  // frame coordinates of its pixel (0, 0)
 };
-// The film's input (linear ProPhoto, ungained, RGBA32F) over a window: pixel (i, j) of the window is pixel (i + ox, j + oy) of `img`. The window handed
+// The film's input (linear ProPhoto, ungained, RGBA16F) over a window: pixel (i, j) of the window is pixel (i + ox, j + oy) of `img`. The window handed (a fit plane rides along when the scene range fit is active)
 // to the function is aligned (origin and size multiples of 4 unless it meets the frame's edge). The source may be resident (a frame-sized image: ox = x0)
 // or only the window (ox = 0).
 struct FilmSrc {
   gpu::H img = -1;
   int ox = 0, oy = 0;
+  gpu::H fit = -1;  // R32F plane of the packed scene range fit terms (same size as img) when the fit is active, else -1
 };
 using FilmSrcFn = std::function<FilmSrc(const FilmWin&)>;
-// The film input at a quarter of the picture's scale (ceil(W / 4) x ceil(H / 4), RGBA32F): the level-2 reduction of the source through the picture's geometry
+// The film input at a quarter of the picture's scale (ceil(W / 4) x ceil(H / 4), RGBA16F): the level-2 reduction of the source through the picture's geometry
 // (section 59). The low planes of the mixtures are built from it.
 using FilmQuarterFn = std::function<FilmSrc()>;
 // The part of a film frame that belongs to the whole picture and is kept between the windows: the level-2 accumulator planes (1/16 of the pixels, RGBA16F)
@@ -115,7 +117,7 @@ bool recordFilmLowQuarter(gpu::GpuRecorder& r, const FilmResolved& res, const Gp
                           bool boosted = false);
 // Appends the film passes for a w x h frame whose film input is `src`. `quarter`: the film input at a quarter of the scale; null = the 4 x 4 box of `src`.
 gpu::H recordFilmFrame(gpu::GpuRecorder& r, const FilmResolved& res, const GpuFilmTables& tb, const GpuFilmPlanRes& pr, gpu::H src, int w, int h,
-                       const FilmQuarterFn* quarter = nullptr);
+                       const FilmQuarterFn* quarter = nullptr, gpu::H fit = -1);  // fit: the R32F fit plane of film_src (scene range fit), -1 without
 // The develop / grain / print / scan chain over `win`, with the exposure, the camera / halation mixtures and the DIR field recomputed inside the window
 // (grown by the mixtures' reach and aligned: no frame-sized E2 / q). The image is only valid inside `win` shrunk by filmWindowHalo() on the sides that are
 // not a frame border (the caller passes a window grown by that halo and clipped to the frame): the values there are those of a whole-frame run.

@@ -24,10 +24,12 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <vector>
 
 #include "engine/graph/node.h"
 #include "engine/graph/params.h"
 #include "engine/graph/types.h"
+#include "dapple/film_fit.h"
 
 namespace dapple::film { class FilmLibrary; struct FilmStock; }
 
@@ -57,6 +59,7 @@ struct FilmResolved {
   const dapple::film::FilmStock* paper = nullptr;   // null: scan the film itself (paper "none")
   float gain[3] = {1, 1, 1};     // white balance x exposure x 2^filmExposure, folded into the input matrix
   float warmth = 0, tint = 0;    // percent, -100..100
+  float scanSat = 0;             // EditParams::filmScanSat, -1..1: the scanner's saturation setting (colour negative scanned without a print)
   float printEv = 0;             // EditParams::filmPrintEv: print exposure (paper) / scan lamp gain, stops
   float black = 0;               // EditParams::filmBlack, -1..1
   float sceneX = 0, sceneY = 0, adapt = 1;  // film white balance: assumed scene illuminant xy (0 = none) and the degree of adaptation (EditParams::filmWb)
@@ -72,8 +75,11 @@ struct FilmResolved {
   std::uint8_t coarse = 0;       // coarse print table allowed (interactive frame while a print-table slider moves)
   std::uint8_t clampOut = 0;     // GPU: the frame is followed by a pure clamp (strength 1, no display stages, no vignette): the last film pass may clamp itself
   std::uint8_t scan = 0;         // no paper: scan the developed film
+  std::uint8_t scanner = 2;      // lab scanner rendering of that scan (dapple::film::scannerProfileId: 0 frontier, 1 noritsu, 2 neutral)
   std::uint8_t displayRef = 0;   // the source is display-referred (JPEG / PNG / HEIC): film_kernels.h DisplayInverse in front of the input matrix
+  std::uint8_t fitGpu = 0;       // GPU: the film input comes from film_src with the scene range fit packed in its alpha (dapple/film_fit.h; film_point.comp unpacks it)
   FilmFx fx;                     // highlight boost / enlarger diffusion filter (not part of the edit schema: tests, CLI, renderer entry)
+  dapple::film::FitHook fit;      // CPU: the scene range fit fused into the log exposure (null: none); not part of any plan or table key
 };
 static_assert(sizeof(FilmResolved) <= 256);
 
@@ -145,6 +151,7 @@ bool runFilmFrame(const FilmResolved& r, const FilmTablesHandle& tables, const f
 struct FilmFrameArgs {
   const dapple::film::FilmLibrary* lib = nullptr;
   const char* stock = nullptr;     // stock id
+  const char* scanner = "neutral"; // lab scanner rendering of a scanned negative: frontier | noritsu | neutral (film::resolveScannerName of the edit)
   const char* paper = nullptr;     // resolved print paper id, "none" = scan the film
   float gain[3] = {1, 1, 1};       // white balance x exposure (the film exposure is folded in here)
   float filmExposure = 0;          // EV on top
@@ -152,6 +159,7 @@ struct FilmFrameArgs {
   float black = 0;                 // paper black, -1..1 (EditParams::filmBlack)
   float sceneX = 0, sceneY = 0, adapt = 1;  // film white balance (EditParams::filmWb): assumed scene illuminant xy and degree of adaptation
   float warmth = 0, tint = 0, grainPct = 100, halationPct = 100;
+  float scanSat = 0;               // EditParams::filmScanSat, -1..1
   float formatScale = 1;
   int w = 0, h = 0;
   FilmFx fx;                       // optional effects (default off)
@@ -161,6 +169,7 @@ struct FilmFrameArgs {
   int fullLongEdge = 0;            // scale-aware grain: long edge of the full-resolution render (0 = none)
   std::uint32_t frameIndex = 0;
   bool displayRef = false;         // display-referred source: the inverse camera rendering in front of the film (film_kernels.h)
+  dapple::film::FitHook fit;      // CPU: the scene range fit fused into the log exposure (dapple/film_fit.h); the context must outlive the render
 };
 bool filmFrameResolved(const FilmFrameArgs& a, FilmResolved& out);
 
@@ -192,5 +201,14 @@ class FilmBands {
 bool renderFilmFrame(const FilmFrameArgs& a, const float* in, std::size_t inStrideFloats, float* out, std::size_t outStrideFloats);
 // DAPPLE_FILM_NODES: unset / anything but "0" = on.
 bool enabled();
+// Opt-in per-node thread-CPU timers of the CPU film nodes (DAPPLE_SPATIAL_PROFILE=1): nanoseconds summed over the threads that ran them (a node that
+// fans out to the pool itself counts only its calling thread), since the last reset.
+struct NodeCpuNs {
+  const char* name;
+  long long ns;
+};
+bool nodeProfileOn();
+void nodeProfileReset();
+std::vector<NodeCpuNs> nodeProfileSnapshot();
 
 }  // namespace dapple::engine::filmnode

@@ -54,6 +54,7 @@ Result<DevelopResult> Developer::develop(const DevelopRequest& req) const {
     const FilmExposure fe = matchFilmExposure(result.applied, *result.camera, req.lut, proxy);
     result.applied.filmKeyEv = fe.filmEv;
     result.applied.filmPrintEv = fe.printEv;
+    result.applied.filmTargetL = fe.targetL;
   }
   t0 = std::chrono::steady_clock::now();
   std::string renderErr;  // graph + planner + CpuExecutor 

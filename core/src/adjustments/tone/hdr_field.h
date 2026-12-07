@@ -71,9 +71,40 @@ std::shared_ptr<HdrField> buildField(const std::vector<float>& lum, int pw, int 
 // `targetRange` T: EV range the frame's tone curve shows well (point::hdrBind derives it from the tone table).
 float sliceBase(const HdrField& f, float u, float v, float lc0);  // base EV (exposure-free) at source position (u, v) for a pixel of log luminance lc0
 HdrParams resolve(const HdrField& f, float strength01, float expoLog2, float iso, const float gain[3], float targetRange);
+// v9 film variant: `p` is the result of resolve() with an unreachable range (range ends, key, no compression yet); `up` / `down` = EV from the
+// key that the film + print chain renders before paper white / black. Each end compresses its own excess (hi - key - up, key - lo - down), full
+// share at `strength01`, the caps stay (kLiftCap / kPullCap). A scene inside both ends is left untouched (ls = hp = 0).
+void resolveFilmHeadroom(HdrParams& p, float strength01, float up, float down);
 
 // CPU reference: multiplies rgb (anchored linear, after the gain) by the HDR gain at normalised source position (u, v) in [0,1].
 void apply(const HdrField& f, const HdrParams& p, float u, float v, float rgb[3]);
+// Per-frame constants of applyRow (log2 of the noise floor / clip, reciprocals): built once per frame, shared by all rows.
+struct GainTable;  // 2D table (L, b) -> {g - 1, chroma factor of a darkening - 1}; built once per HdrParams by HdrRowConsts::make (cached)
+struct HdrRowConsts {
+  HdrParams p;
+  float expNegEv = 1.f, lyn = 0.f, lcl = 0.f, invLstep = 2.f, invUp = 1.f, invDn = 1.f;
+  std::shared_ptr<const GainTable> tab;
+  static HdrRowConsts make(const HdrField& f, const HdrParams& p, bool film = false);  // film: the table of fitTermsRow (cells {log2 g, chroma term})
+};
+// Per-row scratch of applyRow: when every pixel of a call shares one v, the y-interpolated (num, den) profile of every grid column is built
+// once and reused by the next calls with the same v (the caller keeps one RowScratch per output row).
+struct RowScratch {
+  std::vector<float> prof;
+  float v = -1e30f;
+  const float* field = nullptr;
+  std::uint64_t id = 0;  // content id of that field (fitTermsRow)
+};
+// Row form of apply (same result within 2e-3: the gain comes from a 2D (L, b) table with bilinear lookup, cube roots by Halley steps; written to auto-vectorise): n pixels of interleaved rgb at
+// normalised source positions (u[i], v[i]). `gain` (3 values or null): rgb is multiplied by it (clamped >= 0) before the curve and divided
+// by it after (0 stays 0), as the film's fit does around apply().
+void applyRow(const HdrField& f, const HdrRowConsts& k, const float* u, const float* v, const float* gain, float* rgb, int n, RowScratch* scr = nullptr);
+// The film-fused form of the fit (dapple/film_fit.h): per pixel the log10 gain and the chroma scale - 1 instead of a new rgb. `rgb`: n pixels of the film input (pre-gain,
+// interleaved, not modified); `gain` (3 values or null) as in applyRow (the fit sees rgb * gain, clamped >= 0). `k` must come from HdrRowConsts::make(..., true).
+// Pixels the fit does not touch get exactly (0, 0). The scalar twins: fitTermsRef (the same table, scalar code) and fitTermsExact (gainEv, no table).
+void fitTermsRow(const HdrField& f, const HdrRowConsts& k, const float* u, const float* v, const float* rgb, const float* gain, float* dl, float* ds, int n,
+                 RowScratch* scr = nullptr);
+void fitTermsRef(const HdrField& f, const HdrRowConsts& k, float u, float v, const float rgb[3], const float gain[3], float* dl, float* ds);
+void fitTermsExact(const HdrField& f, const HdrParams& p, float u, float v, const float rgb[3], const float gain[3], float* dl, float* ds);
 // The gain in EV for a pixel of anchored log luminance L whose base is b (shared with the GLSL twin): exposed for tests.
 float gainEv(const HdrParams& p, float L, float b);
 // Base EV -> EV gain (the curve with fixed ends) and its slope d(b + gain)/db, for tests.

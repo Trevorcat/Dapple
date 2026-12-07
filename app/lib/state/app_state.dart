@@ -37,6 +37,7 @@ import '../services/ingest_log.dart';
 import '../services/library_prune.dart';
 import '../services/library_persistence.dart';
 import '../services/photo_deletion.dart';
+import '../services/originals_layout.dart';
 import '../services/live_bridge.dart';
 import '../services/merge_check.dart';
 import '../services/merge_engine.dart';
@@ -46,6 +47,7 @@ import '../services/sony/sony_discovery.dart';
 import '../services/skin_planes.dart';
 import '../services/memory_policy.dart';
 import '../services/tool_models.dart';
+part 'library_actions.dart';
 
 /// Native adapters and persistence for the shared Sony network service.
 class ProductionSonyNetworkPorts implements SonyNetworkPorts {
@@ -182,6 +184,12 @@ class AppState extends ChangeNotifier {
 
 
   final Map<String, Photo> _photos = {};
+  final Map<String, _TrashRecord> _trash = {};
+  final Set<LibraryFilter> filters = {};
+  String? cameraFilter;
+  bool _libraryBusy = false;
+  int _libraryRevision = 0;
+  String? _ftpRoot;
   AppSettings settings = AppSettings();
 
   final MediaStoreIngestSource mediaSource = MediaStoreIngestSource();
@@ -198,7 +206,7 @@ class AppState extends ChangeNotifier {
 
   /// False where the platform has no video layer (iOS today): the 视频 → 动态照片 entry is not offered. Demo / tests: true.
   late bool videoLayer = isDemo ? true : PlatformServices.current.video.available;
-  FtpBackend ftpBackend = ChannelFtpBackend();
+  FtpBackend ftpBackend = PlatformServices.current.wirelessTransfer;
   @visibleForTesting
   bool ftpPlatform = Platform.isAndroid || Platform.isIOS;
   late final FtpIngestSource ftpSource = FtpIngestSource(ftpBackend);
@@ -372,7 +380,7 @@ class AppState extends ChangeNotifier {
   /// A camera transfer that broke (a photo that could not be developed has its own wording on its tile and no effect on the camera status).
   static bool _transferBroken(Photo e) => e.status == PhotoStatus.interrupted || (e.status == PhotoStatus.failed && !e.developFailed);
 
-  Photo? photoById(String id) => _photos[id];
+  Photo? photoById(String id) => _photos[id] ?? _trash[id]?.photo;
   List<Photo> get allPhotos => _photos.values.toList();
   bool get isEmpty => _photos.isEmpty;
 
@@ -387,7 +395,7 @@ class AppState extends ChangeNotifier {
     final yest = n.subtract(const Duration(days: 1));
     final by = <String, List<Photo>>{};
     final order = <String>[];
-    for (final ph in photos) {
+    for (final ph in photos.where(matchesLibraryFilters)) {
       final t = DateTime.fromMillisecondsSinceEpoch(ph.addedMs);
       final k = _sameDay(t, n) ? 't' : _sameDay(t, yest) ? 'y' : '${t.year}-${t.month}-${t.day}';
       (by[k] ??= []).add(ph);
@@ -662,6 +670,7 @@ class AppState extends ChangeNotifier {
     final prev = ph == null ? null : _stack(id).undo(ph.edit);
     if (ph == null || prev == null) return;
     ph.edit = prev;
+    ph.exported = false;
     editRevision++;
     changed();
     editTick.value++;
@@ -672,6 +681,7 @@ class AppState extends ChangeNotifier {
     final nxt = ph == null ? null : _stack(id).redo(ph.edit);
     if (ph == null || nxt == null) return;
     ph.edit = nxt;
+    ph.exported = false;
     editRevision++;
     changed();
     editTick.value++;
@@ -776,10 +786,12 @@ class AppState extends ChangeNotifier {
 
   // ---------------------------------------------------------------- init / persistence (real mode)
   Future<void> init() async {
-    _docs = await getApplicationDocumentsDirectory();
-    _cache = await getTemporaryDirectory();
-    inbox = Directory(p.join(_docs.path, 'inbox'));
-    previews = Directory(p.join(_docs.path, 'previews'));
+    final documents = await getApplicationDocumentsDirectory();
+    _docs = Platform.isIOS ? await getApplicationSupportDirectory() : documents;
+    _cache = Platform.isIOS ? await getApplicationCacheDirectory() : await getTemporaryDirectory();
+    if (Platform.isIOS) await prepareIosOriginals(documents, _docs, _cache);
+    inbox = Directory(p.join(documents.path, Platform.isIOS ? 'Originals' : 'inbox'));
+    previews = Directory(p.join(Platform.isIOS ? _cache.path : _docs.path, 'previews'));
     exports = Directory(p.join(_cache.path, 'exports'));
     merged = Directory(p.join(_docs.path, 'merged'));
     liveDir = Directory(p.join(_docs.path, 'live'));
@@ -822,7 +834,23 @@ class AppState extends ChangeNotifier {
     if (!nativeOk) nativeError = '原生库未加载';
     if (nativeOk) unawaited(MemoryPolicy.start(this)); // device memory class -> engine, onTrimMemory, image cache bound (42.9)
     await _loadFilm();
+    final ftp = ftpBackend;
+    if (Platform.isAndroid && ftp is ChannelFtpBackend) {
+      try {
+        final legacy = Directory(p.join(documents.parent.path, 'files', 'ftp_inbox'));
+        final files = await ftp.legacyFiles();
+        final protected = files.isEmpty ? const <String>{} : await originalsInTrash(_libFile);
+        for (final path in files.where((f) => !protected.contains(f))) {
+          await relinkAndroidOriginals(_libFile, await ftp.migrateLegacy([path]), legacy);
+        }
+      } catch (e) {
+        ingestLog('旧版 FTP 原片保留在收件箱，下次启动重试：$e');
+      }
+    }
     await _loadLibrary();
+    filters.addAll(LibraryFilter.values.where((v) => (_prefs.getStringList('libraryFilters') ?? []).contains(v.name)));
+    cameraFilter = _prefs.getString('libraryCamera');
+    await recoverLibraryTrash();
     await pruneMissingSources(); // before the repair: a missing thumbnail of a dead entry would queue it for development
     _repairPaths();
     await _loadDetection();
@@ -856,9 +884,17 @@ class AppState extends ChangeNotifier {
         _excludedLibraryIds.addAll((jsonDecode(await _excludedFile.readAsString()) as List).cast<String>());
       }
       if (await _libFile.exists()) {
+        var legacyAuto = true;
+        try {
+          legacyAuto = _prefs.getBool('autoProcess') ?? true;
+        } catch (_) {/* preferences not opened yet (tests): the old default */}
         for (final j in (jsonDecode(await _libFile.readAsString()) as List)) {
-          final ph = Photo.fromJson((j as Map).cast<String, dynamic>(), legacyAuto: _prefs.getBool('autoProcess') ?? true);
-          if (!_excludedLibraryIds.contains(ph.id)) _photos[ph.id] = ph;
+          final ph = Photo.fromJson((j as Map).cast<String, dynamic>(), legacyAuto: legacyAuto);
+          if (j['trash'] is Map) {
+            _trash[ph.id] = _TrashRecord.fromJson(ph, (j['trash'] as Map).cast<String, dynamic>());
+          } else if (!_excludedLibraryIds.contains(ph.id)) {
+            _photos[ph.id] = ph;
+          }
         }
       }
     } catch (e) {
@@ -911,7 +947,10 @@ class AppState extends ChangeNotifier {
     _saveTimer?.cancel();
     await _libraryPersistence.save(
       excluded: jsonEncode(_excludedLibraryIds.toList()),
-      library: jsonEncode(_photos.values.where((e) => !e.id.startsWith('ftp:arr:') && !e.id.startsWith('usb:arr:')).map((e) => e.toJson()).toList()),
+      library: jsonEncode([
+        ..._photos.values.where((e) => !e.id.startsWith('ftp:arr:') && !e.id.startsWith('usb:arr:')).map((e) => e.toJson()),
+        for (final t in _trash.values) {...t.photo.toJson(), 'trash': t.toJson()},
+      ]),
     );
   }
   void _saveSoon() {
@@ -1050,6 +1089,7 @@ class AppState extends ChangeNotifier {
       await _prefs.setInt('ingestSince', since);
       scanDone = true;
       notifyListeners();
+      if (Platform.isAndroid) await reconcileGallery();
       unawaited(pruneMissingSources());
     } catch (e) {
       debugPrint('scan failed: $e');
@@ -1065,7 +1105,7 @@ class AppState extends ChangeNotifier {
   void _addIncoming(List<IncomingFile> files) {
     var added = false;
     for (final f in files) {
-      if (_photos.containsKey(f.id) || _excludedLibraryIds.contains(f.id)) continue;
+      if (_photos.containsKey(f.id) || _trash.containsKey(f.id) || _excludedLibraryIds.contains(f.id)) continue;
       _photos[f.id] = _withDefaultBase(Photo(id: f.id, name: f.name, addedMs: f.addedMs, uri: f.uri, path: f.path));
       if (frozen) _held.add(f.id);
       added = true;
@@ -1254,8 +1294,7 @@ class AppState extends ChangeNotifier {
   /// own files are not touched. Unlike [removeFromLibrary] there is nothing to undo: the picture cannot be shown any more.
   void removeUnopenable(Photo ph) {
     if (_photos.remove(ph.id) == null) return;
-    unawaited(sessions.close(ph.id));
-    _tryDelete(ph.previewPath);
+    _forget(ph);
     changed();
     showToast('已移除「${ph.title}」');
   }
@@ -1272,6 +1311,7 @@ class AppState extends ChangeNotifier {
     try {
       bool candidate(Photo ph) =>
           (ph.status == PhotoStatus.done || ph.status == PhotoStatus.failed) &&
+          !(Platform.isAndroid && ph.uri != null) &&
           ph.kind == PhotoKind.photo &&
           ph.path != null &&
           !ph.id.startsWith('ftp:arr:') &&
@@ -1287,8 +1327,7 @@ class AppState extends ChangeNotifier {
         final ph = _photos[id];
         if (ph == null || !candidate(ph) || sessions.current == id) continue; // changed while the batch ran / open in the editor right now
         _photos.remove(id);
-        _tryDelete(ph.previewPath);
-        unawaited(sessions.close(id));
+        _forget(ph);
         n++;
       }
       if (n > 0) {
@@ -1305,7 +1344,6 @@ class AppState extends ChangeNotifier {
   }
 
   /// Debug builds only (DebugOpen `{"purgeCaptures":true}`): removes every in-app capture (`cap:` ids) and its private files from the library.
-  /// The library has no delete action; this is how test shots are cleaned up on a device.
   int purgeCaptures() {
     final ids = _photos.keys.where((k) => k.startsWith('cap:')).toList();
     for (final id in ids) {
@@ -1356,7 +1394,7 @@ class AppState extends ChangeNotifier {
     importing = true;
     notifyListeners();
     try {
-      final known = _photos.keys.toList();
+      final known = [..._photos.keys, ..._trash.keys];
       final items = await (pickBackend?.call(source, known) ?? pickerSource.pickItems(source: source, known: known));
       if (items.isEmpty) return null;
       final fresh = <IncomingFile>[];
@@ -1364,6 +1402,11 @@ class AppState extends ChangeNotifier {
       String? only;
       for (final it in items) {
         ingestLog('picked ${it.name}: ${it.dup ? 'already in library' : it.error ?? 'copied'}');
+        if (_trash.containsKey(it.key)) {
+          _discard(it.file?.path);
+          showToast('这张照片在最近删除中，请先恢复');
+          continue;
+        }
         final existing = _existingFor(it.key);
         if (existing != null) {
           dups++;
@@ -1407,8 +1450,14 @@ class AppState extends ChangeNotifier {
   void useFoldersForTest(Directory docs) {
     _docs = docs;
     _cache = Directory(p.join(docs.path, 'cache'));
+    previews = Directory(p.join(docs.path, 'previews'));
+    merged = Directory(p.join(docs.path, 'merged'));
+    liveDir = Directory(p.join(docs.path, 'live'));
     inbox = Directory(p.join(docs.path, 'inbox'));
   }
+
+  @visibleForTesting
+  Future<void> loadLibraryForTest() => _loadLibrary();
 
   void simulatePhotoForTest(Object idOrPhoto) {
     final ph = idOrPhoto is Photo ? idOrPhoto : Photo(id: idOrPhoto as String, name: idOrPhoto, addedMs: 1, status: PhotoStatus.done);
@@ -1654,7 +1703,7 @@ class AppState extends ChangeNotifier {
   Future<void> whenCommitsDone() => Future.wait(_commitsInFlight.toList());
 
   Future<void> _commitEdit(Photo ph) async {
-    ph.exported = false;
+    if (!identical(_photos[ph.id], ph)) return;
     changed();
     if (isDemo || !nativeOk || ph.previewPath == null) return;
     try {
@@ -2656,6 +2705,7 @@ class AppState extends ChangeNotifier {
   Future<void> refreshFtpStatus() async {
     try {
       final st = await ftpBackend.status();
+      _ftpRoot = st.root;
       ftpRunning = st.running;
       ftpClients = st.clients;
       ftpAuthenticated = st.authenticated;
@@ -2833,29 +2883,35 @@ class AppState extends ChangeNotifier {
   bool _ingestFtpFiles(List<IncomingFile> files) {
     var added = false;
     for (final f in files) {
-      if (_excludedLibraryIds.contains(f.id)) continue;
-      if (_photos.values.any((e) => e.id == f.id || e.pairedJpeg == f.path)) continue;
+      if (_excludedLibraryIds.contains(f.id) || _trash.containsKey(f.id)) continue;
+      if (_photos.values.any((e) => e.id == f.id || (f.path != null && (e.path == f.path || e.pairedJpeg == f.path)))) continue;
       final stem = pairStem(f.name);
+      bool sameShot(Photo other) => _isWireless(other.id) && pairStem(other.name) == stem &&
+          (other.uri == null) == (f.uri == null) &&
+          (other.path == null || f.path == null || p.dirname(other.path!) == p.dirname(f.path!));
       if (isJpegName(f.name)) {
-        final raw = _photos.values.where((e) => _isWireless(e.id) && isRawName(e.name) && pairStem(e.name) == stem);
+        final raw = _photos.values.where((e) => sameShot(e) && isRawName(e.name) && e.pairedJpeg == null);
         if (raw.isNotEmpty) {
           final r = raw.first;
           r.pairedJpeg = f.path;
+          r.pairedJpegUri = f.uri;
           if (r.status != PhotoStatus.done) r.previewPath = f.path;
           added = true;
           continue;
         }
       }
       String? pair;
+      String? pairUri;
       if (isRawName(f.name)) {
-        final jpg =
-            _photos.values.where((e) => _isWireless(e.id) && isJpegName(e.name) && pairStem(e.name) == stem).toList();
+        final jpg = _photos.values.where((e) => sameShot(e) && isJpegName(e.name)).take(1).toList();
         for (final j in jpg) {
           pair = j.path;
+          pairUri = j.uri;
           _photos.remove(j.id);
         }
       }
-      final ph = Photo(id: f.id, name: f.name, addedMs: f.addedMs, path: f.path, pairedJpeg: pair, previewPath: pair);
+      final ph = Photo(id: f.id, name: f.name, addedMs: f.addedMs, path: f.path, uri: f.uri,
+          pairedJpeg: pair, pairedJpegUri: pairUri, previewPath: pair);
       if (frozen) _held.add(f.id);
       _photos[f.id] = _withDefaultBase(ph);
       added = true;

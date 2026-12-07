@@ -29,21 +29,9 @@ the Android "RAW takes 3-10 s" watchdog is not needed (RAW delivery is one callb
 Android behaviour: a foreground service runs a small upload-oriented FTP server (RFC 959 + EPSV + MLSD/SIZE/MDTM subset: USER PASS PWD CWD TYPE PASV EPSV PORT EPRT LIST/NLST/MLSD STOR/APPE/STOU SIZE MDTM MKD RNFR/RNTO; RETR / DELE refused)
 on a configurable port (default 2121) with a user/password; the camera (Sony / Fujifilm / Nikon FTP transfer) pushes files into an inbox; events `clients start progress done failed state`; status = running, clients, port, addresses (hotspot detection by interface name), error.
 
-iOS constraints: no foreground service; an app has about 30 s after it goes to the background (`UIApplication.beginBackgroundTask`), then it is suspended and its sockets stop. The listener can only serve while the app is in the foreground
-(keep the screen awake with `isIdleTimerDisabled` while the transfer screen is open, `UIBackgroundModes` does not include a legitimate mode for an FTP server). Local network: iOS 14+ shows the Local Network prompt
-(`NSLocalNetworkUsageDescription`, `NSBonjourServices` only if Bonjour is used).
+Dapple publishes Android FTP uploads through MediaStore in `DCIM/Dapple/Originals`. On iOS, `ForegroundFtp` accepts authenticated passive FTP (PASV/EPSV), stages each upload in temporary storage, then renames the complete file into `Documents/Originals`. Keep Dapple in the foreground during reception.
 
-| Kotlin | iOS |
-|---|---|
-| `ServerSocket` + threads | `Network.framework` `NWListener` (TCP, port from `start`), one `NWConnection` per control connection; PASV / EPSV data listeners on ephemeral `NWListener`s; Swift concurrency per connection |
-| command table in `FtpServer.kt` | port it 1:1 (it is 300 lines of line-oriented protocol); state machine unchanged, UTF-8 `FEAT` reply identical |
-| inbox directory | app `Documents/ftp_inbox` (visible in Files); `listInbox` = directory listing; `done` event after `STOR` completes (size check vs `SIZE` when the camera sends it) |
-| addresses (`wlan0`, hotspot `ap0`) | `getifaddrs` (`en0` Wi-Fi, `bridge100` personal hotspot) |
-| `status`, `events` stream | `dapple/ftp` MethodChannel + `dapple/ftp_events` EventChannel with the same maps |
-| camera apps that drop files in the gallery (Sony Creators' App, Imaging Edge Mobile, Fujifilm XApp) | already covered by PhotoKit ingest (they save to Photos); this is the main iOS path |
-
-Alternative for tethered cameras: `ImageCaptureCore` (`ICDeviceBrowser`, USB PTP) lists and downloads from a camera attached by Lightning/USB-C (no server needed); `dapple/media_events` can carry its arrivals.
-Recommendation: ship PhotoKit first (done), then ImageCaptureCore (USB, reliable), then the FTP listener as foreground only.
+Open Files → On My iPhone or iPad → Dapple → Originals, or connect by USB and select Dapple under Files in Finder or Apple Devices. Indexes live in Application Support and previews live in Caches.
 
 ## 3. Codec capability layer (Android: `CodecCatalog.kt`, `CodecLadder.kt`, `CodecSelfTest.kt`, `CodecManager.kt`; `docs/engine/codec-capability.md`)
 

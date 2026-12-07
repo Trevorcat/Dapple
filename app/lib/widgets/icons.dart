@@ -41,6 +41,7 @@ enum DI {
   viewfinder,
   spinner,
   star,
+  heart,
   play,
   check,
   close,
@@ -376,6 +377,11 @@ class _IconPainter extends CustomPainter {
           ..strokeWidth = 3
           ..strokeCap = StrokeCap.round;
         canvas.drawArc(Rect.fromCircle(center: const Offset(12, 12), radius: 8.5), -math.pi / 2, math.pi * 1.5, false, p);
+        break;
+      case DI.heart:
+        final heart = Path()..moveTo(12,21)..cubicTo(10,19,2,14,2,8)..cubicTo(2,2,9,1,12,6)
+          ..cubicTo(15,1,22,2,22,8)..cubicTo(22,14,14,19,12,21)..close();
+        canvas.drawPath(heart, filled ? fill : line);
         break;
       case DI.star:
         final path = Path();

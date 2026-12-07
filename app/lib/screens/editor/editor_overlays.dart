@@ -55,6 +55,8 @@ class EditorTopBar extends StatelessWidget {
     this.moreAnchorKey,
   });
 
+  /// Key around the 更多 button (a GlobalKey from the editor: its menu hangs from the button).
+
   /// The editor: when set, the bar carries the crop button (裁切's entry; it is not a dock category).
   final EditorController? ctl;
 

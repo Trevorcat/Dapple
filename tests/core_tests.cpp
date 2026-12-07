@@ -723,7 +723,7 @@ double jsonNumber(const std::string& json, const std::string& key) {
 
 void testAllKeys() {
   const auto entries = schemaEntries();
-  CHECK(entries.size() == 90);  // 75 contract keys (incl. hdr) + lookStrength, toneStrength, lutAmount + 11 film keys (6 + film_shoot, film_print, film_black, film_latitude, film_wb, film_skin)
+  CHECK(entries.size() == 91);  // 75 contract keys (incl. hdr) + lookStrength, toneStrength, lutAmount + 12 film keys (7 incl. film_scan_sat + film_shoot, film_print, film_black, film_latitude, film_wb, film_skin)
   for (const std::string& k : contractKeys()) {
     const bool found = std::any_of(entries.begin(), entries.end(), [&](const SchemaEntry& e) { return e.key == k; });
     CHECK(found);

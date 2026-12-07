@@ -1,8 +1,7 @@
 # Platform interface (Dart) for the Android-only native features
 
 Code: `app/lib/platform/platform_services.dart` (interfaces, Android implementation, graceful stubs), `app/lib/platform/ios_services.dart`
-(iOS implementation). Nothing in `app_state.dart` uses it yet (see "Wiring" below): the existing channel classes stay the Android
-implementations, unchanged.
+(iOS implementation). See Wiring below for the app entry points.
 
 `PlatformServices.current` returns one object per process (`android`, `ios`, or `host` for desktop tests; replaceable in tests):
 
@@ -10,7 +9,7 @@ implementations, unchanged.
 |---|---|---|---|---|
 | Photo library / ingest | `MediaLibrary` (`source` = `IngestSource`, `permissionGranted/requestPermission`, `copyToFile`, `pick(inbox)`, `saveToLibrary`) | MediaStore (`dapple/media`: `queryNew`, `copyToFile`, `saveToGallery`), document picker | **PhotoKit** (`DappleEnginePlugin.swift`): full and limited access, listing by creation date, RAW / ProRAW DNG preferred over the JPEG of a pair, HEIC converted to JPEG on copy, save into album "Dapple", change notifications, system photo picker (`PHPicker`, no permission) for import | optional: ImageCaptureCore (USB tethering) as a second source |
 | Phone camera capture | `CaptureBackend` (`available`, `permission`, `capture`, `saveToGallery`) | CameraX + DNG (`dapple/capture`) | `NullCaptureBackend`: `available == false`, `capture()` returns null, permission `denied` | AVFoundation: `AVCapturePhotoOutput` with ProRAW (`appleProRAWEnabled`) or Bayer RAW (`availableRawPhotoPixelFormatTypes`), DNG written by `fileDataRepresentation()` |
-| Camera -> phone transfer | `FtpBackend` (`start/stop/status/listInbox/events`) | FTP server service (`dapple/ftp`, `dapple/ftp_events`) | `NullFtpBackend`: `status().error == 'unsupported'`, no events | Network.framework FTP/PTP-IP listener in a background-capable task (iOS limits: no long-running server in background); or Image Capture / USB `ImageCaptureCore` for tethered |
+| Camera -> phone transfer | `FtpBackend` (start, stop, status, listInbox, events) | FTP foreground service and MediaStore in `DCIM/Dapple/Originals` | Foreground passive FTP into `Documents/Originals` | Wired import uses ImageCaptureCore |
 | Video / codec layer | `VideoPlatform` (`available`, `listVideos`, `probe`, `codecReport`, `capabilities`) | `LiveBridge` + CodecLadder (`dapple/live`) | `NullVideoPlatform`: empty results, `available == false` | VideoToolbox (`VTDecompressionSession`, `VTCompressionSession`: HEVC Main10 / H.264) + AVAssetReader/Writer; ladder = same rungs, self-test cached per OS build; Live Photo pairing through PhotoKit |
 | Share | `ShareService` (existing) | share sheet, open app by package | `share_plus` (UIActivityViewController) already works; `openApp` returns false | URL schemes allow-list in Info.plist (`LSApplicationQueriesSchemes`) |
 | GPU view | `gpuView` flag (`dapple/view` texture) | Vulkan swapchain into a Flutter `SurfaceProducer` | false: readback path (`EditorEngine`) | `FlutterTexture` backed by an IOSurface/CVPixelBuffer, drawn by `hal::CommandList::copyImageToExternal` (already implemented in the Metal HAL: RGBA8 blit, BGRA8 swizzle kernel) |
@@ -28,7 +27,7 @@ implementations, unchanged.
 
 ## Wiring (done in `app_state.dart` / `ingest.dart` / `media_permission.dart`, three one-line gates + the iOS branches)
 
-* `app_state.dart`: `refreshPermission`, `requestPermission` and `scan` accept `Platform.isIOS` next to `Platform.isAndroid` (the FTP / Live / MotionPhoto gates stay Android only).
+* `app_state.dart`: `refreshPermission`, `requestPermission` and `scan` accept `Platform.isIOS` next to `Platform.isAndroid`. FTP selects its backend through `PlatformServices.current.wirelessTransfer`.
 * `media_permission.dart`: on iOS `isGranted()` / `request()` call `dapple/photos` (`authorizationStatus`, `requestAuthorization`; `limited` counts as granted, `MediaPermission.presentLimitedPicker()` widens the selection).
 * `ingest.dart`: `MediaStoreIngestSource.scan` / `changes` also run on iOS (same channel names, PhotoKit behind them); `PickerIngestSource.pick()` uses `PHPicker` on iOS and copies the originals (RAW first) into the inbox.
 * `IosDebugOpen` / `IosAutotest` (`app/lib/platform/`): simulator / device test hooks only (marker file `Documents/DAPPLE_OPEN`, `--dart-define=DAPPLE_IOS_AUTOTEST=true`).

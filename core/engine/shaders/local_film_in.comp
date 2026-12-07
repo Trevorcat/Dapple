@@ -22,7 +22,7 @@ layout(std140, binding = 0) uniform P {
   vec4 wC;
 } u;
 layout(binding = 1) uniform sampler2D uSrc;
-layout(binding = 2, rgba32f) uniform writeonly image2D uOut;
+layout(binding = 2, rgba16f) uniform writeonly image2D uOut;
 #define LB_DESC 3
 #define LB_PLANES 4
 #define LB_AUX0 5
@@ -109,5 +109,5 @@ void main() {
     imageStore(uAux0, p, K0);
     imageStore(uAux1, p, K1);
   }
-  imageStore(uOut, p, vec4(v / g, 1.0));
+  imageStore(uOut, p, vec4(min(v / g, vec3(65504.0)), 1.0));
 }

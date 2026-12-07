@@ -50,12 +50,13 @@ struct Film {
   bool displayRef = false;        // the source is display-referred (JPEG / PNG / HEIC): the inverse camera rendering goes in front of the film
   bool displayPlain = true;       // DisplayStages (master / RGB curves, look LUT) are the identity
   float strength = 1.f;           // film strength 0..1 (the film frame is blended with the normal render when < 1)
-  std::string stock, paper;
+  std::string stock, paper, scanner;
   float filmEv = 0.f;             // film_exp + the film exposure of the automatic match
   float printEv = 0.f;            // print exposure (EditParams::filmPrintEv)
   float black = 0.f;              // paper black (EditParams::filmBlack)
   float sceneX = 0.f, sceneY = 0.f, adapt = 1.f;  // film white balance: assumed scene illuminant xy and degree of adaptation
   float warmth = 0.f, tint = 0.f, grainPct = 100.f, halationPct = 100.f;
+  float scanSat = 0.f;            // EditParams::filmScanSat
   float formatScale = 1.f;
   int quality = 2;                // 0 off, 1 interactive, 2 full
   bool keepGrain = false;
@@ -82,6 +83,7 @@ struct Blocks {
   Warp warp;
   float gain[3] = {1.f, 1.f, 1.f};  // white balance * exposure, applied to the source before the tone stage (the film's input gain)
   Hdr hdr;
+  Hdr filmFit;  // v8: the scene range fit in front of the film (point::filmFitBind): the same field and curve as `hdr`, applied to the film's input only
   float lookGrain = 0.f;      // the look's grain (slider units) the Grain block adds (0 when a film at full strength brings its own)
   float spatialScale = 1.f;   // radii scale of the neighbourhood stages (full-picture long edge / 2048; region, region source applied)
   // GPU export of a downscaled picture: extra output sharpening after the Lanczos resize (EngineSession::exportGpu); makes the graph contain a

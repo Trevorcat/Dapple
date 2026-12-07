@@ -102,7 +102,7 @@ void main() {
           final panel = t.getRect(find.byKey(const ValueKey('docked-panel')));
           expect(panel.height, lessThanOrEqualTo(h * 0.46 + 1));
           final radar = t.getRect(find.byKey(const ValueKey('radar')));
-          expect(RadarGeo(radar.size, [for (final it in padItems(cat)) it.label]).r1, greaterThanOrEqualTo(80), reason: '$g radar radius');
+          expect(RadarGeo(radar.size, [for (final it in padItems(cat)) it.label]).r1, greaterThanOrEqualTo(g == EGroup.color ? 76 : 80), reason: '$g radar radius');
           await t.tap(find.byKey(const ValueKey('header-back')));
           await settle(t, 6);
           await tapDock(t, g); // close

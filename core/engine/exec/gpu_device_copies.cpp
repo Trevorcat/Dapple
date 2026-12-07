@@ -305,9 +305,9 @@ std::shared_ptr<DeviceBuffer> Executor::ensureGeoAux(const GpuRun& in, int& warp
   const point::Blocks& P = in.frame;
   std::vector<float> data;
   std::uint64_t key = 0;
-  if (P.hdr.active()) {
-    data = P.hdr.field->g;
-    key = P.hdr.field->id;
+  if (const point::Hdr* H = P.hdr.active() ? &P.hdr : P.filmFit.active() ? &P.filmFit : nullptr) {  // the HDR gain field, or the film's scene range fit (same field type)
+    data = H->field->g;
+    key = H->field->id;
   }
   if (P.warp.active()) {
     key = key * 1099511628211ull ^ (P.warp.field->id * 0x9E3779B97F4A7C15ull + 0x5245534841504555ull);  // "RESHAPE"
@@ -391,6 +391,7 @@ bool Executor::filmResolve(const GpuRun& in, filmnode::FilmResolved& r) {
   a.lib = lib.get();
   a.stock = f.stock.c_str();
   a.paper = f.paper.c_str();
+  a.scanner = f.scanner.c_str();
   for (int c = 0; c < 3; ++c) a.gain[c] = in.frame.gain[c];
   a.filmExposure = f.filmEv;
   a.printEv = f.printEv;
@@ -400,6 +401,7 @@ bool Executor::filmResolve(const GpuRun& in, filmnode::FilmResolved& r) {
   a.adapt = f.adapt;
   a.warmth = f.warmth;
   a.tint = f.tint;
+  a.scanSat = f.scanSat;
   a.grainPct = f.grainPct;
   a.halationPct = f.halationPct;
   a.formatScale = f.formatScale;
@@ -418,7 +420,7 @@ bool Executor::filmResolve(const GpuRun& in, filmnode::FilmResolved& r) {
   // (the repaint hook fires then); frame fields come from this frame, everything the tables depend on from the previous one, so nothing is baked here.
   // An interactive frame never bakes the 33^3 print table: it takes the exact one when cached, else the coarse 17^3 of its own values.
   if (r.quality == 1 && !deterministicMode()) r.coarse = 1;
-  if (r.quality == 1 && haveLastFilmR_ && (r.stock != lastFilmR_.stock || r.paper != lastFilmR_.paper) && !filmnode::tablesCachedFor(r) && !deterministicMode()) {
+  if (r.quality == 1 && haveLastFilmR_ && (r.stock != lastFilmR_.stock || r.paper != lastFilmR_.paper || r.scanner != lastFilmR_.scanner) && !filmnode::tablesCachedFor(r) && !deterministicMode()) {
     const char* off = std::getenv("DAPPLE_FILM_STOCK_FALLBACK");
     if (filmnode::stockTablesReady(r)) {
       // the stock's raw + curves tables are cached: the frame shows its OWN stock, its coarse print table is a ~25 ms bake; the exact tables of
@@ -435,6 +437,7 @@ bool Executor::filmResolve(const GpuRun& in, filmnode::FilmResolved& r) {
       r = fb;
     }
   }
+  r.fitGpu = in.frame.filmFit.active() ? 1 : 0;  // the film input (film_src) carries the packed scene range fit terms in its alpha
   std::string why;
   if (!filmnode::filmGpuSupported(r, why)) return fail(GpuReason::FilmEffect, why);
   return true;

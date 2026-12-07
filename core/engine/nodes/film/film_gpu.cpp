@@ -74,6 +74,7 @@ struct DyeU {                  // film_dye.comp
   std::int32_t dim[4], rad[4], tr[4], tp[4];
   float ln[4];
   std::uint32_t stream[4];
+  std::int32_t rad1[4], rad2[4];
 };
 struct PostU {
   std::int32_t dim[4], org[4];
@@ -106,6 +107,11 @@ PointU pointUniforms(const FilmResolved& r, const GpuFilmTables& tb, int w, int 
   u.misc[0] = tb.curveInvDx;
   u.misc[1] = 1.f;
   u.misc[2] = r.displayRef ? 1.f : 0.f;  // display-referred source: film_point.comp drInverse in front of the input matrix
+  // the scene range fit (film_point.comp fitApply) rides in the unused w components: weights of the neutral axis in m0.w m1.w m2.w, neutral offsets in dq0.w dq1.w dq2.w,
+  // dq3.w = 1 when the input carries the packed terms (the uniform block is at its 256-byte limit)
+  u.m0[3] = tb.fitW[0], u.m1[3] = tb.fitW[1], u.m2[3] = tb.fitW[2];
+  u.dq[0][3] = tb.fitK[0], u.dq[1][3] = tb.fitK[1], u.dq[2][3] = tb.fitK[2];
+  u.dq[3][3] = r.fitGpu ? 1.f : 0.f;
   return u;
 }
 
@@ -209,7 +215,7 @@ struct Mix {
       if (g.sigma < 3.0) {
         fd::gaussTaps(g.sigma, taps, rr);
       } else {
-        rr = int(std::ceil(4.0 * sl));
+        rr = fd::wideGaussRadius(sl);
         std::vector<double> t(std::size_t(rr) + 1);
         double sum = 0;
         for (int i = 0; i <= rr; ++i) {
@@ -297,6 +303,7 @@ bool v3Direct(const hal::Device& d) {
   if (o >= 0) return o == 1;
   const int v = g_v3Verdict.load();  // the measured verdict of this device (cached with the probe); no rule on platform or vendor
   if (v >= 0) return v == 1;
+  if (d.caps().vendorId == 0x106b) return false;  // Apple GPUs (unified memory, but threadgroup memory is fast): the staged, register-blocked pass is 2x faster (M1)
   return d.caps().unifiedMemory;  // before the measurement: the rule measured on Adreno
 }
 struct Mix3 {
@@ -360,8 +367,20 @@ struct Mix3 {
       return dst;
     }
     H acc = -1;
-    for (std::size_t j0 = 0; j0 < nj; j0 += 4) {
-      const int nc = int(std::min<std::size_t>(4, nj - j0));
+    const bool staged = !v3Direct(r.dev);
+    auto slotRadius = [&](std::size_t j) {
+      int rj = 0;
+      for (int c = 0; c < 3; ++c)
+        if (j < comps[c].size()) rj = std::max(rj, comps[c][j].r);
+      return rj;
+    };
+    for (std::size_t j0 = 0, step = 0; j0 < nj; j0 += step) {
+      // a chunk of up to four slots; with the staged passes the narrow slots (radius <= 4) and the wide ones go to different chunks
+      auto radiusClass = [&](std::size_t j) { const int rj = slotRadius(j); return rj <= 4 ? 0 : 1; };
+      int nc = 1;
+      while (nc < 4 && j0 + std::size_t(nc) < nj && (!staged || radiusClass(j0 + std::size_t(nc)) == radiusClass(j0))) ++nc;
+      step = std::size_t(nc);
+      const bool fused = staged && radiusClass(j0) == 0 && nc >= 2;  // a single narrow slot is not faster fused
       Mix3U hu = base, vu = base;
       float* ht = tapTable(nc * 20, hu.dim[3]);
       float* vt = tapTable(nc * 20, vu.dim[3]);
@@ -401,10 +420,20 @@ struct Mix3 {
       hu.dim[2] = vu.dim[2] = R;
       vu.sz[2] = r.lx;
       vu.sz[3] = r.ly;
+      if (fused) {  // narrow slots (radius <= 4): horizontal and vertical FIR in one pass, no intermediate planes (film_mix3.comp MODE 4)
+        const bool first = j0 == 0;
+        const H A = first ? src : acc;
+        const H dst = img(w, h);
+        vu.org[2] = hu.dim[3];
+        pass("film_hv3", {{0, nc}, {1, first ? 1 : 0}, {2, first && hasUp ? 1 : 0}, {4, upSame ? 1 : 0}}, vu,
+             {GpuGraph::R(src), GpuGraph::R(A), GpuGraph::R(first && hasUp ? up : A), GpuGraph::W(dst), GpuGraph::R(tapsH)}, w, h);
+        acc = dst;
+        continue;
+      }
       H t[4];
       for (int jj = 0; jj < 4; ++jj) t[jj] = r.g.transient(hal::Format::RGBA16F, std::uint32_t(jj < nc ? w : 1), std::uint32_t(jj < nc ? h : 1));
       pass("film_h3", {{0, nc}}, hu,
-           {GpuGraph::R(src), GpuGraph::W(t[0]), GpuGraph::W(t[1]), GpuGraph::W(t[2]), GpuGraph::W(t[3]), GpuGraph::R(tapsH)}, w, h);
+           {GpuGraph::R(src), GpuGraph::W(t[0]), GpuGraph::W(t[1]), GpuGraph::W(t[2]), GpuGraph::W(t[3]), GpuGraph::R(tapsH)}, (w + 3) / 4, h);
       const bool first = j0 == 0;
       const H A = first ? src : acc;
       const H dst = img(w, h);
@@ -412,7 +441,7 @@ struct Mix3 {
       pass("film_v3", {{0, nc}, {1, first ? 1 : 0}, {2, first && hasUp ? 1 : 0}, {3, v3Direct(r.dev) ? 1 : 0}, {4, upSame ? 1 : 0}}, vu,
            {GpuGraph::R(t[0]), GpuGraph::R(nc > 1 ? t[1] : d), GpuGraph::R(nc > 2 ? t[2] : d), GpuGraph::R(nc > 3 ? t[3] : d), GpuGraph::R(A),
             GpuGraph::R(first && hasUp ? up : A), GpuGraph::W(dst), GpuGraph::R(tapsH)},
-           w, h);
+           w, v3Direct(r.dev) ? h : (h + 3) / 4);  // the staged pass computes four rows per thread
       acc = dst;
     }
     return acc;
@@ -427,6 +456,7 @@ struct Mix3 {
       for (int c = 0; c < 3; ++c) out[c] = per[c][std::size_t(k)];
     }
   };
+  static constexpr double faintWeight() { return 0.003; }
   static Plan plan(int W, int Hh, const fd::Mixture* mix, bool half, bool fastLow) {
     Plan pn;
     pn.half = half;
@@ -453,8 +483,11 @@ struct Mix3 {
         Comp3 lc;
         int k = 0;
         double sl = g.sigma;
-        if (g.sigma >= lowCut) {
-          k = int(std::floor(std::log2(g.sigma / kMinLowSigma)));
+        // a faint wide component (weight < 0.3 %: the tails of the halation mixtures) goes to the half-resolution level as soon as its sigma allows (GPU only,
+        // the same rule as the interactive tier: its share of the output is below 0.1 % of the range, and it costs 27 taps of a full-resolution pass)
+        const bool faint = !half && g.w < faintWeight() && g.sigma >= 2.0;
+        if (g.sigma >= lowCut || faint) {
+          k = int(std::floor(std::log2(g.sigma / (faint ? std::min(kMinLowSigma, 1.0) : kMinLowSigma))));
           k = std::clamp(k, half ? 1 : 0, avail);
           if (k > 0) {
             const double f = double(1 << std::min(k, 30));
@@ -463,10 +496,10 @@ struct Mix3 {
         }
         std::vector<float> taps;
         int rr;
-        if (g.sigma < lowCut) {
+        if (g.sigma < lowCut && !faint) {
           fd::gaussTaps(g.sigma, taps, rr);
         } else {
-          rr = int(std::ceil(4.0 * sl));
+          rr = fd::wideGaussRadius(sl);
           std::vector<double> t(std::size_t(rr) + 1);
           double sum = 0;
           for (int i = 0; i <= rr; ++i) {
@@ -618,8 +651,8 @@ H fir4(gpu::GpuRecorder& r, H in, int w, int h, const Taps& t) {
   for (int i = 0; i <= t.r; ++i) u.taps[i] = t.w[std::size_t(i)];
   const H tmp = r.g.transient(hal::Format::RGBA16F, std::uint32_t(w), std::uint32_t(h));
   const H out = r.g.transient(hal::Format::RGBA16F, std::uint32_t(w), std::uint32_t(h));
-  r.g.dispatch("film_f4h", ph, {GpuGraph::R(in), GpuGraph::W(tmp)}, r.gx(w), r.gy(h), &u, sizeof u);
-  r.g.dispatch("film_f4v", pv, {GpuGraph::R(tmp), GpuGraph::W(out)}, r.gx(w), r.gy(h), &u, sizeof u);
+  r.g.dispatch("film_f4h", ph, {GpuGraph::R(in), GpuGraph::W(tmp)}, r.gx((w + 3) / 4), r.gy(h), &u, sizeof u);
+  r.g.dispatch("film_f4v", pv, {GpuGraph::R(tmp), GpuGraph::W(out)}, r.gx(w), r.gy((h + 3) / 4), &u, sizeof u);
   return out;
 }
 
@@ -669,6 +702,28 @@ H applyBoost(gpu::GpuRecorder& r, H E, int w, int h, const fd::SpatialPlan& pl) 
 
 }  // namespace
 
+// float -> half bits (round to nearest even, saturating): the raw exposure table is stored as RGBA16F (values 0.05 .. 10, 11-bit mantissa)
+std::uint16_t floatToHalfBits(float f) {
+  std::uint32_t b;
+  std::memcpy(&b, &f, 4);
+  const std::uint32_t s = (b >> 16) & 0x8000u;
+  b &= 0x7FFFFFFFu;
+  if (b >= 0x477FF000u) return std::uint16_t(s | 0x7BFFu);
+  if (b < 0x33000001u) return std::uint16_t(s);
+  if (b < 0x38800000u) {
+    const int sh = 126 - int(b >> 23);
+    const std::uint32_t m = (b & 0x7FFFFFu) | 0x800000u;
+    std::uint32_t r = m >> (sh + 1);
+    const std::uint32_t rem = m & ((1u << (sh + 1)) - 1), half = 1u << sh;
+    if (rem > half || (rem == half && (r & 1u))) ++r;
+    return std::uint16_t(s | r);
+  }
+  std::uint32_t r = (b - 0x38000000u) >> 13;
+  const std::uint32_t rem = b & 0x1FFFu;
+  if (rem > 0x1000u || (rem == 0x1000u && (r & 1u))) ++r;
+  return std::uint16_t(s | r);
+}
+
 bool uploadGpuTables(gpu::Core& core, const FilmTablesHandle& tb, GpuFilmTables& out, std::string& err) {
   hal::Device& dev = core.dev();
   const fd::FilmTables& raw = tb.raw->t;
@@ -678,6 +733,14 @@ bool uploadGpuTables(gpu::Core& core, const FilmTablesHandle& tb, GpuFilmTables&
   out.curveN = cur.curveN;
   out.lutN = pr.lutN;
   std::copy(raw.mIn, raw.mIn + 12, out.mIn);
+  {  // the neutral axis of the film's log exposure for the scene range fit (dapple/film_fit.h)
+    fd::KView v{};
+    v.mIn = raw.mIn;
+    v.rawN = raw.rawN;
+    v.rawStride = raw.rawN + 2;
+    v.raw = raw.raw.data();
+    fd::fitNeutral(v, out.fitW, out.fitK);
+  }
   std::copy(cur.gamma, cur.gamma + 4, out.gamma);
   out.curveX0 = cur.curveX0;
   out.curveInvDx = cur.curveInvDx;
@@ -692,7 +755,7 @@ bool uploadGpuTables(gpu::Core& core, const FilmTablesHandle& tb, GpuFilmTables&
   const std::uint64_t l1Bytes = split ? pr.lut1.size() * 4 : 0, l3Bytes = split ? pr.lut3.size() * 4 : 0,
                       pcBytes = split ? pr.paperCurve.size() * 4 : 0;
   const std::uint32_t rp = std::uint32_t(raw.rawN + 2);
-  if (dev.createImage({hal::Format::RGBA32F, rp, rp, 1}, &out.raw) != hal::Status::Ok ||
+  if (dev.createImage({hal::Format::RGBA16F, rp, rp, 1}, &out.raw) != hal::Status::Ok ||
       dev.createImage({hal::Format::RGBA32F, std::uint32_t(pr.lutN), std::uint32_t(pr.lutN), std::uint32_t(pr.lutN)}, &out.lut) != hal::Status::Ok ||
       dev.createBuffer({curveBytes, hal::MemKind::DeviceLocal, true}, &out.curves) != hal::Status::Ok ||
       dev.createBuffer({decBytes, hal::MemKind::DeviceLocal, true}, &out.decode) != hal::Status::Ok)
@@ -714,7 +777,7 @@ bool uploadGpuTables(gpu::Core& core, const FilmTablesHandle& tb, GpuFilmTables&
   if (!core.ensureStaging(cl->slot(), rawBytes + lutBytes + curveBytes + decBytes + l1Bytes + l3Bytes + pcBytes + 1024, err)) return false;
   gpu::SlotRes& s = core.slot(cl->slot());
   auto* base = static_cast<std::uint8_t*>(s.staging.mapped);
-  std::memcpy(base, raw.raw.data(), rawBytes);
+  for (std::size_t i = 0; i < raw.raw.size(); ++i) reinterpret_cast<std::uint16_t*>(base)[i] = floatToHalfBits(raw.raw[i]);
   std::memcpy(base + rawBytes, pr.lut.data(), lutBytes);
   std::memcpy(base + rawBytes + lutBytes, cur.dn.data(), cur.dn.size() * 4);
   std::memcpy(base + rawBytes + lutBytes + cur.dn.size() * 4, cur.d0.data(), cur.d0.size() * 4);
@@ -842,7 +905,8 @@ bool uploadGpuPlan(gpu::Core& core, const FilmResolved& res, GpuFilmPlanRes& out
   hal::Device& dev = core.dev();
   const int N = gp.ch[0].tableN;
   const std::size_t per = std::size_t(N + 2) * 4;
-  const std::uint64_t bytes = per * 2 * 3 * 4;
+  const std::size_t normFloats = std::size_t(fd::kNormalQuantileCells) + 2;  // the quantile table of film_grain.comp follows the per-channel tables
+  const std::uint64_t bytes = (per * 2 * 3 + normFloats) * 4;
   if (dev.createBuffer({bytes, hal::MemKind::DeviceLocal, true}, &out.grainTab) != hal::Status::Ok) return err = dev.lastError(), false;
   auto cl = dev.begin();
   if (!cl || !core.ensureStaging(cl->slot(), bytes, err)) return false;
@@ -851,6 +915,7 @@ bool uploadGpuPlan(gpu::Core& core, const FilmResolved& res, GpuFilmPlanRes& out
     std::memcpy(dst + std::size_t(c) * 2 * per, gp.ch[c].inv.data(), per * 4);
     std::memcpy(dst + std::size_t(c) * 2 * per + per, gp.ch[c].merged.data(), per * 4);
   }
+  std::memcpy(dst + 6 * per, fd::normalQuantileTable(), normFloats * 4);
   GpuGraph g(dev, core.pool());
   g.copyBufferToBuffer(core.slot(cl->slot()).staging, g.externalBuf(out.grainTab), bytes, 0);
   if (gpu::runGraph(dev, g, *cl, nullptr, err) != hal::Status::Ok) return false;
@@ -921,9 +986,12 @@ struct FilmCtx {
     return u;
   }
   // one film_point pass producing an ow x oh RGBA16F image; `org` = origin of the window in the (frame sized) inputs
+  H fit = -1;  // the film input's fit plane (film_src), read by the exposure passes (modes 0 / 3)
+  // `down` (mode 0 only): also write the 2 x 2 box average (the first level of the mixtures' pyramid, film_mix3.comp film_d3) to a new plane
   H point(int mode, bool hasQ, H in, H aux, int ow, int oh, int offset = 0, const float* dsub = nullptr, int srcW = 0, int srcH = 0, int orgX = 0,
-          int orgY = 0) {
-    const hal::PipelineH p = r.pl("film_point", {{0, mode}, {1, hasQ ? 1 : 0}});
+          int orgY = 0, H* down = nullptr) {
+    const bool wantDown = down && mode == 0;
+    const hal::PipelineH p = r.pl("film_point", {{0, mode}, {1, hasQ ? 1 : 0}, {4, wantDown ? 1 : 0}});
     if (!p) return -1;
     PointU u = mode == 7 ? paperU(u0) : u0;
     u.dim[0] = ow;
@@ -937,7 +1005,10 @@ struct FilmCtx {
       for (int c = 0; c < 3; ++c) u.dsub[c] = dsub[c];
     const H out = r.g.transient(hal::Format::RGBA16F, std::uint32_t(ow), std::uint32_t(oh));
     const H lutUse = mode == 6 ? lut1H : mode == 7 ? lut3H : lutH, curUse = mode == 7 ? paperH : curH;
-    r.g.dispatch("film_point", p, {GpuGraph::R(in), GpuGraph::R(aux), GpuGraph::R(lutUse), GpuGraph::R(curUse), GpuGraph::W(out)}, r.gx(ow), r.gy(oh), &u,
+    const H fitUse = (mode == 0 || mode == 3) && fit >= 0 ? fit : r.dummy(hal::Format::R32F);
+    const H dn = r.g.transient(hal::Format::RGBA16F, std::uint32_t(wantDown ? (ow + 1) / 2 : 1), std::uint32_t(wantDown ? (oh + 1) / 2 : 1));
+    if (wantDown) *down = dn;
+    r.g.dispatch("film_point", p, {GpuGraph::R(in), GpuGraph::R(aux), GpuGraph::R(lutUse), GpuGraph::R(curUse), GpuGraph::W(out), GpuGraph::R(fitUse), GpuGraph::W(dn)}, r.gx(ow), r.gy(oh), &u,
                  sizeof u);
     return out;
   }
@@ -973,6 +1044,39 @@ bool dyePass(gpu::GpuRecorder& r, H in, int ow, int oh, bool horizontal, int tri
   out = r.g.transient(hal::Format::RGBA16F, std::uint32_t(ow), std::uint32_t(oh));
   r.g.dispatch("film_dfir", p,
                {GpuGraph::R(in), GpuGraph::R(acc >= 0 ? acc : r.dummy(hal::Format::RGBA16F)), GpuGraph::W(out), GpuGraph::R(r.g.externalBuf(r.taps))},
+               r.gx(ow), r.gy(oh), &u, sizeof u);
+  return true;
+}
+
+// The vertical dye-cloud blur of all sub-layers and their sum in one pass (film_dye.comp MODE 2): Ts[l] = layer l after its horizontal blur.
+bool dyePass3(gpu::GpuRecorder& r, const H* Ts, int nl, int ow, int oh, int trim, const Taps* const (*taps)[3], H& out) {
+  const hal::PipelineH p = r.pl("film_dfir3", {});
+  if (!p) return false;
+  int rmax = 0;
+  for (int l = 0; l < nl; ++l)
+    for (int c = 0; c < 3; ++c) rmax = std::max(rmax, taps[l][c]->r);
+  const int stride = rmax / 4 + 1;
+  if (!r.taps.mapped || std::uint64_t(r.tapNext + 9 * stride) * 16 > r.taps.bytes) return r.unsupported = true, r.err = "film GPU: tap table buffer full", false;
+  DyeU u{};
+  u.dim[0] = ow;
+  u.dim[1] = oh;
+  u.dim[2] = nl;
+  u.tr[1] = trim;
+  u.tr[3] = 1;
+  u.tp[0] = std::int32_t(r.tapNext);
+  u.tp[1] = stride;
+  float* tab = static_cast<float*>(r.taps.mapped) + std::size_t(r.tapNext) * 4;
+  std::memset(tab, 0, std::size_t(9 * stride) * 16);
+  r.tapNext += std::uint32_t(9 * stride);
+  for (int l = 0; l < nl; ++l)
+    for (int c = 0; c < 3; ++c) {
+      const Taps& t = *taps[l][c];
+      (l == 0 ? u.rad : l == 1 ? u.rad1 : u.rad2)[c] = t.r;
+      for (int i = 0; i <= t.r; ++i) tab[std::size_t(l * 3 + c) * stride * 4 + i] = t.w[std::size_t(i)];
+    }
+  out = r.g.transient(hal::Format::RGBA16F, std::uint32_t(ow), std::uint32_t(oh));
+  const H d = r.dummy(hal::Format::RGBA16F);
+  r.g.dispatch("film_dfir3", p, {GpuGraph::R(Ts[0]), GpuGraph::R(nl > 1 ? Ts[1] : d), GpuGraph::R(nl > 2 ? Ts[2] : d), GpuGraph::W(out), GpuGraph::R(r.g.externalBuf(r.taps))},
                r.gx(ow), r.gy(oh), &u, sizeof u);
   return true;
 }
@@ -1073,9 +1177,9 @@ FilmWin alignedWindow(const FilmWin& w, int grow, int fw, int fh) {
 }
 bool coversFrame(const FilmWin& w, int fw, int fh) { return w.x0 == 0 && w.y0 == 0 && w.w == fw && w.h == fh; }
 // One mixture over the window `ow` of the input `in` (the window's size): the whole frame builds its levels itself, a window reads the low plane `L2`.
-H mixOver(Mix3& m, const Mix3::Plan& pn, H in, const FilmWin& ow, int fw, int fh, H L2) {
+H mixOver(Mix3& m, const Mix3::Plan& pn, H in, const FilmWin& ow, int fw, int fh, H L2, H p1Given = -1) {  // p1Given: the 2 x 2 box of `in` when the producer already wrote it
   if (pn.maxLevel == 0) return m.combineWindow(pn, in, -1, ow.w, ow.h, -1, 0, 0, ow.x0, ow.y0);
-  const H p1 = m.level1(in, ow.w, ow.h, pn.half);
+  const H p1 = p1Given >= 0 && !pn.half ? p1Given : m.level1(in, ow.w, ow.h, pn.half);
   int l2w, l2h;
   Mix3::levelSize(fw, fh, 2, l2w, l2h);
   return m.combineWindow(pn, in, p1, ow.w, ow.h, pn.maxLevel >= 2 ? L2 : H(-1), l2w, l2h, ow.x0, ow.y0);
@@ -1151,6 +1255,7 @@ bool recordFilmLowQuarter(gpu::GpuRecorder& r, const FilmResolved& res, const Gp
   Mix3 m{r};
   m.fastLow = filmFastLow(res);
   const MixPlans mp = mixPlansOf(res, *pd, w, h);
+  c.fit = qs.fit;
   H E = c.point(0, false, qs.img, c.rawH, lp.l2w, lp.l2h, 0, nullptr, 0, 0, qs.ox, qs.oy);
   if (E < 0) return false;
   if (pd->plan.boost) {  // the frame's highlight boost (its constants come from the full-resolution exposure, recorded before this)
@@ -1193,6 +1298,7 @@ FilmImg recordFilmWindow(gpu::GpuRecorder& r, const FilmResolved& res, const Gpu
   if (!pl.any()) {  // the fused point chain over the window
     const FilmSrc s = srcFn(win);
     if (s.img < 0) return none;
+    c.fit = s.fit;
     const H o = c.point(3, false, s.img, c.rawH, w, h, 0, nullptr, 0, 0, s.ox, s.oy);
     return o >= 0 ? FilmImg{o, x0, y0} : none;
   }
@@ -1217,7 +1323,12 @@ FilmImg recordFilmWindow(gpu::GpuRecorder& r, const FilmResolved& res, const Gpu
     }
     const FilmSrc s = srcFn(ow);
     if (s.img < 0) return none;
-    H E = c.point(0, false, s.img, c.rawH, ow.w, ow.h, 0, nullptr, 0, 0, s.ox, s.oy);
+    c.fit = s.fit;
+    // the exposure pass also writes the first pyramid level of the camera mixture (one full-resolution re-read less) when nothing changes E in between
+    H Ed = -1;
+    const Mix3::Plan* firstMix = mp.hasPre ? &mp.pre : mp.hasHalo ? &mp.halo : nullptr;  // the mixture that reads E
+    const bool wantDown = firstMix && firstMix->maxLevel >= 1 && !firstMix->half && !pl.boost;
+    H E = c.point(0, false, s.img, c.rawH, ow.w, ow.h, 0, nullptr, 0, 0, s.ox, s.oy, wantDown ? &Ed : nullptr);
     if (E < 0) return none;
     if (pl.boost) {  // highlight boost: the maximum of the frame (reduction), the constants, then the curve; all on the device
       E = recordBoost(r, E, ow.w, ow.h, pl);
@@ -1231,8 +1342,9 @@ FilmImg recordFilmWindow(gpu::GpuRecorder& r, const FilmResolved& res, const Gpu
     Mix3 mix3{r};  // three channels at once
     mix3.fastLow = filmFastLow(res);
     E2 = E;
-    if (mp.hasPre) E2 = mixOver(mix3, mp.pre, E2, ow, fw, fh, lowPre);
-    if (mp.hasHalo) E2 = mixOver(mix3, mp.halo, E2, ow, fw, fh, lowHalo);
+    if (mp.hasPre) E2 = mixOver(mix3, mp.pre, E2, ow, fw, fh, lowPre, Ed);
+    Ed = mp.hasPre ? -1 : Ed;  // consumed by the pre mixture, if there is one
+    if (mp.hasHalo) E2 = mixOver(mix3, mp.halo, E2, ow, fw, fh, lowHalo, Ed);
     if (mp.hasDir) {
       const H qi = dirInput(c, *pd, E2, ow);
       if (qi < 0) return none;
@@ -1319,13 +1431,30 @@ FilmImg recordFilmWindow(gpu::GpuRecorder& r, const FilmResolved& res, const Gpu
       unit.set(0);
       const int ringL = Hg + dyeR;
       S = -1;
-      for (int l = 0; l < layers; ++l) {
-        const H Gl = sample(ringL, l);
-        const Taps* tp[3];
-        for (int ch = 0; ch < 3; ++ch) tp[ch] = ((mask >> ch) & 1u) && l < gp.ch[ch].layers ? &pd->dye[ch][l] : &unit;
-        H T;
-        if (!dyePass(r, Gl, gw0, h + 2 * ringL, true, dyeR, tp, 0, -1, T) || !dyePass(r, T, gw0, gh0, false, dyeR, tp, l == 0 ? 0 : 1, S, S)) return none;
+      H Gm[3] = {-1, -1, -1};
+      if (layers == 3) {  // the three sub-layers of the grain in one pass (film_grain.comp MULTI)
+        const hal::PipelineH pg3 = r.pl("film_grain3", {});
+        if (!pg3) return none;
+        GrainU gu = gb;
+        const int gw = w + 2 * ringL, gh = h + 2 * ringL;
+        gu.dim[0] = gw;
+        gu.dim[1] = gh;
+        gu.org[0] = x0 - ringL;
+        gu.org[1] = y0 - ringL;
+        packGrainWindow(gu, 0, mask, fw, fh, x0, y0);
+        for (int i = 0; i < 3; ++i) Gm[i] = r.g.transient(hal::Format::RGBA16F, std::uint32_t(gw), std::uint32_t(gh));
+        r.g.dispatch("film_grain3", pg3, {GpuGraph::R(D), GpuGraph::R(tabH), GpuGraph::W(Gm[0]), GpuGraph::W(Gm[1]), GpuGraph::W(Gm[2])}, r.gx(gw), r.gy(gh), &gu,
+                     sizeof gu);
       }
+      H Ts[3] = {-1, -1, -1};
+      const Taps* tps[3][3];
+      for (int l = 0; l < layers; ++l) {
+        const H Gl = layers == 3 ? Gm[l] : sample(ringL, l);
+        for (int ch = 0; ch < 3; ++ch) tps[l][ch] = ((mask >> ch) & 1u) && l < gp.ch[ch].layers ? &pd->dye[ch][l] : &unit;
+        const Taps* tp[3] = {tps[l][0], tps[l][1], tps[l][2]};
+        if (!dyePass(r, Gl, gw0, h + 2 * ringL, true, dyeR, tp, 0, -1, Ts[l])) return none;
+      }
+      if (!dyePass3(r, Ts, layers, gw0, gh0, dyeR, tps, S)) return none;  // the vertical blurs and the sum of the sub-layers in one pass
     }
     if (gp.microActive) {
       // multiplicative clumping: a log-normal hash field (blurred) multiplies the density of the grain
@@ -1441,7 +1570,7 @@ FilmImg recordFilmWindow(gpu::GpuRecorder& r, const FilmResolved& res, const Gpu
     u.src[2] = field >= 0 ? 1 : 0;
     L = r.g.transient(hal::Format::RGBA16F, std::uint32_t(w), std::uint32_t(h));
     r.g.dispatch("film_pd", p,
-                 {GpuGraph::R(fuseDev ? E2 : D), GpuGraph::R(fuseDev && hasQ ? Q : c.rawH), GpuGraph::R(split ? c.lut3H : c.lutH), GpuGraph::R(split ? c.paperH : c.curH), GpuGraph::W(L),
+                 {GpuGraph::R(fuseDev ? E2 : D), GpuGraph::R(fuseDev && hasQ ? Q : c.rawH), GpuGraph::R(split ? c.lut3H : c.lutH), GpuGraph::R(split ? c.paperH : c.curH), GpuGraph::W(L), GpuGraph::R(r.dummy(hal::Format::R32F)),
                   GpuGraph::R(field >= 0 ? field : r.dummy(hal::Format::R32F)), GpuGraph::R(r.g.externalBuf(tb.decode))},
                  r.gx(w), r.gy(h), &u, sizeof u);
   }
@@ -1460,9 +1589,9 @@ FilmImg recordFilmWindow(gpu::GpuRecorder& r, const FilmResolved& res, const Gpu
     eu.dim[2] = t.r;
     for (int i = 0; i <= t.r; ++i) eu.taps[i] = t.w[std::size_t(i)];
     eu.glare[3] = float(pl.unsharpAmount);
-    const H tmp = r.g.transient(hal::Format::RGBA16F, std::uint32_t(w), std::uint32_t(h));
-    r.g.dispatch("film_f4h", ph, {GpuGraph::R(L), GpuGraph::W(tmp)}, gxw, gyh, &eu, sizeof eu);
-    r.g.dispatch("film_f4ve", pe, {GpuGraph::R(tmp), GpuGraph::R(L), GpuGraph::W(out)}, gxw, gyh, &eu, sizeof eu);
+      const H tmp = r.g.transient(hal::Format::RGBA16F, std::uint32_t(w), std::uint32_t(h));
+      r.g.dispatch("film_f4h", ph, {GpuGraph::R(L), GpuGraph::W(tmp)}, r.gx((w + 3) / 4), gyh, &eu, sizeof eu);
+      r.g.dispatch("film_f4ve", pe, {GpuGraph::R(tmp), GpuGraph::R(L), GpuGraph::W(out)}, gxw, r.gy((h + 3) / 4), &eu, sizeof eu);
   } else {
     const hal::PipelineH pe = r.pl("film_enc", {});
     if (!pe) return none;
@@ -1473,7 +1602,7 @@ FilmImg recordFilmWindow(gpu::GpuRecorder& r, const FilmResolved& res, const Gpu
 }
 
 H recordFilmFrame(gpu::GpuRecorder& r, const FilmResolved& res, const GpuFilmTables& tb, const GpuFilmPlanRes& pres, H src, int w, int h,
-                  const FilmQuarterFn* quarter) {
+                  const FilmQuarterFn* quarter, H fit) {
   FilmPre pre;  // one window = the frame: its low planes come from the quarter-scale input
   if (quarter) {
     pre.quarter = *quarter;
@@ -1484,7 +1613,7 @@ H recordFilmFrame(gpu::GpuRecorder& r, const FilmResolved& res, const GpuFilmTab
       return FilmSrc{m.down(p1, (w + 1) / 2, (h + 1) / 2), 0, 0};
     };
   }
-  const FilmSrcFn whole = [src](const FilmWin&) { return FilmSrc{src, 0, 0}; };
+  const FilmSrcFn whole = [src, fit](const FilmWin&) { return FilmSrc{src, 0, 0, fit}; };
   return recordFilmWindow(r, res, tb, pres, pre, whole, w, h, FilmWin{0, 0, w, h}).img;
 }
 

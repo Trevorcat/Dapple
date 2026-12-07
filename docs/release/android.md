@@ -43,6 +43,15 @@ keytool -genkeypair -v -keystore <path>.jks -alias dapple-upload -keyalg RSA -ke
 
 Without a complete `key.properties` (or if the keystore file does not exist) the release build is signed with the debug key and Gradle prints `!!!!!!!! WARNING: app/android/key.properties missing or incomplete ...`. `flutter build` hides Gradle warnings; it shows when running `./gradlew :app:help` in `app/android`. Such an APK installs for tests and cannot be published. No key or password is in the repository.
 
+## Native inputs for an Android release
+
+Gradle checks each packaged ABI (arm64-v8a by default) and lists any missing inputs. Run the check directly with `gradlew :app:verifyReleaseRuntimes` from `app/android`.
+
+- Stage the shipped LiteRT 1.4.0 and minimal ONNX Runtime 1.32.0 libraries in `tools/ai-rt/jniLibs/<abi>/`. Extract the headers from the official Maven AARs `com.google.ai.edge.litert:litert:1.4.0` and `com.microsoft.onnxruntime:onnxruntime-android:1.32.0` under `tools/ai-rt/dl/litert_1_4/headers/` and `tools/ai-rt/dl/ort_android/headers/` respectively, preserving their directories.
+- Place the seven shipped TFLite models in `tools/ai-rt/assets/ai-models/`. Their stems are face_detector, face_landmarks, person_parts, pose_detector, pose_landmarks, tap_encoder and tap_decoder. Bundling depth.ort also requires `-Pdapple.aiDepth=true`.
+- `tools/ffmpeg/build.sh` stages avcodec, avformat, avutil, swscale and swresample under `tools/ffmpeg/jniLibs/<abi>/` and `tools/ffmpeg/install/<abi>/lib/` with headers in `install/<abi>/include/`. For recovery from the November 17 APK, use its library and model entries with FFmpeg 9.0.2 headers, including libavutil/avconfig.h and ffversion.h for that build.
+- For a reduced release pass `-Pdapple.ai=false` or `-Pdapple.video=false` to Gradle. Each switch disables native integration and packaging for its feature.
+
 ## R8 and resource shrinking
 
 Release: `isMinifyEnabled` and `isShrinkResources` on, rules in `proguard-rules.pro`:

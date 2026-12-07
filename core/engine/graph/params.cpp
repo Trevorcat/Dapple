@@ -165,6 +165,8 @@ ParamRegistry::ParamRegistry() {
       });
   add("filmPaper", G, [](const ParamInputs& in, Hasher& h) { h.str(in.edit.filmPaper); },
       [](ParamInputs& in, int v) { return perturbString(in.edit.filmPaper, v, {"", "none", "kodak_endura_premier"}); });
+  add("filmScanner", G, [](const ParamInputs& in, Hasher& h) { h.str(in.edit.filmScanner); },
+      [](ParamInputs& in, int v) { return perturbString(in.edit.filmScanner, v, {"", "noritsu", "neutral"}); });
   add("lutPath", G, [](const ParamInputs& in, Hasher& h) { h.str(in.edit.lutPath); },
       [](ParamInputs& in, int v) { return perturbString(in.edit.lutPath, v, {"", "a.cube", "b.cube"}); });
 
@@ -265,6 +267,11 @@ ParamRegistry::ParamRegistry() {
   add("ctx.filmPrintEv", C, [](const ParamInputs& in, Hasher& h) { h.f32(in.edit.filmPrintEv); },
       [](ParamInputs& in, int v) {
         in.edit.filmPrintEv = v ? 0.5f : -0.5f;
+        return true;
+      });
+  add("ctx.filmTargetL", C, [](const ParamInputs& in, Hasher& h) { h.f32(std::isfinite(in.edit.filmTargetL) ? in.edit.filmTargetL : -1.f); },
+      [](ParamInputs& in, int v) {
+        in.edit.filmTargetL = v ? 62.f : 41.f;
         return true;
       });
   add("ctx.filmScene", C, [](const ParamInputs& in, Hasher& h) { h.f32(in.edit.filmSceneX), h.f32(in.edit.filmSceneY); },

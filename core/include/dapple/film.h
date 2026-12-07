@@ -18,6 +18,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "dapple/film_fit.h"
 #include "dapple/image.h"
 
 namespace dapple::film {
@@ -228,6 +229,13 @@ struct FilmParams {
   IoParams io;
   SettingsParams settings;
   DebugParams debug;
+  // Lab scanner rendering of a colour negative scanned without a print (film_model.cpp, docs 18.x): "frontier" | "noritsu" | "neutral". "" = neutral at this
+  // level (the library keeps the reference output); the engine always passes the resolved name of the edit (EditParams::filmScanner, "" = frontier). Run-time
+  // only like displayRef: not part of the JSON, but part of the bake key.
+  std::string scannerProfile;
+  // The scanner's saturation setting of a scanned colour negative (film_model.cpp scanSaturate): -1..1, chroma x 1.4^s in Oklab, hue and lightness kept,
+  // ramped in from neutral. 0 = off (bit-exact to the scanner without it). Run-time only like scannerProfile; part of the bake key.
+  double scannerSat = 0.0;
   // The input is a display-referred picture (JPEG / PNG / HEIC): the inverse of a typical camera rendering goes in front of the film (core/src/film_kernels.h
   // DisplayInverse). Run-time only: not part of the JSON, the validation or any table key.
   bool displayRef = false;
@@ -309,7 +317,7 @@ class FilmSimulator {
   // `channelGain` (optional, 3 floats >= 0): per-channel multiplier of the input (white balance x exposure of the
   // develop pipeline), folded into the input matrix so no pre-multiplied copy of the frame is needed.
   bool render(const ImageF& linearProPhoto, ImageF& out, FilmTimings* t = nullptr,
-              const float* channelGain = nullptr) const;
+              const float* channelGain = nullptr, const FitHook* fit = nullptr) const;
   // Streaming variant of render() for a consumer that does not need the float frame: the chain runs in row bands
   // through a thread-local tile and `sink(user, y, rgb, width)` is called (concurrently, once per row) with the
   // display-encoded, unclamped row. Returns false (nothing called) when spatial effects or hooks are active:
@@ -320,7 +328,7 @@ class FilmSimulator {
   // serves the auto-exposure meter. Without `src`, the frame is `linearProPhoto` itself (w = h = 0).
   using RowSource = void (*)(void* user, int y, float* rgb);
   bool renderRows(const ImageF& linearProPhoto, int w, int h, const float* channelGain, RowSource src, void* srcUser,
-                  RowSink sink, void* user) const;
+                  RowSink sink, void* user, const FitHook* fit = nullptr) const;
   // Same, but runs the three stages (exposure, development, print+scan) as separate passes over
   // cache-resident blocks to time them individually.
   bool renderStaged(const ImageF& linearProPhoto, ImageF& out, FilmTimings* t = nullptr) const;
@@ -336,6 +344,9 @@ class FilmSimulator {
   void renderPixelBaked(const float rgb[3], float out[3]) const;
   // Intermediates of the direct path, for tests: log10 exposure and developed density.
   void directIntermediates(const double rgb[3], double logE[3], double density[3]) const;
+  // Lab scanner of a colour negative with no print (tests, docs 18.x): the 114 training patches (24 chart, 18 half saturated, 18 light tints, 54 cyan-blue) through exposure / develop / scan / inversion
+  // (inv, before the profile) and the profile matrix in use; false if the film is not a scanned colour negative.
+  bool scanChart(double inv[114][3], double profile[9]) const;
 
   static float meterEv(const ImageF& img, const std::string& method);
   const char* kernelName() const;  // "avx2", "sse2", "neon", "scalar"
@@ -373,8 +384,12 @@ struct StockInfo {
   std::string paper;  // the paper a negative gets when the edit names none (defaultPaperFor); "" for slides and papers
 };
 std::vector<StockInfo> listStocks(const FilmLibrary& lib);
-// Paper used when EditParams::filmPaper is empty: a cine print film for cine stocks, "none" (scan) for slides,
-// kodak_portra_endura for the rest.
+// Lab scanner profile ids (FilmParams::scannerProfile): 0 frontier, 1 noritsu, 2 neutral (the plain tone-corrected scan). Unknown / empty = neutral.
+int scannerProfileId(const std::string& name);
+// The name the engine passes down for EditParams::filmScanner: "" or an unknown value = "frontier" (the default of a still colour negative with no print).
+std::string resolveScannerName(const std::string& editValue);
+// Paper used when EditParams::filmPaper is empty: a cine print film (kodak_2383) for cine stocks, "none" (the film is scanned, the
+// lab-scanner model) for still negatives and slides. A print paper for a still negative is an explicit choice.
 std::string defaultPaperFor(const FilmLibrary& lib, const std::string& filmId);
 
 // Exclusive lease on a simulator for (film, paper): the baked tables of the last use are kept, so a render whose

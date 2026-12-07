@@ -54,13 +54,17 @@ enum PadIconKind { moon, sun, contrastLow, contrastHigh, cold, warm, pale, rich,
 
 /// What the recipes need to know about the app's settings.
 class PadCtx {
-  const PadCtx({this.defaultTone = 60, this.defaultLookId = 'std', this.reversal = false});
+  const PadCtx({this.defaultTone = 60, this.defaultLookId = 'std', this.reversal = false, this.negScan = false});
   final double defaultTone;
   final String defaultLookId;
 
   /// The film stock is a slide: more exposure is the paler picture, so the 淡 / 浓 axis of the 成像 pad runs against film_shoot
   /// (right = 浓 = less exposure). The 分项 slider keeps the engine's meaning.
   final bool reversal;
+
+  /// The film stock is a colour negative scanned with no paper (the lab-scanner path): its 淡 / 浓 axis is the scanner's saturation
+  /// (film_scan_sat), with the pale end overexposed. A printed negative (cine on 2383, or a still negative on a chosen paper) has no scanner.
+  final bool negScan;
 }
 
 enum ItemKind { value, tone, look }
@@ -102,8 +106,8 @@ PadItem _s(String id, String label, String Function(double) f, {double step = 1}
 }
 
 /// The items (spokes of the radar) of [cat]. [printed]: the stock is a printed negative, so the print warmth / tint
-/// filters exist.
-List<PadItem> padItems(PadCat cat, {bool printed = true, bool modern = false}) {
+/// filters exist. [scanned]: the stock is a negative scanned with no paper, so the scanner's saturation exists.
+List<PadItem> padItems(PadCat cat, {bool printed = true, bool scanned = true, bool modern = false}) {
   switch (cat) {
     case PadCat.light:
       return [
@@ -121,6 +125,7 @@ List<PadItem> padItems(PadCat cat, {bool printed = true, bool modern = false}) {
       return [
         _s('temp', '色温', _sg),
         _s('tint', '色偏', _sg),
+        _s('hsl_orange_s', '橙 · 饱和度', _sg),
         _s('vibrance', '鲜艳度', _sg),
         _s('saturation', '饱和度', _sg),
         const PadItem('lookStrength', '风格强度', 0, 100, 100, _pct, kind: ItemKind.look),
@@ -131,6 +136,7 @@ List<PadItem> padItems(PadCat cat, {bool printed = true, bool modern = false}) {
       return [
         _s('film_shoot', '拍摄曝光', _sg100, step: 0.01),
         _s('film_print', '冲印深浅', _sg100, step: 0.01),
+        if (scanned) _s('film_scan_sat', '扫描饱和度', _sg100, step: 0.01),
         _s('film_strength', '强度', _pct),
         _s('film_grain', '颗粒', _pct),
         _s('film_halation', '光晕', _pct),
@@ -198,14 +204,25 @@ Map<String, double> padRecipe(PadCat cat, double x, double y, double a, {PadCtx 
     case PadCat.color:
       return {
         'temp': x * 30,
-        'tint': 0,
+        // the cool side keeps skin: cooling the white balance takes the warmth out of a face (Oklab hue +4..9 deg towards yellow, chroma
+        // -15..36 % on the test portraits at temp -30); as a cool grade is done in practice, it gets a little magenta (hue back) and the
+        // orange band's saturation (chroma back: skin sits in the orange band). The warm side warms towards amber, not magenta: the white
+        // balance alone adds red to a blue sky and turns it lavender / pink (Oklab sky hue 285 / 20 deg at temp +30), a little green (tint -10
+        // at the edge) keeps it blue / apricot (277 / 33 deg) while faces stay in the skin range (+4..5 deg).
+        'tint': -12 * math.min(0.0, x) - 10 * math.max(0.0, x),
+        'hsl_orange_s': 30 * math.max(0.0, -x),
         'vibrance': y * 55 + boost * 20,
         'saturation': y * 25 + boost * 8,
         'lookStrength': 100 * low,
       };
     case PadCat.film:
       return {
-        'film_shoot': (ctx.reversal ? -x : x) * 0.8,
+        // 淡 (left) is more exposure on every stock: the slide's paler picture, the negative overexposed for pastel. A scanned negative
+        // gets its 浓 from the lab scanner's saturation (a shoot change barely moves a negative's colour); a printed one keeps the old
+        // magnitude, the print has no scanner. A slide shows every shoot stop on the light table: 0.4 (about 1.2 stops each way) is the
+        // denser / paler slide; at 0.8 the 浓 edge was 2.4 stops under (median L* 8..17 after the scanner's bounded lift).
+        'film_shoot': ctx.reversal ? -x * 0.4 : (ctx.negScan ? -x * 0.5 : -x * 0.8),
+        'film_scan_sat': ctx.negScan ? x * 0.8 : 0,
         'film_print': y * 0.65,
         // the bundle: the film effect fades in over the lower half (grain and halation with it); above the middle the
         // effect is complete, grain and halation grow towards the top of their range (read from the param spec: the
@@ -263,9 +280,9 @@ EditState writeItem(EditState e, PadItem it, double v, PadCtx ctx) {
 }
 
 /// The items of [cat] for the edit's film (printed stocks have the print warmth / tint).
-List<PadItem> itemsFor(PadCat cat, EditState e, {bool? printed}) {
+List<PadItem> itemsFor(PadCat cat, EditState e, {bool? printed, bool? scanned}) {
   if (cat != PadCat.film) return padItems(cat);
-  return padItems(cat, printed: printed ?? true);
+  return padItems(cat, printed: printed ?? true, scanned: scanned ?? true);
 }
 
 PadItem? itemById(PadCat cat, String id) {

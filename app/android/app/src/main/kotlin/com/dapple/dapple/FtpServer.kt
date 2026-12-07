@@ -37,6 +37,7 @@ class FtpServer(
     private val pass: String,
     private val passivePorts: IntRange,
     private val listener: Listener,
+    private val store: ((File, java.io.InputStream, (Long) -> Unit) -> File)? = null,
 ) {
     interface Listener {
         fun onClients(count: Int) {}
@@ -387,6 +388,28 @@ class FtpServer(
             if (d == null) { part.delete(); reply("425 Cannot open data connection"); return }
             val name = f.name
             listener.onUploadStart(name)
+            if (store != null) {
+                var last = 0L
+                val stored = try {
+                    d.use { socket ->
+                        socket.soTimeout = DATA_IDLE_TIMEOUT_MS
+                        store.invoke(f, socket.getInputStream()) { bytes ->
+                            if (bytes - last >= 512 * 1024) {
+                                listener.onUploadProgress(name, bytes)
+                                last = bytes
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    listener.onLog("Cannot store $name: ${e.message}")
+                    listener.onUploadFailed(name)
+                    reply("451 Cannot store original")
+                    return
+                }
+                listener.onUploadDone(stored, name)
+                reply("226 Transfer complete")
+                return
+            }
             var total = 0L
             var ok = false
             try {

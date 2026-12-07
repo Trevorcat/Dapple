@@ -12,6 +12,7 @@ import '../../editor/haptics.dart';
 import '../../editor/window_manager.dart';
 import '../../model/bases.dart';
 import '../../model/film_catalog.dart' show FilmGroup;
+import '../../model/film_names.dart' show kDefaultScanner, kPaperNone;
 import '../../services/base_swatch_sources.dart';
 import '../../services/base_swatches.dart';
 import '../../models.dart' show Photo;
@@ -173,7 +174,14 @@ class EditorController extends ChangeNotifier implements GestureSink {
         defaultTone: app.settings.toneStrength,
         defaultLookId: app.settings.defaultLookId,
         reversal: app.film.stock(edit.film)?.group == FilmGroup.slide,
+        negScan: _negScan,
       );
+
+  /// The edit's stock is a colour negative scanned with no paper (the lab-scanner path; the engine's scanner stages exist only there).
+  bool get _negScan {
+    final s = app.film.stock(edit.film);
+    return s != null && s.group == FilmGroup.negative && (edit.filmPaper ?? app.film.defaultPaperOf(s)) == kPaperNone;
+  }
 
   void _bump() {
     edits.value++;
@@ -439,7 +447,7 @@ class EditorController extends ChangeNotifier implements GestureSink {
   /// Items of the open category (the radar's spokes), for the current stock.
   List<PadItem> itemsOf(PadCat cat) {
     final stock = app.film.stock(edit.film);
-    return padItems(cat, printed: stock?.printed ?? true, modern: isModernId(edit.film));
+    return padItems(cat, printed: stock?.printed ?? true, scanned: _negScan, modern: isModernId(edit.film));
   }
 
   /// Sets one item (radar / ruler): the pad keeps its position; the item gets an offset.
@@ -538,6 +546,12 @@ class EditorController extends ChangeNotifier implements GestureSink {
   void setFilmSkin(bool on) {
     if (edit.filmSkin == on) return;
     _apply((e) => e.copyWith(filmSkin: on));
+  }
+
+  /// 扫描仪风格 (the scan of a negative with no print): one undo step; the default (Frontier) is stored as null.
+  void selectScanner(String? scannerId) {
+    app.applyEdit(id, (e) => e.copyWith(filmScanner: scannerId == kDefaultScanner ? null : scannerId));
+    _bump();
   }
 
   void selectPaper(String? paperId) {

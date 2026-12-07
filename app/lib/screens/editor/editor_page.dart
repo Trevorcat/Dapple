@@ -35,6 +35,7 @@ import 'fold_surfaces.dart';
 import 'page_photo_preview.dart';
 import 'pad_dock.dart';
 import 'pad_panel.dart';
+import '../home/library_controls.dart';
 import 'editor_controller.dart';
 import 'editor_overlays.dart';
 import 'gesture_surface.dart';
@@ -1329,11 +1330,19 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
                           close();
                           showSyncDialog(context, app, ph);
                         }),
+                        item(ph.favourite ? '取消收藏' : '收藏', const ValueKey('menu-favourite'), () {
+                          close();
+                          app.favouritePhotos([ph]);
+                        }),
+                        item('删除这张', const ValueKey('menu-trash'), () async {
+                          close();
+                          if (await confirmPhotoTrash(context, app, [ph]) && mounted && context.mounted) Navigator.of(context).pop();
+                        }, danger: true),
                         item('还原为自动结果', const ValueKey('menu-restore'), () {
                           close();
                           _confirmRestore();
                         }, danger: true),
-                item('删除照片…', const ValueKey('menu-delete'), () {
+                item('彻底删除…', const ValueKey('menu-delete'), () {
                   close();
                   final route = ModalRoute.of(context);
                   final navigator = Navigator.of(context);

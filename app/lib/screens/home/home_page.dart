@@ -16,6 +16,7 @@ import 'import_flow.dart';
 import '../tools/launcher.dart';
 import 'photo_tile.dart';
 import 'capture_collection_page.dart';
+import 'library_controls.dart';
 
 /// 照片 tab: top bar, connection card, day groups, "新到 N 张" pill, empty state.
 class HomePage extends StatefulWidget {
@@ -110,8 +111,15 @@ class _HomePageState extends State<HomePage> {
         if (!widget.wide || app.connState != ConnState.connected || app.usbCardActive || cameraActionsAvailable(app)) SliverToBoxAdapter(child: ConnCard(app: app, compact: app.selectMode)),
         if (app.hasBackgroundJob) SliverToBoxAdapter(child: _TaskBar(job: app.job!)),
         if (app.importing) const SliverToBoxAdapter(child: _ImportBar()),
-        if (!app.isEmpty && !app.selectMode) SliverToBoxAdapter(child: _EntryCards(app: app)),
-        if (app.isEmpty)
+        if (!app.isEmpty && !app.selectMode && !app.filtered) SliverToBoxAdapter(child: _EntryCards(app: app)),
+        if (!app.isEmpty || app.filtered) SliverToBoxAdapter(child: LibraryFilters(app)),
+        if (app.recentlyDeleted.isNotEmpty) SliverToBoxAdapter(child: Material(type: MaterialType.transparency, child: ListTile(
+          title: Text('最近删除 · ${app.recentlyDeleted.length}'), trailing: const Icon(Icons.chevron_right),
+          onTap: () => Navigator.push(context, MaterialPageRoute<void>(builder: (_) => RecentlyDeletedPage(app)))))),
+        if (groups.isEmpty && app.filtered)
+          SliverToBoxAdapter(child: Column(children: [const SizedBox(height: 24), const Text('没有符合筛选条件的照片'),
+            TextButton(onPressed: () => app.selectFilter(null), child: const Text('清除筛选'))]))
+        else if (app.isEmpty)
           SliverFillRemaining(hasScrollBody: false, child: _Empty(app: app))
         else
           for (final g in groups.where((g) => rows[g]!.isNotEmpty)) ...[
@@ -245,13 +253,19 @@ class _GroupHeader extends StatelessWidget {
       padding: EdgeInsets.fromLTRB(Sp.l, app.selectMode ? Sp.m : Sp.xl, Sp.l, app.selectMode ? 0 : Sp.s),
       child: SizedBox(
         height: app.selectMode ? 48 : 28,
-        child: Row(children: [
-          Expanded(child: Text(group.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: T.body17(c.text, w: FontWeight.w500))),
-          if (app.selectMode)
-            TextAction(all ? '取消全选' : '全选', onPressed: () => all ? app.deselectAll(sel) : app.selectAll(sel))
-          else
-            Text(group.countText, style: T.small(c.text2, tabular: true)),
-        ]),
+        // the count takes at most 60% of the row: the large system text size ellipsizes it instead of overflowing
+        child: LayoutBuilder(
+          builder: (context, box) => Row(children: [
+            Expanded(child: Text(group.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: T.body17(c.text, w: FontWeight.w500))),
+            if (app.selectMode)
+              TextAction(all ? '取消全选' : '全选', onPressed: () => all ? app.deselectAll(sel) : app.selectAll(sel))
+            else
+              ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: box.maxWidth * 0.6),
+                child: Text(group.countText, maxLines: 1, overflow: TextOverflow.ellipsis, style: T.small(c.text2, tabular: true)),
+              ),
+          ]),
+        ),
       ),
     );
   }

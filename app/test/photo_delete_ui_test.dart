@@ -15,8 +15,10 @@ void main() {
       app.enterSelect(id);
       await pumpDapple(t, app);
       await settle(t);
-      expect(find.byKey(const ValueKey('sel-delete')).hitTestable(), findsOneWidget);
-      await t.tap(find.byKey(const ValueKey('sel-delete')));
+      expect(find.byKey(const ValueKey('sel-trash')).hitTestable(), findsOneWidget);
+      await t.tap(find.byKey(const ValueKey('sel-trash')));
+      await settle(t);
+      await t.tap(find.byKey(const ValueKey('trash-permanent')));
       await settle(t);
       expect(find.text('删除 1 张照片？'), findsOneWidget);
       await t.tap(find.text('取消'));
@@ -37,7 +39,9 @@ void main() {
     app.toggleSelect(chosen.last);
     await pumpDapple(t, app);
     await settle(t);
-    await t.tap(find.byKey(const ValueKey('sel-delete')));
+    await t.tap(find.byKey(const ValueKey('sel-trash')));
+    await settle(t);
+    await t.tap(find.byKey(const ValueKey('trash-permanent')));
     await settle(t);
     await t.tap(find.byKey(const ValueKey('confirm-photo-delete')));
     await settle(t);

@@ -58,7 +58,7 @@ void main() {
       monotone(PadCat.color, 'temp', x: true);
       monotone(PadCat.color, 'vibrance', x: false);
       monotone(PadCat.color, 'saturation', x: false);
-      monotone(PadCat.film, 'film_shoot', x: true);
+      monotone(PadCat.film, 'film_shoot', x: true, up: false); // 淡 (left) is more exposure
       monotone(PadCat.film, 'film_print', x: false);
       monotone(PadCat.texture, 'clarity', x: true);
       monotone(PadCat.texture, 'sharpen', x: true);
@@ -201,7 +201,7 @@ void main() {
       expect(bad.pads.containsKey('light'), isFalse);
       final wire = e.toWire(defaultLook: 'std', defaultToneStrength: 60);
       expect(wire.containsKey('pads'), isFalse);
-      expect(wire['film_shoot'], closeTo(0.24, 1e-9));
+      expect(wire['film_shoot'], closeTo(-0.24, 1e-9));
     });
 
     test('colour presets sit where the looks sit and the film pad limits clamp', () {

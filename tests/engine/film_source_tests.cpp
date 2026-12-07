@@ -364,6 +364,7 @@ void testSkinMask() {
     for (const char* stock : {"kodak_portra_400", "kodak_portra_800_push2"}) {
       EditParams off;
       off.filmStock = stock;
+      off.filmPaper = "kodak_portra_endura";  // the print path (a still negative is scanned by default)
       off.filmGrain = 0.f;
       off.filmHalation = 0.f;
       off.sharpen = off.nrLuma = off.nrColor = off.clarity = off.texture = off.dehaze = off.grain = 0.f;  // no stage whose strength follows the frame's statistics

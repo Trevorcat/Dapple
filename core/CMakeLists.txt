@@ -139,9 +139,13 @@ set(DAPPLE_AI "AUTO" CACHE STRING "AI masks: ON, OFF or AUTO (AUTO = Android arm
 set(_ai_rt ${CMAKE_CURRENT_SOURCE_DIR}/../tools/ai-rt)
 set(_ai_enable OFF)
 if(DAPPLE_AI STREQUAL "AUTO")
-  if(ANDROID AND ANDROID_ABI MATCHES "arm64-v8a|x86_64" AND EXISTS ${_ai_rt}/jniLibs/${ANDROID_ABI}/libonnxruntime.so
-     AND EXISTS ${_ai_rt}/jniLibs/${ANDROID_ABI}/libtensorflowlite_jni.so)
-    set(_ai_enable ON)
+  if(ANDROID AND ANDROID_ABI MATCHES "^(arm64-v8a|x86_64)$")
+    # Reconfigure an existing native build when the staged runtimes appear or disappear.
+    file(GLOB _ort_staged CONFIGURE_DEPENDS "${_ai_rt}/jniLibs/${ANDROID_ABI}/libonnxruntime.so")
+    file(GLOB _litert_staged CONFIGURE_DEPENDS "${_ai_rt}/jniLibs/${ANDROID_ABI}/libtensorflowlite_jni.so")
+    if(_ort_staged AND _litert_staged)
+      set(_ai_enable ON)
+    endif()
   endif()
 elseif(DAPPLE_AI)
   set(_ai_enable ON)

@@ -22,6 +22,8 @@ film::FilmParams makeFilmParams(const EditParams& p, const FilmRun& run, Spatial
   fp.displayRef = displayRef;
   fp.film = p.filmStock;
   fp.paper = run.paper;
+  fp.scannerProfile = run.scanner;
+  fp.scannerSat = p.filmScanSat;
   fp.camera.autoExposure = false;  // the develop pipeline's own exposure slider is the exposure control
   fp.enlarger.printExposure = std::exp2(-double(std::clamp(p.filmPrintEv, -9.f, 9.f)));  // print exposure (film_match.h)
   applyFilmPaperMapping(fp, p.filmBlack);  // paper white / black -> display white / black (stage C)
@@ -57,6 +59,7 @@ engine::filmnode::FilmFrameArgs filmNodeArgs(const EditParams& p, const FilmRun&
   a.lib = run.lib.get();
   a.stock = p.filmStock.c_str();
   a.paper = run.paper.c_str();
+  a.scanner = run.scanner.c_str();
   for (int c = 0; c < 3; ++c) a.gain[c] = gain[c];
   a.filmExposure = p.filmExposure + p.filmKeyEv;
   a.printEv = p.filmPrintEv;
@@ -68,6 +71,7 @@ engine::filmnode::FilmFrameArgs filmNodeArgs(const EditParams& p, const FilmRun&
   }
   a.warmth = p.filmWarmth;
   a.tint = p.filmTint;
+  a.scanSat = p.filmScanSat;
   a.grainPct = p.filmGrain;
   a.halationPct = p.filmHalation;
   a.formatScale = formatScale;
@@ -86,14 +90,16 @@ engine::filmnode::FilmFrameArgs filmNodeArgs(const EditParams& p, const FilmRun&
 
 template <class Fetch>
 bool runFilmStage(const EditParams& p, const FilmRun& run, const float gain[3], const ImageF& src, bool resample, int w,
-                  int h, float pitch, SpatialQuality q, Fetch&& fetch, ImageF& out, const FastOptions* fo = nullptr, bool displayRef = false) {
+                  int h, float pitch, SpatialQuality q, Fetch&& fetch, ImageF& out, const FastOptions* fo = nullptr, bool displayRef = false,
+                  const film::FitHook* fit = nullptr) {
   if (!run.stock) return false;
   const float formatScale = pitch * float(std::max(w, h)) / float(std::max(src.width, src.height));
   const float evGain = std::exp2(p.filmExposure + p.filmKeyEv);
   const float gainEv[3] = {gain[0] * evGain, gain[1] * evGain, gain[2] * evGain};
   if (engine::filmnode::enabled()) {
     // the film as engine nodes (core/engine/nodes/film): byte-identical with the FilmSimulator below
-    const engine::filmnode::FilmFrameArgs a = filmNodeArgs(p, run, gain, src.width, src.height, w, h, pitch, q, fo, displayRef);
+    engine::filmnode::FilmFrameArgs a = filmNodeArgs(p, run, gain, src.width, src.height, w, h, pitch, q, fo, displayRef);
+    if (fit) a.fit = *fit;
     ScratchImage nodeScratch;
     const ImageF* nin = &src;
     if (resample) {
@@ -116,7 +122,7 @@ bool runFilmStage(const EditParams& p, const FilmRun& run, const float gain[3], 
     parallelRows(h, [&](int y) { fetch(y, lin.row(y)); });
     in = &lin;
   }
-  const bool ok = lease->render(*in, out, nullptr, gainEv);
+  const bool ok = lease->render(*in, out, nullptr, gainEv, fit);
   return ok;
 }
 
@@ -157,12 +163,18 @@ bool CpuFrame::streamFilm(std::uint8_t* rgba) {
     }
   };
   auto tramp = [](void* u, int y, float* t, int W) { (*static_cast<decltype(sink)*>(u))(y, t, W); };
+  const float gfit[3] = {m.b.gain[0], m.b.gain[1], m.b.gain[2]};
+  const film::FitHook fitHook = m.filmFitHook(gfit, w);  // v8: the scene range fit, fused into the film's log exposure (no input pass)
   auto fetchRowFn = [&](int y, float* row) {
-    for (int x = 0; x < w; ++x) m.fetchPixel(x, y, row + 3 * x);
+    if (m.b.geo.useGeo) {
+      for (int x = 0; x < w; ++x) m.fetchPixel(x, y, row + 3 * x);
+    } else {
+      std::memcpy(row, m.in.row(y), std::size_t(w) * 3 * sizeof(float));
+    }
   };
   auto fetchTramp = [](void* u, int y, float* row) { (*static_cast<decltype(fetchRowFn)*>(u))(y, row); };
   const bool resampled = m.b.geo.useGeo;  // geometry, region or a reshaping field
-  return lease->renderRows(m.in, w, h, gainEv, resampled ? +fetchTramp : nullptr, &fetchRowFn, tramp, &sink);
+  return lease->renderRows(m.in, w, h, gainEv, resampled ? +fetchTramp : nullptr, &fetchRowFn, tramp, &sink, fitHook ? &fitHook : nullptr);
 }
 
 bool CpuFrame::runFilm(ImageF& F, const local::AuxTarget* aux) {
@@ -179,6 +191,7 @@ bool CpuFrame::runFilm(ImageF& F, const local::AuxTarget* aux) {
   const SpatialQuality q = m.exact ? (m.opt.spatial == SpatialQuality::Off ? SpatialQuality::Off : SpatialQuality::Full)
                                    : m.opt.spatial;
   const local::Frame* lf = m.local.get();
+  const film::FitHook fitHook = m.filmFitHook(g, w);  // v8: the scene range fit, fused into the film's log exposure (nothing resamples the input for it)
   auto fetchRow = [&](int y, float* row) {
         if (m.b.geo.useGeo) {
           for (int x = 0; x < w; ++x) m.fetchPixel(x, y, row + 3 * x);
@@ -204,7 +217,7 @@ bool CpuFrame::runFilm(ImageF& F, const local::AuxTarget* aux) {
           }
         }
       };
-  m.filmOkV = runFilmStage(m.r.p, m.fr, g, m.in, m.b.geo.useGeo || lf, w, h, m.b.geo.pitch(), q, fetchRow, F, &m.opt, m.b.film.displayRef);
+  m.filmOkV = runFilmStage(m.r.p, m.fr, g, m.in, m.b.geo.useGeo || lf, w, h, m.b.geo.pitch(), q, fetchRow, F, &m.opt, m.b.film.displayRef, fitHook ? &fitHook : nullptr);
   if (m.filmOkV && m.b.film.skin) {
     // skin protection (film_skin.h): the chroma of the film's picture inside the photo's skin planes is capped against the film's own input
     const film::SkinMask& sk = *m.b.film.skin;
@@ -266,9 +279,10 @@ bool CpuFrame::filmStreamBegin(std::string* why) {
     for (int c = 0; c < 3; ++c) g[c] = m.b.gain[c];
   }
   const SpatialQuality q = m.exact ? (m.opt.spatial == SpatialQuality::Off ? SpatialQuality::Off : SpatialQuality::Full) : m.opt.spatial;
-  const engine::filmnode::FilmFrameArgs a = filmNodeArgs(m.r.p, m.fr, g, m.in.width, m.in.height, w, h, m.b.geo.pitch(), q, &m.opt, m.b.film.displayRef);
+  engine::filmnode::FilmFrameArgs a = filmNodeArgs(m.r.p, m.fr, g, m.in.width, m.in.height, w, h, m.b.geo.pitch(), q, &m.opt, m.b.film.displayRef);
   const local::Frame* lf = m.local.get();
   const float gg[3] = {g[0], g[1], g[2]};
+  a.fit = m.filmFitHook(gg, w);  // v8: the scene range fit, fused into the film's log exposure
   auto input = [this, w, lf, gg](int y0, int y1, float* rgb) -> bool {
     Impl& mm = *impl_;
     // source windows in column chunks when the geometry slants (straighten): the window of a full-width band would be tall
@@ -299,15 +313,16 @@ bool CpuFrame::filmStreamBegin(std::string* why) {
             } else {
               copyRow(row, cx1 - cx, cx, y);
             }
-            if (!lf) return;
-            for (int x = cx; x < cx1; ++x) {  // stage L on the film's scene input, as runFilm does
-              float* p = row + 3 * (x - cx);
-              const float src[3] = {p[0], p[1], p[2]};
-              float lin[3] = {std::max(0.f, p[0] * gg[0]), std::max(0.f, p[1] * gg[1]), std::max(0.f, p[2] * gg[2])};
-              float u, v;
-              mm.srcUV(x, y, u, v);
-              local::applyLinear(*lf, u, v, src, lin, nullptr);
-              for (int c = 0; c < 3; ++c) p[c] = gg[c] > 0.f ? lin[c] / gg[c] : 0.f;
+            if (lf) {
+              for (int x = cx; x < cx1; ++x) {  // stage L on the film's scene input, as runFilm does
+                float* p = row + 3 * (x - cx);
+                const float src[3] = {p[0], p[1], p[2]};
+                float lin[3] = {std::max(0.f, p[0] * gg[0]), std::max(0.f, p[1] * gg[1]), std::max(0.f, p[2] * gg[2])};
+                float u, v;
+                mm.srcUV(x, y, u, v);
+                local::applyLinear(*lf, u, v, src, lin, nullptr);
+                for (int c = 0; c < 3; ++c) p[c] = gg[c] > 0.f ? lin[c] / gg[c] : 0.f;
+              }
             }
           },
           4);

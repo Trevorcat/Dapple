@@ -118,6 +118,7 @@ void main() {
   group('the page', () {
     const variants = <String, (Size, double, double)>{
       'phone360': (Size(360, 780), 36, 24),
+      'outer351': (Size(351, 805), 36, 24), // a foldable's outer screen (Find N6): the groups scale down a little, nothing clips
       'phone412': (Size(412, 915), 36, 24),
       'landscape805': (Size(805, 351), 28, 16),
       'fold_inner': (Size(904, 832), 36, 24),
@@ -136,11 +137,28 @@ void main() {
         expect(r.left, greaterThanOrEqualTo(0));
         expect(r.right, lessThanOrEqualTo(v.value.$1.width));
         expect(t.getRect(k('toolbar-more')).right, lessThanOrEqualTo(v.value.$1.width));
-        expect(r.right, lessThanOrEqualTo(t.getRect(k('toolbar-undo')).left + 0.5), reason: 'no overlap with the history group');
+        // narrow outer screens move the history group into 更多 (EditorToolbarAction overflow)
+        if (k('toolbar-undo').evaluate().isNotEmpty) expect(r.right, lessThanOrEqualTo(t.getRect(k('toolbar-undo')).left + 0.5), reason: 'no overlap with the history group');
         if (const ['phone360', 'landscape805', 'fold_inner'].contains(v.key)) await dump(t, 'auto_off_${v.key}');
         await t.tap(k('toolbar-auto'));
         await settle(t, 4);
         expect(app.editOf(id).auto, isTrue);
+      });
+    }
+
+    for (final v in const {'outer351': Size(351, 805), 'phone412': Size(412, 915), 'fold_inner': Size(904, 832), 'landscape805': Size(805, 351)}.entries) {
+      testWidgets('the more menu hangs from its button: ${v.key}', (t) async {
+        await openAt(t, v.value);
+        await t.tap(k('toolbar-more'));
+        await settle(t, 4);
+        final b = t.getRect(k('toolbar-more'));
+        final m = t.getRect(find.ancestor(of: k('menu-publish'), matching: find.byType(Container)).last);
+        expect(m.left, greaterThanOrEqualTo(0));
+        expect(m.right, lessThanOrEqualTo(v.value.width));
+        expect(m.top, greaterThanOrEqualTo(0));
+        expect(m.bottom, lessThanOrEqualTo(v.value.height));
+        final near = (m.top - b.bottom).abs() <= 16 || (b.top - m.bottom).abs() <= 16 || (m.left - b.right).abs() <= 16;
+        expect(near, isTrue, reason: 'menu $m should hang from the button $b');
       });
     }
 

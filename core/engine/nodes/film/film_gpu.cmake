@@ -1,8 +1,8 @@
 # Film GPU nodes: shader variants and sources, included by core/gpu/CMakeLists.txt (append to DAPPLE_GPU_SHADERS before the
 # per-shader loop, add DAPPLE_FILM_GPU_SOURCES to dapple_gpu). Binding signature: I storage image, S sampled image, B storage buffer.
 set(DAPPLE_FILM_GPU_SHADERS
-  "film_point|film_point.comp||SSSBI"
-  "film_pd|film_point.comp|FUSED_POST=1|SSSBISB"
+  "film_point|film_point.comp||SSSBISI"
+  "film_pd|film_point.comp|FUSED_POST=1|SSSBISSB"
   "film_split|film_mix.comp|MODE=0|SI"
   "film_merge|film_mix.comp|MODE=1|SSSI"
   "film_down|film_mix.comp|MODE=2|SI"
@@ -10,6 +10,7 @@ set(DAPPLE_FILM_GPU_SHADERS
   "film_firh|film_mix.comp|MODE=4|SI"
   "film_firv|film_mix.comp|MODE=5|SI"
   "film_grain|film_grain.comp||SBI"
+  "film_grain3|film_grain.comp|MULTI=1|SBIII"
   "film_dec|film_post.comp|MODE=0|SBI"
   "film_gnoise|film_post.comp|MODE=1|I"
   "film_gadd|film_post.comp|MODE=2|SSI"
@@ -20,13 +21,15 @@ set(DAPPLE_FILM_GPU_SHADERS
   "film_d3|film_mix3.comp|MODE=0|SI"
   "film_h3|film_mix3.comp|MODE=1|SIIIIB"
   "film_v3|film_mix3.comp|MODE=2|SSSSSSIB"
+  "film_hv3|film_mix3.comp|MODE=4|SSSIB"
   "film_b3|film_mix3.comp|MODE=3|SSI"
-  "film_src|film_src.comp||SIB"
+  "film_src|film_src.comp||SIBI"
   "film_bmax|film_boost.comp|MODE=0|SB"
   "film_bcon|film_boost.comp|MODE=1|BB"
   "film_bapp|film_boost.comp|MODE=2|SBI"
   "film_fin|film_fin.comp||SIISBS"
   "film_skin|film_skin.comp||SSBI"
   "film_dfir|film_dye.comp|MODE=0|SSIB"
+  "film_dfir3|film_dye.comp|MODE=2|SSSIB"
   "film_mnoise|film_dye.comp|MODE=1|I")
 set(DAPPLE_FILM_GPU_SOURCES ${CMAKE_CURRENT_LIST_DIR}/film_gpu.cpp)

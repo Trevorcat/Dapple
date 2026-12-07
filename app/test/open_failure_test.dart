@@ -125,7 +125,8 @@ void main() {
     test('the library drops dead entries and their thumbnails, keeps everything it cannot be sure about', () async {
       final app = await app0();
       final live = File(p.join(tmp.path, 'live.raf'))..writeAsBytesSync([1]);
-      final thumb = File(p.join(tmp.path, 'dead_thumb.jpg'))..writeAsBytesSync([1]);
+      app.previews.createSync(recursive: true);
+      final thumb = File(p.join(app.previews.path, 'dead_thumb.jpg'))..writeAsBytesSync([1]);
       final dead = p.join(tmp.path, 'dead.raf');
       app.simulatePhotoForTest(_raw('live', path: live.path));
       app.simulatePhotoForTest(_raw('dead', path: dead)..previewPath = thumb.path);

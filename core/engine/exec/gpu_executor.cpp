@@ -290,7 +290,7 @@ Status Executor::runWhole(const GpuRun& in, GpuOut& out) {
   out.stats.tablesUpMs = lap();
   std::shared_ptr<DeviceBuffer> HD;
   int warpOff = 0;
-  if ((P.hdr.active() || P.warp.active()) && !(HD = ensureGeoAux(in, warpOff))) return failed(Status::Internal);
+  if ((P.hdr.active() || P.filmFit.active() || P.warp.active()) && !(HD = ensureGeoAux(in, warpOff))) return failed(Status::Internal);
   out.stats.auxMs = lap();
   std::shared_ptr<DeviceBuffer> LDsc, LPl;
   if (!ensureLocal(in, LDsc, LPl)) return failed(Status::Internal);
@@ -327,7 +327,7 @@ Status Executor::runWhole(const GpuRun& in, GpuOut& out) {
     w.job.src.l2kx = float(W_) / float(P.geo.srcW) / 4.f, w.job.src.l2ky = float(H_) / float(P.geo.srcH) / 4.f;
   }
   if (L) w.job.lut = lutBind(g, *L);
-  if (HD && P.hdr.active()) w.job.lut.hdr = g.externalBuf(HD->buf);
+  if (HD && (P.hdr.active() || P.filmFit.active())) w.job.lut.hdr = g.externalBuf(HD->buf);
   if (HD && P.warp.active()) w.job.src.warp = g.externalBuf(HD->buf), w.job.src.warpOff = warpOff;
   if (LDsc && LPl) {
     w.job.ldesc = g.externalBuf(LDsc->buf);
@@ -516,7 +516,7 @@ Status Executor::runTiled(const GpuRun& in, GpuOut& out) {
   if (lattice && !(L = ensureTables(in))) return failed(Status::Internal);
   std::shared_ptr<DeviceBuffer> HD;
   int warpOff = 0;
-  if ((P.hdr.active() || P.warp.active()) && !(HD = ensureGeoAux(in, warpOff))) return failed(Status::Internal);
+  if ((P.hdr.active() || P.filmFit.active() || P.warp.active()) && !(HD = ensureGeoAux(in, warpOff))) return failed(Status::Internal);
   std::shared_ptr<DeviceBuffer> LDsc, LPl;
   if (!ensureLocal(in, LDsc, LPl)) return failed(Status::Internal);
   std::shared_ptr<DeviceBuffer> SK = ensureSkin(in);
@@ -721,7 +721,7 @@ Status Executor::runTiled(const GpuRun& in, GpuOut& out) {
     w.interior = interior;
     w.work = work;
     if (L) w.job.lut = lutBind(g, *L);
-    if (HD && P.hdr.active()) w.job.lut.hdr = g.externalBuf(HD->buf);
+    if (HD && (P.hdr.active() || P.filmFit.active())) w.job.lut.hdr = g.externalBuf(HD->buf);
     if (HD && P.warp.active()) w.job.src.warp = g.externalBuf(HD->buf), w.job.src.warpOff = warpOff;
     bindL2(g, w);
     if (LDsc && LPl) {
@@ -827,6 +827,7 @@ Status Executor::runTiled(const GpuRun& in, GpuOut& out) {
     wp.interior = wp.work = WRect{0, 0, P.geo.outW, P.geo.outH};
     bindL2(g, wp);
     if (HD && P.warp.active()) wp.job.src.warp = g.externalBuf(HD->buf), wp.job.src.warpOff = warpOff;
+    if (HD && P.filmFit.active()) wp.job.lut.hdr = g.externalBuf(HD->buf);  // v8: the low planes see the fit as the window inputs do
     if (LDsc && LPl) {
       wp.job.ldesc = g.externalBuf(LDsc->buf);
       wp.job.lplanes = g.externalBuf(LPl->buf);

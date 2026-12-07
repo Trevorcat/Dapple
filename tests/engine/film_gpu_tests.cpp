@@ -90,19 +90,41 @@ struct GpuCtx {
   hal::Device& dev() { return core->dev(); }
 };
 
-// Source as RGBA32F image
+// float -> IEEE half bits, round to nearest even, saturating at the largest finite half (the resident source of the engine: convert.comp / h16)
+std::uint16_t toHalf(float f) {
+  std::uint32_t b;
+  std::memcpy(&b, &f, 4);
+  const std::uint32_t s = (b >> 16) & 0x8000u;
+  b &= 0x7FFFFFFFu;
+  if (b >= 0x477FF000u) return std::uint16_t(s | 0x7BFFu);  // >= 65520: saturate
+  if (b < 0x33000001u) return std::uint16_t(s);              // below half of the smallest denormal
+  if (b < 0x38800000u) {                                     // denormal
+    const int sh = 126 - int(b >> 23);
+    const std::uint32_t m = (b & 0x7FFFFFu) | 0x800000u;
+    std::uint32_t r = m >> (sh + 1);
+    const std::uint32_t rem = m & ((1u << (sh + 1)) - 1), half = 1u << sh;
+    if (rem > half || (rem == half && (r & 1u))) ++r;
+    return std::uint16_t(s | r);
+  }
+  std::uint32_t r = (b - 0x38000000u) >> 13;
+  const std::uint32_t rem = b & 0x1FFFu;
+  if (rem > 0x1000u || (rem == 0x1000u && (r & 1u))) ++r;
+  return std::uint16_t(s | r);
+}
+
+// Source as RGBA16F image (what the engine keeps resident; film inputs are scene-linear values well inside the half range)
 bool uploadSource(eg::Core& core, const ImageF& im, hal::ImageH* out, std::string& err) {
   hal::Device& dev = core.dev();
-  if (dev.createImage({hal::Format::RGBA32F, std::uint32_t(im.width), std::uint32_t(im.height), 1}, out) != hal::Status::Ok) return err = dev.lastError(), false;
-  const std::size_t bytes = std::size_t(im.width) * im.height * 16;
+  if (dev.createImage({hal::Format::RGBA16F, std::uint32_t(im.width), std::uint32_t(im.height), 1}, out) != hal::Status::Ok) return err = dev.lastError(), false;
+  const std::size_t bytes = std::size_t(im.width) * im.height * 8;
   auto cl = dev.begin();
   if (!cl || !core.ensureStaging(cl->slot(), bytes, err)) return false;
-  auto* dst = static_cast<float*>(core.slot(cl->slot()).staging.mapped);
+  auto* dst = static_cast<std::uint16_t*>(core.slot(cl->slot()).staging.mapped);
   for (std::size_t i = 0; i < std::size_t(im.width) * im.height; ++i) {
-    dst[4 * i] = im.data[3 * i];
-    dst[4 * i + 1] = im.data[3 * i + 1];
-    dst[4 * i + 2] = im.data[3 * i + 2];
-    dst[4 * i + 3] = 1.f;
+    dst[4 * i] = toHalf(im.data[3 * i]);
+    dst[4 * i + 1] = toHalf(im.data[3 * i + 1]);
+    dst[4 * i + 2] = toHalf(im.data[3 * i + 2]);
+    dst[4 * i + 3] = 0x3C00;
   }
   eg::GpuGraph g(dev, core.pool());
   g.copyBufferToImage(core.slot(cl->slot()).staging, g.external(*out), std::uint32_t(im.width), std::uint32_t(im.height), 1, 0);
@@ -250,7 +272,8 @@ void runCase(GpuCtx& G, const hal::ImageH& src, const ImageF& in, const CaseSpec
   ef::FilmFrameArgs a;
   a.lib = library().get();
   a.stock = c.stock;
-  const std::string paper = film::defaultPaperFor(*library(), c.stock);
+  std::string paper = film::defaultPaperFor(*library(), c.stock);
+  if (paper == "none" && std::strstr(c.name, "enlarger") && !std::strstr(c.name, "no print")) paper = "kodak_portra_endura";  // the default scan has no print: the enlarger filter acts on a paper exposure
   a.paper = paper.c_str();
   a.gain[0] = 1.3f, a.gain[1] = 1.0f, a.gain[2] = 1.6f;
   a.w = c.w;
@@ -500,7 +523,8 @@ void testBench(GpuCtx& G) {
                   {"sweep env, interactive", "kodak_portra_400", benchEnvW(), benchEnvH(), 1, false},
                   {"810x1080 (app), interactive tier", "kodak_portra_400", 810, 1080, 1, false},
                   {"810x1080 (app), final tier", "kodak_portra_400", 810, 1080, 2, false},
-                  {"3600 px (8.6 MP), final tier", "kodak_portra_400", 3600, 2400, 2, false}};
+                  {"3600 px (8.6 MP), final tier", "kodak_portra_400", 3600, 2400, 2, false},
+                  {"4000 px (12 MP), final tier", "kodak_portra_400", 4000, 3000, 2, false}};
   const char* only = std::getenv("DAPPLE_BENCH_ONLY");  // substring of the case name
   for (const B& b : bs) {
     if (only && !std::strstr(b.name, only)) continue;
@@ -527,9 +551,9 @@ void testBench(GpuCtx& G) {
     ef::GpuFilmTables gt;
     ef::GpuFilmPlanRes pr;
     CHECK(ef::uploadGpuTables(*G.core, tb, gt, err) && ef::uploadGpuPlan(*G.core, r, pr, err));
-    std::vector<double> gpuMs, wall;
+    std::vector<double> gpuMs, wall, minPass;
     ImageF out;
-    for (int i = 0; i < 12; ++i) {
+    for (int i = 0; i < 16; ++i) {
       double ms = 0;
       const auto t0 = Clock::now();
       if (!gpuFilm(*G.core, r, gt, pr, src, b.w, b.h, out, &ms, err)) {
@@ -539,6 +563,8 @@ void testBench(GpuCtx& G) {
       }
       if (i >= 2) {
         gpuMs.push_back(ms);
+        if (minPass.size() != g_lastPasses.size()) minPass.assign(g_lastPasses.size(), 1e30);
+        for (std::size_t q = 0; q < g_lastPasses.size(); ++q) minPass[q] = std::min(minPass[q], g_lastPasses[q].ms);  // per-pass minimum over the timed frames (shared machine)
         wall.push_back(msSince(t0));
       }
     }
@@ -549,7 +575,7 @@ void testBench(GpuCtx& G) {
       double tms = 0, trd = 0, twr = 0;
       std::printf("      %-34s %7s %8s %8s %7s  %s\n", b.name, "ms", "rdMB", "wrMB", "GB/s", "images");
       for (std::size_t i = 0; i < g_lastPasses.size(); ++i) {
-        const double rd = i < lg.size() ? lg[i].rdMB : 0, wr = i < lg.size() ? lg[i].wrMB : 0, ms = g_lastPasses[i].ms / (i < lg.size() && lg[i].groups > 0 ? reps : 1);
+        const double rd = i < lg.size() ? lg[i].rdMB : 0, wr = i < lg.size() ? lg[i].wrMB : 0, ms = (i < minPass.size() ? minPass[i] : g_lastPasses[i].ms) / (i < lg.size() && lg[i].groups > 0 ? reps : 1);
         std::printf("      %2zu %-31s %7.3f %8.2f %8.2f %7.1f %s\n", i, g_lastPasses[i].name.c_str(), ms, rd, wr, ms > 0 ? (rd + wr) / 1024.0 / (ms / 1000.0) : 0.0,
                     i < lg.size() ? lg[i].desc.c_str() : "");
         tms += ms, trd += rd, twr += wr;
@@ -573,7 +599,7 @@ void testBench(GpuCtx& G) {
       std::sort(gpuMs.begin(), gpuMs.end());
       std::sort(wall.begin(), wall.end());
       std::printf("  %-36s GPU %.2f ms (median of %zu%s), wall incl. readback %.2f ms\n", b.name, gpuMs[gpuMs.size() / 2], gpuMs.size(),
-                  G.dev().caps().timestamps ? ", timestamps" : "", wall[wall.size() / 2]);
+                  G.dev().caps().timestamps ? ", timestamps" : "", gpuMs[0], wall[wall.size() / 2]);
     }
     ef::releaseGpuTables(*G.core, gt);
     ef::releaseGpuPlan(*G.core, pr);
@@ -581,6 +607,72 @@ void testBench(GpuCtx& G) {
   }
 }
 
+
+// Error of a finer raw-exposure table read with bilinear taps against the Mitchell lookup of the node (item: 4 fetches instead of 16).
+void testRawFine(GpuCtx&) {
+  ef::FilmFrameArgs a;
+  a.lib = library().get();
+  a.stock = "kodak_portra_400";
+  const std::string paper = film::defaultPaperFor(*library(), a.stock);
+  a.paper = paper.c_str();
+  a.gain[0] = 1.3f, a.gain[1] = 1.0f, a.gain[2] = 1.6f;
+  a.w = 640, a.h = 480;
+  a.quality = 2;
+  ef::FilmResolved r;
+  ef::filmFrameResolved(a, r);
+  ef::FilmTablesHandle tb;
+  std::string err;
+  CHECK(ef::bakeFilmTables(r, tb, &err));
+  const auto& t = tb.raw->t;
+  const int N = t.rawN, stride = N + 2;
+  const float* T = t.raw.data();
+  auto mk0 = [](double x) { return ((7.0 * x - 12.0) * x * x + 16.0 / 3.0) / 6.0; };
+  auto mk1 = [](double x) { return (((-7.0 / 3.0 * x + 12.0) * x - 20.0) * x + 32.0 / 3.0) / 6.0; };
+  auto mitch = [&](double aa, double cc, double out[3]) {
+    int ia = std::min(int(aa), N - 2), ic = std::min(int(cc), N - 2);
+    const double fa = aa - ia, fc = cc - ic;
+    const double wa[4] = {mk1(fa + 1), mk0(fa), mk0(1 - fa), mk1(2 - fa)}, wc[4] = {mk1(fc + 1), mk0(fc), mk0(1 - fc), mk1(2 - fc)};
+    out[0] = out[1] = out[2] = 0;
+    for (int dj = 0; dj < 4; ++dj)
+      for (int di = 0; di < 4; ++di)
+        for (int k = 0; k < 3; ++k) out[k] += wa[di] * wc[dj] * T[4 * (std::size_t(ic + dj) * stride + ia + di) + k];
+  };
+  double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
+  for (int j = 0; j < stride; ++j)
+    for (int i = 0; i < stride; ++i)
+      for (int k = 0; k < 3; ++k) {
+        lo[k] = std::min<double>(lo[k], T[4 * (std::size_t(j) * stride + i) + k]);
+        hi[k] = std::max<double>(hi[k], T[4 * (std::size_t(j) * stride + i) + k]);
+      }
+  std::printf("  raw table %d x %d, value range %.4g .. %.4g\n", N, N, lo[0], hi[0]);
+  for (int f : {1, 2, 4}) {
+    const int M = f * (N - 1) + 1;
+    std::vector<double> F(std::size_t(M) * M * 3);
+    for (int j = 0; j < M; ++j)
+      for (int i = 0; i < M; ++i) mitch(double(i) / f, double(j) / f, &F[(std::size_t(j) * M + i) * 3]);
+    double maxe = 0, sume = 0, maxrel = 0;
+    std::size_t n = 0;
+    for (int j = 0; j < 400; ++j)
+      for (int i = 0; i < 400; ++i) {
+        const double aa = (i + 0.37) / 400.0 * (N - 1), cc = (j + 0.61) / 400.0 * (N - 1);
+        double ex[3];
+        mitch(aa, cc, ex);
+        const double sx = aa * f, sy = cc * f;
+        const int ix = std::min(int(sx), M - 2), iy = std::min(int(sy), M - 2);
+        const double fx = sx - ix, fy = sy - iy;
+        for (int k = 0; k < 3; ++k) {
+          const double* p = &F[(std::size_t(iy) * M + ix) * 3 + k];
+          const double v = (p[0] * (1 - fx) + p[3] * fx) * (1 - fy) + (p[3 * M] * (1 - fx) + p[3 * M + 3] * fx) * fy;
+          const double e = std::fabs(v - ex[k]);
+          maxe = std::max(maxe, e / (hi[k] - lo[k] + 1e-30));
+          maxrel = std::max(maxrel, e / (std::fabs(ex[k]) + 1e-3 * (hi[k] - lo[k])));
+          sume += e / (hi[k] - lo[k] + 1e-30);
+          ++n;
+        }
+      }
+    std::printf("  bilinear of a %dx finer table (%d x %d): max err %.3g of range, mean %.3g, max relative %.3g\n", f, M, M, maxe, sume / double(n), maxrel);
+  }
+}
 
 // Interactive-tier merging of the small exposure-mixture components (film_gpu.cpp mergeSmallComps, GPU only): the GPU frame with merging
 // against the GPU frame without it, and both against the CPU frame, on a hard scene (dim surround, 4 to 16 times over-white lamps).
@@ -830,6 +922,170 @@ void testFrames() {
   }
 }
 
+// Scene range fit (hdr_apply.glsl vs hdr::apply): a frame whose sky sits 6+ EV above the key, film portra400, paper "none" and the default print paper.
+// The GPU frame must match the CPU frame on 8-bit RGB (mean |diff| <= 1/255, p99 <= 3/255) and must differ from the GPU frame with
+// DAPPLE_FILM_RANGE_FIT=0 in the sky (the fit really runs on the GPU).
+void testFit() {
+  std::string err;
+  eg::ContextOptions co;
+  co.device.allowSoftware = std::getenv("DAPPLE_GPU_SOFTWARE") != nullptr;
+  co.device.profile = std::getenv("DAPPLE_GPU_PROFILE") != nullptr;
+  auto ctx = eg::Context::create(co, err);
+  if (!ctx) {
+    std::printf("no usable GPU context: %s\n", err.c_str());
+    std::exit(77);
+  }
+  if (!library()) std::exit(77);
+  film::setLibrary(library());
+  CameraRegistry cams = CameraRegistry::withBuiltins();
+  const CameraProfile& cam = cams.resolve("", "");
+  auto makeScene = [](int W, int H) {
+  SourceImage src = dapple::gpu::makeTestImage(W, H);
+  for (int y = 0; y < 3 * H / 5; ++y)  // sky: the top right fifth, 11.5 .. 23 (6 .. 7 EV above the 0.18 grey), a bit bluish, on the rich test picture
+    for (int x = 4 * W / 5; x < W; ++x) {
+      const float l = 11.5f + 11.5f * float(x - 4 * W / 5) / float(W / 5);
+      float* o = src.linear.row(y) + 3 * x;
+      o[0] = 0.8f * l;
+      o[1] = 0.95f * l;
+      o[2] = 1.1f * l;
+    }
+  for (int y = 5 * H / 6; y < H; ++y)  // deep shadows (about 9 EV below the grey): the lift end of the fit
+    for (int x = 0; x < 3 * W / 5; ++x) {
+      const float l = 0.0004f * (1.f + 2.f * float(x) / float(W));
+      float* o = src.linear.row(y) + 3 * x;
+      o[0] = 1.05f * l;
+      o[1] = l;
+      o[2] = 0.92f * l;
+    }
+return src;  };  const int W = 960, H = 640;  const SourceImage src = makeScene(W, H);
+  dapple::gpu::Rig rig(ctx, src, cam);
+  auto setFit = [](const char* v) {
+#ifdef _WIN32
+    _putenv_s("DAPPLE_FILM_RANGE_FIT", v);
+#else
+    setenv("DAPPLE_FILM_RANGE_FIT", v, 1);
+#endif
+  };
+  for (const char* paper : {"none", "kodak_portra_endura"}) {
+    EditParams p;
+    p.filmStock = "kodak_portra_400";
+    p.filmPaper = paper;
+    p.filmGrain = 0;
+    FastOptions fo;
+    fo.spatial = SpatialQuality::Full;
+    std::uint8_t* out[3] = {nullptr, nullptr, nullptr};  // cpu fit, gpu fit, gpu no fit
+    int w = 0, h = 0, gw = 0, gh = 0;
+    for (int k = 0; k < 3; ++k) {
+      setFit(k == 2 ? "0" : "1");
+      engine::point::Params r = engine::point::resolve(p, cam, nullptr);
+      if (k == 0) {
+        engine::point::Hdr fit;
+        engine::point::filmFitBind(r, p, src, fit);
+        std::printf("  fit bind %s: active %d range %.2f EV, film shows %.2f EV, key %.2f\n", paper, int(fit.active()), fit.range, fit.shown, fit.key);
+      }
+      engine::GpuStats st;
+      if (k == 0) out[k] = renderFrame8(p, cam, nullptr, src, 41, fo, w, h);
+      else out[k] = rig.render(p, r, src, fo, 41, gw, gh, &st, err, 0, 0.f, nullptr);
+    }
+    setFit("1");
+    if (!out[0] || !out[1] || !out[2] || w != gw || h != gh) {
+      std::printf("  fit parity %s: render failed: %s\n", paper, err.c_str());
+      ++g_failures;
+      continue;
+    }
+    auto absDiff = [&](const std::uint8_t* a, const std::uint8_t* b, int y0, int y1, int x0, double& mean, double& p99, int& mx) {
+      std::vector<int> hist(256, 0);
+      double sum = 0;
+      std::size_t n = 0;
+      mx = 0;
+      for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < w; ++x)
+          for (int c = 0; c < 3; ++c) {
+            const int d = std::abs(int(a[(std::size_t(y) * w + x) * 4 + c]) - int(b[(std::size_t(y) * w + x) * 4 + c]));
+            ++hist[d];
+            sum += d;
+            ++n;
+            mx = std::max(mx, d);
+          }
+      mean = sum / double(n);
+      std::size_t acc = 0;
+      p99 = 255;
+      for (int d = 0; d < 256; ++d) {
+        acc += hist[d];
+        if (double(acc) >= 0.99 * double(n)) {
+          p99 = d;
+          break;
+        }
+      }
+    };
+    double m, q;
+    int mx;
+    absDiff(out[1], out[0], 0, h, 0, m, q, mx);
+    std::printf("  fit parity %-20s GPU vs CPU: mean %.4f /255, p99 %.0f, max %d\n", paper, m, q, mx);
+    CHECK(m <= 1.0 && q <= 3.0);
+    {  // a tiled export (tiles of 256 px) of the same frame: the same pixels as the whole-frame render, and as close to the CPU
+      engine::point::Params r = engine::point::resolve(p, cam, nullptr);
+      std::vector<std::uint8_t> img;
+      int tw0 = 0, th0 = 0;
+      engine::GpuStats st;
+      const bool okT = rig.exportTiled(p, r, src, 0, 41, 256, false, 0.f, [&](int ow, int oh) { tw0 = ow; th0 = oh; img.assign(std::size_t(ow) * oh * 4, 255); },
+                                       [&](int x, int y, int tw, int th, const std::uint8_t* rgba, std::size_t stride) {
+                                         for (int j = 0; j < th; ++j) std::memcpy(img.data() + (std::size_t(y + j) * tw0 + x) * 4, rgba + std::size_t(j) * stride, std::size_t(tw) * 4);
+                                         return true;
+                                       },
+                                       &st, err, nullptr);
+      if (!okT || tw0 != w || th0 != h) {
+        std::printf("  fit tiled %s: export failed: %s\n", paper, err.c_str());
+        ++g_failures;
+      } else {
+        double mt, qt, mt2, qt2;
+        int mxt, mxt2;
+        absDiff(img.data(), out[1], 0, h, 0, mt, qt, mxt);
+        absDiff(img.data(), out[0], 0, h, 0, mt2, qt2, mxt2);
+        std::printf("  fit tiled %-20s vs whole GPU frame: mean %.4f max %d | vs CPU: mean %.4f p99 %.0f max %d\n", paper, mt, mxt, mt2, qt2, mxt2);
+        CHECK(mt2 <= 1.0 && qt2 <= 3.0 && mxt == 0);  // tiles reproduce the whole frame exactly, the low planes included
+      }
+    }
+    double ms, qs, mc, qc;
+    int mxs, mxc;
+    absDiff(out[1], out[2], 0, h, 0, ms, qs, mxs);
+    absDiff(out[0], out[2], 0, h, 0, mc, qc, mxc);
+    std::printf("  fit %-20s whole frame: GPU fit vs GPU no-fit mean %.3f p99 %.0f max %d (CPU fit vs GPU no-fit mean %.3f max %d)\n", paper, ms, qs, mxs, mc, mxc);
+    CHECK(ms > 0.3 && mxs >= 8);  // the fit changes the frame on the GPU as much as on the CPU
+    CHECK(std::fabs(ms - mc) < 0.1 * mc);
+    for (int k = 0; k < 3; ++k) std::free(out[k]);
+  }
+  // timing (median of 5 frames, GPU ms and wall incl. readback): the 1600 px preview and the 12 MP frame, film on, fit on vs DAPPLE_FILM_RANGE_FIT=0
+  for (const std::pair<int, int>& sz : {std::pair<int, int>{1600, 1067}, {4000, 3000}}) {
+    const SourceImage big = makeScene(sz.first, sz.second);
+    dapple::gpu::Rig rigBig(ctx, big, cam);
+    for (const char* paper : {"none", "kodak_portra_endura"})
+      for (const char* fitOn : {"1", "0"}) {
+        setFit(fitOn);
+        EditParams p;
+        p.filmStock = "kodak_portra_400";
+        p.filmPaper = paper;
+        FastOptions fo;
+        fo.spatial = SpatialQuality::Full;
+        engine::point::Params r = engine::point::resolve(p, cam, nullptr);
+        std::vector<double> gms, wall;
+        for (int i = 0; i < 7; ++i) {
+          engine::GpuStats st;
+          int bw = 0, bh = 0;
+          const auto t0 = Clock::now();
+          std::uint8_t* o = rigBig.render(p, r, big, fo, 41, bw, bh, &st, err, 0, 0.f, nullptr);
+          const double ms = msSince(t0);
+          std::free(o);
+          if (i >= 2) gms.push_back(st.gpuMs), wall.push_back(ms);
+        }
+        std::sort(gms.begin(), gms.end());
+        std::sort(wall.begin(), wall.end());
+        std::printf("  timing %dx%d %-20s fit %s: GPU %.2f ms, wall %.2f ms (median of 5)\n", sz.first, sz.second, paper, fitOn[0] == '1' ? "on " : "off", gms[2], wall[2]);
+      }
+    setFit("1");
+  }
+}
+
 // Film windows (stage 2 of the film without frame-sized planes): the same film frame rendered as one window (the whole-frame path) and as tiled
 // exports of 256, 512 and 1024 px must give identical pixels; every tile recomputes E2 and q inside its window from the low planes of the picture.
 // Also prints the halo of the stocks. DAPPLE_FILM_TILES_LIST=1 prints the class of every stock of the library and stops.
@@ -945,6 +1201,11 @@ int main(int argc, char** argv) {
     std::printf(g_failures ? "FAILED: %d check(s)\n" : "ok\n", g_failures);
     return g_failures ? 1 : 0;
   }
+  if (argc >= 2 && std::string(argv[1]) == "fit") {
+    testFit();
+    std::printf(g_failures ? "FAILED: %d check(s)\n" : "ok\n", g_failures);
+    return g_failures ? 1 : 0;
+  }
   if (argc >= 2 && std::string(argv[1]) == "frames") {
     testFrames();
     std::printf(g_failures ? "FAILED: %d check(s)\n" : "ok\n", g_failures);
@@ -970,6 +1231,7 @@ int main(int argc, char** argv) {
       for (const std::pair<int, int>& sz : {std::pair<int, int>{201, 151}, {37, 29}, {513, 331}, {1000, 3}, {64, 64}}) testMixture(G, sz.first, sz.second);
   }
   else if (id == "bench") testBench(G);
+  else if (id == "rawfine") testRawFine(G);
   else if (id == "merge") testMerge(G);
   else if (id.empty() || id == "all") testCases(G, false);
   // one frame of every kind (point chain, scan, interactive halation, final tier, grain, grain drag, boost, enlarger filter, dye-cloud blur) at 320 x 224

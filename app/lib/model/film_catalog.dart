@@ -68,9 +68,10 @@ class FilmCatalog {
 
   List<FilmStock> inGroup(FilmGroup g) => [for (final s in stocks) if (s.group == g) s];
 
-  /// Paper a printed stock gets when the edit names none (the engine's default).
+  /// Paper a stock gets when the edit names none (the engine's default): kPaperNone (scan) for still negatives, the print film for cinema.
   String defaultPaperOf(FilmStock s) {
     final p = s.paper ?? (s.group == FilmGroup.cinema ? kDefaultCinemaPaper : kDefaultPaper);
+    if (p == kPaperNone) return kPaperNone;
     if (papers.any((x) => x.id == p)) return p;
     return papers.isEmpty ? kPaperNone : papers.first.id;
   }

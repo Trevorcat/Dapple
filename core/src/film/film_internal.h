@@ -205,6 +205,43 @@ struct RawLutParams {
 std::shared_ptr<RawLut> bakeRawLut(const FilmStock& film, const UpsampleTable& up, const RawLutParams& rp,
                                    const Spec& iRef, double wx, double wy, const Mat3& mIn);
 
+// Lab scanner of a colour negative with no print (film_model.cpp, docs/engine/pipeline-architecture.md section 18.x). The setup holds the
+// shipped constants; tests may change it to compare candidates (not thread safe, single threaded test code only).
+// Hue-sectored correction of the scanner profile: in Oklab of the matrix output (linear sRGB primaries) the hue is rotated by dh(h) degrees and the
+// chroma scaled by exp(lk(h)); both are periodic Fourier series (harmonics 0..4: a0, a1, b1, ... a4, b4) of the Oklab hue h, ramped in by
+// w = c^2 / (c^2 + c0^2) with c = chroma / lightness (exposure independent; greys stay exactly grey), lightness unchanged.
+constexpr int kScanHarm = 4, kScanCorrN = 2 * kScanHarm + 1;  // harmonics 1..4: cos / sin pairs after the mean
+struct ScanCorr {
+  double dh[kScanCorrN];  // degrees
+  double lk[kScanCorrN];  // ln of the chroma scale
+  double c0;
+};
+struct ScanSetup {
+  double centreNm[3];
+  double sigmaNm;
+  const char* lamp;
+  bool de2000;    // the profile fit minimises CIEDE2000 (else CIE76)
+  bool perStock;  // fit the 3x3 on each stock's own chart (the first version) instead of the shared lab profile
+  double memoryWeight;  // weight of the skin / sky / foliage patches (and their pastel mixes) in the profile fit
+  double ridge;         // penalty on the off-diagonal entries of the profile (keeps the unmixing gentle, in colour-difference units per unit squared)
+  Mat3 shared;    // the shared lab profile: one matrix for every colour negative
+  ScanCorr corr;  // ... and its hue-sectored correction (after the matrix)
+};
+ScanSetup& scanSetup();
+constexpr int kScannerNeutral = 2;  // scannerProfileId of "neutral": no scanner rendering
+constexpr int kScanChartN = 114;  // 24 ColorChecker patches + 18 chromatic ones at half saturation + the same 18 as light tints (skies, pastel colours of real photos) + 54 cyan-blue (Lab hues 170..290 deg, 3 lightnesses, 2 chromas)
+Vec3 scanChartTarget(int i);                        // linear sRGB of training patch i (0..23 the chart, 24..41 chart patch i-24 mixed 50 % with its own grey, 42..59 chart patch i-42 mixed 50 % with light grey, 60..113 cyan-blue)
+Vec3 scanChartGoal(int i);                          // what the scanner should deliver: the patch with the scanner tone curve on its luminance
+Vec3 scanProfiled(const Mat3& m, const ScanCorr& cr, const Vec3& inv);  // tone(correct(m * inv)): scanner output (linear) for inverted values inv
+void scanSaturate(double s, double r[3]);  // the scanner's saturation setting: Oklab chroma x 1.4^s, ramped in from neutral like scanCorrect (s == 0: untouched)
+void scanCorrect(const ScanCorr& cr, double r[3]);  // the hue-sectored correction on linear scanner RGB (Oklab hue / chroma, lightness kept, grey exact)
+Vec3 scanLabOfRgb(const Vec3& linRgb);              // CIELAB (D65 white) of a linear sRGB colour
+double scanDeltaE76(const Vec3& a, const Vec3& b);  // Lab, Lab
+double scanDeltaE2000(const Vec3& a, const Vec3& b);
+// Matrix with row sums 1 that maps the inverted chart values onto the chart (least squares start, pattern search on the colour difference).
+// With corr != nullptr the hue-sectored correction is fitted jointly with the matrix (starting from *corr). mStart != nullptr holds the matrix at *mStart and fits the correction only; nFit limits the fit to the first nFit training patches.
+Mat3 fitScanProfile(const Vec3 inv[kScanChartN], bool de2000, double* meanDe = nullptr, ScanCorr* corr = nullptr, const Mat3* mStart = nullptr, int nFit = kScanChartN);
+
 // Double precision model. Owns everything derived from (stocks, non-spatial params).
 class FilmModel {
  public:
@@ -249,6 +286,8 @@ class FilmModel {
     p_.camera.adaptationDegree = degree;
     buildInputMatrix();
   }
+  // The scanner's saturation setting (FilmParams::scannerSat) for the next bake*(): a run-time knob of the scan table, no rebuild.
+  void setScanSat(double s) { scanSat_ = s; }
   void setBlackMix(double mix) {
     p_.scanner.blackMix = mix;
     buildBlackWhite();
@@ -300,6 +339,7 @@ class FilmModel {
   bool bwOn_ = false;
   bool postOn_ = false;  // paper-to-screen mapping after the gamut compression (scanner.paperReference)
   double postM_ = 1, postQ_ = 0;
+  double slideWhiteY_ = 0;  // positive stock scanned directly: luminance of the clear film (Dmin), the scan white reference
   double postKnee_ = 1, postShoulderM_ = 0, postToeL_ = 0, postToeS_ = 1;  // highlight shoulder of the paper-to-screen mapping
   void applyPost(Vec3& rgb) const;
   double bwM_ = 1, bwQ_ = 0, bwExposure_ = 1;
@@ -312,6 +352,34 @@ class FilmModel {
   Vec3 dMidDir_{};
   Vec3 dMinFilm_{}, dMaxFilm_{};
   Vec3 dMinScan_{}, dMaxScan_{};
+
+  // Lab scanner for a colour negative with no print (docs/engine/pipeline-architecture.md section 18): narrow-band channel densities of the
+  // developed film are inverted per channel (base / slope calibrated on the stock's own grey ramp), neutral-balanced along the ramp,
+  // profiled to sRGB with one 3x3 matrix (row sums 1) and passed through the scanner's default tone curve.
+  bool negScan_ = false;
+  double scanSat_ = 0.0;      // scanner saturation setting, -1..1 (scanSaturate); 0 = skipped
+  int scannerId_ = 2;        // lab rendering after the neutral scan (scannerProfileId; 2 = none)
+  Spec scanSens_[3]{};        // scanner lamp * channel sensitivity
+  double scanNorm_[3]{};      // the lamp through clear air
+  Vec3 scanBase_{}, scanGamma_{}, scanGrey_{};  // clear-film density, mid-scale slope (density per log10 exposure), 18 % grey density
+  std::vector<double> scanCorrX_[3], scanCorrD_[3];  // grey-ramp balance: ln(inverted value) -> ln correction
+  Mat3 scanM_{};
+  ScanCorr scanCorr_{};
+  Vec3 scanInv_[kScanChartN]{};
+  double scanFitDe_ = 0;
+  void buildNegScan();
+  Vec3 scanDensity(const Vec3& dp) const;
+  Vec3 scanInvert(const Vec3& dp) const;
+  Vec3 negScanRgb(const Vec3& dp, double gain) const;
+
+ public:
+  bool negativeScan() const { return negScan_; }
+  Vec3 scanSlope() const { return scanGamma_; }
+  Vec3 scanBaseDensity() const { return scanBase_; }
+  double scanFitDeltaE() const { return scanFitDe_; }
+  const Vec3* scanChartInverted() const { return scanInv_; }  // the chart through exposure, develop, scan, inversion (before the profile)
+  Mat3 scanProfile() const { return scanM_; }
+  ScanCorr scanCorrection() const { return scanCorr_; }
 };
 
 }  // namespace dapple::film::detail

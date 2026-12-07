@@ -25,6 +25,7 @@
 // window of film EVs in which the scene's shadows (p2) stay above the toe of the stock's green density curve and its
 // highlights (p99.5) stay below the shoulder. See docs/engine/pipeline-architecture.md section 18.
 #include <atomic>
+#include <cmath>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -83,10 +84,9 @@ constexpr float kFilmRangeFraction = 0.80f;
 constexpr float kFilmRangeFractionMin = 0.55f, kFilmRangeFractionMax = 0.98f;  // film_latitude -1 / +1
 constexpr float kFilmShootEdgeFraction = 0.55f;  // film_shoot +-1: the EV where the in-range share drops to this
 constexpr float kFilmShootMaxEv = 3.f;           // ... never further than this from the automatic exposure
-constexpr float kFilmPrintDarkL = 30.f, kFilmPrintLightL = 85.f;  // film_print -1 / +1: median L* relative to the paper white
-// film_print +-1 moves the median at least this many L* units from the automatic one when the band end is closer or on the wrong side
-// (still limited by what the paper / scan can reach), so neither end of the print axis is ever dead.
-constexpr float kFilmPrintMinStepL = 8.f;
+// film_print (-1 .. +1) is a brightness change of the picture (v10): the median's display luminance times 2^(s * kFilmPrintStops) (s > 0 = lighter),
+// the same number of output stops on every stock and photo; the print / scan EV is solved for it inside the paper / scan range (FilmPrintRange).
+constexpr float kFilmPrintStops = 1.f;
 // A film with no print (scan / slide): the automatic exposure stops at the lamp cap (clear film = display white); film_print +1 may lift the
 // scan exposure this many stops above the automatic value (film_print 0 is unchanged).
 constexpr float kFilmScanLiftEv = 1.f;
@@ -139,7 +139,10 @@ struct FilmMatchInfo {
 struct FilmExposure {
   float filmEv = 0.f;   // EditParams::filmKeyEv
   float printEv = 0.f;  // EditParams::filmPrintEv
+  float targetL = std::nanf("");  // EditParams::filmTargetL: the standard render median the print was solved to, 1 L* steps (NaN: none, v5)
 };
+// The target the scene range fit places its headroom ramp with: the median L* of the standard render in 1 L* steps (NaN stays NaN).
+inline float filmTargetKey(float targetL) { return std::isfinite(targetL) ? std::round(targetL) : std::nanf(""); }
 
 // Median CIE L* of an sRGB-encoded float image (BT.709 luminance of the linearised values).
 float medianLightness(const ImageF& srgbEncoded);
@@ -167,6 +170,8 @@ struct SceneStats {
   std::vector<float> logH0;               // sorted log10(Y / 0.184) of the pixels counted (unclipped; all when mostly clipped)
 };
 SceneStats sceneLumaStats(const ImageF& linear, const float gain[3]);
+// The same for a picture the film sees through the scene range fit (v8): the clipping fraction counts the white of `clipSrc` (the unfitted picture).
+SceneStats sceneLumaStats(const ImageF& fitted, const ImageF& clipSrc, const float gain[3]);
 // The same for a source picture as the film reads it: a display-referred source (JPEG / PNG / HEIC) goes through the inverse camera rendering first
 // (core/src/film_kernels.h DisplayInverse), the clipping fraction still counts the picture's own white.
 SceneStats sceneLumaStats(const SourceImage& src, const float gain[3]);
@@ -182,6 +187,7 @@ struct FilmMatchOptions {
   bool latitude = true;       // mode Pull / Full: apply the window (Full sets pull 1, latitude false)
   float shoulderMarginReversal = kFilmShoulderMarginReversalLogH;
   float negativeBiasEv = kFilmNegativeBiasEv;  // env DAPPLE_FILM_MATCH_NEG_BIAS (experiments)
+  bool v7 = true;  // v7 "exposure decides character, the print decides brightness" (mode Meter); DAPPLE_FILM_MATCH_V5=1 selects the v5 behaviour
   // env: DAPPLE_FILM_MATCH_FULL=1, and for experiments DAPPLE_FILM_MATCH_PULL=<f>, DAPPLE_FILM_MATCH_REV_MARGIN=<logH>
   // DAPPLE_FILM_MATCH_FULL=1: the old behaviour (100 % match, no window) for A/B; DAPPLE_FILM_MATCH_PULL=<f>: mode Pull
   static FilmMatchOptions fromEnv();
@@ -191,7 +197,7 @@ struct FilmMatchOptions {
 // compensation for the scene's intended key: EV_scene = clamp(log2(Y(keyL) / 0.184), kFilmSceneEvMin, kFilmSceneEvMax), keyL =
 // median L* of the develop render at exposure 0. Neither depends on the stock.
 float meterEv(const SceneStats& st0);
-float sceneKeyEv(float keyL);
+float sceneKeyEv(float keyL, float defScale = kFilmSceneKeyScale);
 // v5 diagnostics: stops of the scene (p2 below the toe, p99.5 above the shoulder) at film EV `ev` on top of the stats' gain.
 void scenePlacement(const FilmLatitude& lat, const SceneStats& st, float ev, float* belowToe, float* aboveShoulder);
 // v5 stage 3: the print exposure (EV, positive = brighter) at which an 18.4 % grey card exposed at box speed + the type convention
@@ -220,6 +226,16 @@ void applyFilmWb(film::FilmParams& fp, const EditParams& p);
 // CIE xy of the stock's reference illuminant (profile info.reference_illuminant); false when unknown.
 bool filmReferenceXy(const film::FilmStock& s, double* x, double* y);
 
+// v9: the headroom of the film + print chain around the scene key (replaces the symmetric filmShownRange of v8, which measured the print's
+// mid-tone contrast, not what the print can hold). A neutral grey ramp (-9 .. +9 EV) through the model (FilmSimulator::probeUniform: develop +
+// print or clear-film scan, display-encoded L*), placed so that the sample `keyOffsetEv` EV from mid-grey (the scene key of the hdr curve) lands at
+// `targetL` (the median L* of the standard render; the print / scan EV is solved on the ramp alone, a slide whose scan ran out moves the film EV as
+// solveMeter does; NaN = the automatic placement, the print constant of the paper). `up` = EV from the key until the output reaches the chain's
+// white L* - 4, `down` = EV until it reaches its black L* + 4 (9 when it never does). Cached per (stock, paper, target to 1 L*, key to 1/4 EV).
+// The scene range fit (point::filmFitBind) compresses only the scene's excess beyond each end. False when the stock is unknown.
+bool filmHeadroom(const std::shared_ptr<const film::FilmLibrary>& lib, const std::string& filmId, const std::string& paperId, float targetL,
+                  float keyOffsetEv, float& up, float& down);
+
 // Share of the scene's pixels inside the stock's [toe, shoulder] at film EV `ev` (on top of the stats' own gain).
 float inRangeFraction(const SceneStats& st, const FilmLatitude& lat, float ev);
 // The in-range fraction target for film_latitude l (-1..1): 0.55 .. 0.80 .. 0.98.
@@ -231,6 +247,7 @@ struct MeterInputs {
   std::string film, paper;  // paper resolved ("none" = scan)
   SceneStats st0, stFull;   // before / after the develop exposure (the diagnostics and the range use stFull)
   float keyL0 = 0.f;        // median L* of the develop render at exposure 0
+  float targetL = std::nanf("");  // v7: median L* of the develop render at the user's exposure (the print / scan is solved to it); NaN = v5
   float shoot = 0.f, print = 0.f, latitude = 0.f;  // EditParams::filmShoot / filmPrint / filmLatitude
   double sceneX = 0, sceneY = 0;  // assumed scene illuminant xy (filmInputAdaptation with film_wb = 1; 0 = unknown), for the pad labels
   float negativeBiasEv = kFilmNegativeBiasEv;
@@ -280,6 +297,7 @@ struct FilmPrintRange {
   float loL = 0.f, hiL = 0.f;        // usable range: black raised by kPaperBlackMarginD, white lowered by kPaperWhiteMarginD
   bool scan = false;                 // no print: the scan of the film itself
   float maxPrintEv = kFilmMaxPrintEv;  // scan / projection (no print): the lamp may not lift the clear film above that white
+  float evTravel = kFilmMaxPrintEv;    // stops each way the print / scan exposure may travel (a negative scanned directly: more, it keeps ratios and no longer clips)
 };
 FilmPrintRange filmPrintRange(const std::shared_ptr<const film::FilmLibrary>& lib, const std::string& film, const std::string& paper);
 
@@ -324,7 +342,7 @@ FilmExposure matchFilmExposure(const EditParams& p, const CameraProfile& camera,
 struct FilmMatchCache {
   bool haveBase = false;
   std::string baseKey, keyL0Key, seriesCtx;
-  float gain[3] = {1.f, 1.f, 1.f}, keyL0 = 0.f;
+  float gain[3] = {1.f, 1.f, 1.f}, keyL0 = 0.f, keyT = 0.f, keyQ = std::nanf("");  // keyT: v7 target key at the user's exposure
   SceneStats st, st0;
   std::map<int, std::vector<std::pair<float, float>>> series;  // film EV (x1000) -> (print EV, median L*) sorted by print EV
   bool lastApprox = false;  // the last match interpolated a median (only while a slider moves)

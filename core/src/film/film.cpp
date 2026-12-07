@@ -33,6 +33,62 @@ const KernelSet& selectKernels() {
 #endif
   return kBase;
 }
+
+void fitNeutral(const KView& v0, float w[4], float kc[4]) {
+  KView v = v0;
+  v.fit = nullptr;
+  v.dr = nullptr;
+  const KernelSet& ks = selectKernels();
+  auto expo = [&](const double rgb[3], double e[3]) {
+    const float in[3] = {float(rgb[0]), float(rgb[1]), float(rgb[2])};
+    float o[3];
+    ks.exposure(v, in, o, 1, 1.f, 0);
+    for (int c = 0; c < 3; ++c) e[c] = o[c];
+  };
+  const double one[3] = {1, 1, 1};
+  double e0[3];
+  expo(one, e0);
+  // Jacobian of the exposure at the neutral (central differences), then the ProPhoto luminance pulled back through it: Y = l . rgb = l . J^-1 e
+  double J[3][3];
+  const double eps = 0.05;
+  for (int j = 0; j < 3; ++j) {
+    double p[3] = {1, 1, 1}, m[3] = {1, 1, 1}, ep[3], em[3];
+    p[j] += eps, m[j] -= eps;
+    expo(p, ep);
+    expo(m, em);
+    for (int c = 0; c < 3; ++c) J[c][j] = (ep[c] - em[c]) / (2 * eps);
+  }
+  const double det = J[0][0] * (J[1][1] * J[2][2] - J[1][2] * J[2][1]) - J[0][1] * (J[1][0] * J[2][2] - J[1][2] * J[2][0]) +
+                     J[0][2] * (J[1][0] * J[2][1] - J[1][1] * J[2][0]);
+  const double lum[3] = {0.2880402, 0.7118741, 0.0000857};
+  double wv[3] = {lum[0], lum[1], lum[2]};
+  if (std::fabs(det) > 1e-12) {
+    double inv[3][3];
+    inv[0][0] = (J[1][1] * J[2][2] - J[1][2] * J[2][1]) / det, inv[0][1] = (J[0][2] * J[2][1] - J[0][1] * J[2][2]) / det,
+    inv[0][2] = (J[0][1] * J[1][2] - J[0][2] * J[1][1]) / det;
+    inv[1][0] = (J[1][2] * J[2][0] - J[1][0] * J[2][2]) / det, inv[1][1] = (J[0][0] * J[2][2] - J[0][2] * J[2][0]) / det,
+    inv[1][2] = (J[0][2] * J[1][0] - J[0][0] * J[1][2]) / det;
+    inv[2][0] = (J[1][0] * J[2][1] - J[1][1] * J[2][0]) / det, inv[2][1] = (J[0][1] * J[2][0] - J[0][0] * J[2][1]) / det,
+    inv[2][2] = (J[0][0] * J[1][1] - J[0][1] * J[1][0]) / det;
+    double s = 0;
+    double t[3];
+    for (int c = 0; c < 3; ++c) {
+      double a = 0;
+      for (int j = 0; j < 3; ++j) a += lum[j] * inv[j][c];
+      t[c] = std::max(a * e0[c], 0.0);  // share of the neutral's luminance that layer c carries
+      s += t[c];
+    }
+    if (s > 1e-9 && std::isfinite(s))
+      for (int c = 0; c < 3; ++c) wv[c] = t[c] / s;
+  }
+  double o[3], mo = 0;
+  for (int c = 0; c < 3; ++c) {
+    o[c] = std::log10(std::max(e0[c], 0.0) + 1e-10);
+    mo += wv[c] * o[c];
+  }
+  for (int c = 0; c < 3; ++c) w[c] = float(wv[c]), kc[c] = float(o[c] - mo);
+  w[3] = kc[3] = 0.f;
+}
 }  // namespace detail
 
 namespace {
@@ -176,6 +232,9 @@ Key bakeKey(const FilmParams& p) {
   for (double v : {double(m.active), m.gammaFactor, m.gammaFactorFast, m.gammaFactorSlow, m.gammaFactorRed,
                    m.gammaFactorGreen, m.gammaFactorBlue})
     keyNum(k, v);
+  keyStr(k, p.scannerProfile);  // the lab scanner rendering is baked into the scan table
+  keyNum(k, p.scannerSat);      // ... and so is its saturation setting
+
   keyNum(k, p.io.scanFilm);
   for (double v : {double(p.scanner.blackCorrection), double(p.scanner.whiteCorrection), p.scanner.blackLevel, p.scanner.whiteLevel,
                    double(p.scanner.paperReference), p.scanner.blackMix})
@@ -544,7 +603,7 @@ float FilmSimulator::meterEv(const ImageF& img, const std::string& method) {
 
 // ---- run paths ------------------------------------------------------------------------------------------
 
-bool FilmSimulator::render(const ImageF& in, ImageF& out, FilmTimings* t, const float* channelGain) const try {
+bool FilmSimulator::render(const ImageF& in, ImageF& out, FilmTimings* t, const float* channelGain, const FitHook* fit) const try {
   const Impl& s = *impl_;
   std::shared_lock<std::shared_mutex> rd(s.stateMutex);
   if (!s.ready || in.empty()) return false;
@@ -554,6 +613,12 @@ bool FilmSimulator::render(const ImageF& in, ImageF& out, FilmTimings* t, const 
     for (int c = 0; c < 3; ++c)
       for (int i = 0; i < 4; ++i) mInLocal[c * 4 + i] = s.view.mIn[c * 4 + i] * std::max(0.f, channelGain[c]);
     view.mIn = mInLocal;
+  }
+  FitView fv;
+  if (fit && *fit) {  // the scene range fit on the log exposure (dapple/film_fit.h)
+    fv.hook = *fit;
+    fitNeutral(s.view, fv.w, fv.kc);
+    view.fit = &fv;
   }
   const auto t0 = Clock::now();
   double autoEv = 0;
@@ -586,7 +651,7 @@ bool FilmSimulator::render(const ImageF& in, ImageF& out, FilmTimings* t, const 
   if (spatial) {
   } else if (!s.hooks.any()) {
     parallelFor(
-        H, [&](int y) { ks.block(view, in.row(y), out.row(y), W, scale); }, 4);
+        H, [&](int y) { ks.block(view, in.row(y), out.row(y), W, scale, std::size_t(y) * std::size_t(W)); }, 4);
   } else {
     FilmSpatialContext ctx;
     ctx.width = W;
@@ -594,7 +659,7 @@ bool FilmSimulator::render(const ImageF& in, ImageF& out, FilmTimings* t, const 
     ctx.pixelSizeUm = s.digested.camera.filmFormatMm * 1000.0 / std::max(W, H);
     ctx.params = &s.digested;
     ImageF e(W, H), q(W, H);
-    parallelFor(H, [&](int y) { ks.exposure(view, in.row(y), e.row(y), W, scale); }, 4);
+    parallelFor(H, [&](int y) { ks.exposure(view, in.row(y), e.row(y), W, scale, std::size_t(y) * std::size_t(W)); }, 4);
     if (s.hooks.exposure) s.hooks.exposure(s.hooks.user, e.data.data(), ctx);
     ImageF x(W, H);
     parallelFor(H, [&](int y) { ks.logE(view, e.row(y), x.row(y), W); }, 4);
@@ -616,7 +681,7 @@ bool FilmSimulator::render(const ImageF& in, ImageF& out, FilmTimings* t, const 
 }
 
 bool FilmSimulator::renderRows(const ImageF& in, int w, int h, const float* channelGain, RowSource src, void* srcUser,
-                               RowSink sink, void* user) const try {
+                               RowSink sink, void* user, const FitHook* fit) const try {
   const Impl& s = *impl_;
   std::shared_lock<std::shared_mutex> rd(s.stateMutex);
   if (!s.ready || in.empty() || !sink || s.hooks.any()) return false;
@@ -628,6 +693,12 @@ bool FilmSimulator::renderRows(const ImageF& in, int w, int h, const float* chan
     for (int c = 0; c < 3; ++c)
       for (int i = 0; i < 4; ++i) mInLocal[c * 4 + i] = s.view.mIn[c * 4 + i] * std::max(0.f, channelGain[c]);
     view.mIn = mInLocal;
+  }
+  FitView fv;
+  if (fit && *fit) {
+    fv.hook = *fit;
+    fitNeutral(s.view, fv.w, fv.kc);
+    view.fit = &fv;
   }
   double autoEv = 0;
   if (s.digested.camera.autoExposure) autoEv = meterEv(in, s.digested.camera.autoExposureMethod);
@@ -657,7 +728,7 @@ bool FilmSimulator::renderRows(const ImageF& in, int w, int h, const float* chan
         } else {
           rows = in.row(y0);
         }
-        ks.block(view, rows, tile, int(std::size_t(y1 - y0) * W), scale);
+        ks.block(view, rows, tile, int(std::size_t(y1 - y0) * W), scale, std::size_t(y0) * std::size_t(W));
         for (int y = y0; y < y1; ++y) sink(user, y, tile + std::size_t(y - y0) * W * 3, W);
       },
       1);
@@ -694,7 +765,7 @@ bool FilmSimulator::renderStaged(const ImageF& in, ImageF& out, FilmTimings* t) 
         };
         const float* src = in.row(y0);
         auto a = tick();
-        ks.exposure(s.view, src, e, int(n), scale);
+        ks.exposure(s.view, src, e, int(n), scale, std::size_t(y0) * std::size_t(W));
         tick();
         ks.logE(s.view, e, x, int(n));
         auto c = tick();
@@ -789,6 +860,17 @@ void FilmSimulator::renderPixelDirect(const double rgb[3], double out[3]) const 
 
 void FilmSimulator::renderPixelBaked(const float rgb[3], float out[3]) const {
   impl_->ks->single(impl_->view, rgb, out, float(std::exp2(impl_->digested.camera.exposureCompensationEv)));
+}
+
+bool FilmSimulator::scanChart(double inv[114][3], double profile[9]) const {
+  const FilmModel& m = *impl_->model;
+  if (!m.negativeScan()) return false;
+  const Vec3* v = m.scanChartInverted();
+  const Mat3 mm = m.scanProfile();
+  for (int i = 0; i < 114; ++i)
+    for (int c = 0; c < 3; ++c) inv[i][c] = v[i][c];
+  for (int i = 0; i < 9; ++i) profile[i] = mm[i];
+  return true;
 }
 
 void FilmSimulator::directIntermediates(const double rgb[3], double logE[3], double density[3]) const {

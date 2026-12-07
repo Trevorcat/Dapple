@@ -24,6 +24,7 @@
 #include "src/params/edit_params_fields.h"
 #include "engine/exec/engine_session.h"
 #include "engine/graph/graph.h"
+#include "engine/nodes/film/film_node_internal.h"
 #include "src/support/parallel.h"
 
 namespace {
@@ -1398,6 +1399,17 @@ double meanLuma(const DappleImage& im) {
   for (std::size_t i = 0; i < n; ++i) s += 0.2126 * im.rgba[4 * i] + 0.7152 * im.rgba[4 * i + 1] + 0.0722 * im.rgba[4 * i + 2];
   return s / (255.0 * double(n));
 }
+// Waits for the background work a frame queued, instead of sleeping wall time: the session's match worker (matchBusy) and the print table worker (filmTablesStale: the newest
+// requested table has landed). On a loaded machine the old fixed sleep let frames outrun the worker, so the drag showed a stale picture. Bounded at 60 s only so
+// that a lost wake-up fails the test instead of hanging it.
+void waitBackgroundIdle(DappleSession* s) {
+  const auto t0 = std::chrono::steady_clock::now();
+  for (;;) {
+    if (!s->film.async.running() && !dapple::engine::filmnode::filmTablesStale()) return;
+    if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(60)) return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
 void testFilmPrintEase() {
   if (!g_lib) {
     std::printf("  no film pack\n");
@@ -1426,7 +1438,7 @@ void testFilmPrintEase() {
     CHECK(render(s, -0.7f + 0.02f * float(i), 0.4f - 0.01f * float(i), DAPPLE_FRAME_INTERACTIVE, &im) == DAPPLE_OK);
     y.push_back(meanLuma(im));
     dapple_free_image(&im);
-    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    waitBackgroundIdle(s);  // v7: the per image print solve is a background match of tens of ms; the next frame starts once it and its tables have landed (a deterministic one-frame lag, not a wall-clock guess)
   }
   double worst = 0, rate = std::fabs(y[N - 1] - y[0]) / double(N - 1);
   for (int i = 1; i < N; ++i) worst = std::max(worst, std::fabs(y[i] - y[i - 1]));

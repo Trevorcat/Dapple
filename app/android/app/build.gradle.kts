@@ -9,7 +9,14 @@ plugins {
 // AI masks: runtime libraries (tools/ai-rt/jniLibs/<abi>) and model files (tools/ai-rt/assets/ai-models, ~150 MB) go into the APK. -Pdapple.ai=false: neither.
 // The depth model (99 MB of the 149 MB) is left out by default: depth masks then report unavailable. -Pdapple.aiDepth=true bundles it.
 val aiRt = file("../../../tools/ai-rt")
-val aiEnabled = project.findProperty("dapple.ai") != "false" && file("$aiRt/jniLibs").isDirectory
+// host-side build inputs, relative to the repository (no machine-specific paths)
+val librawSrc: File? = file("../../../tools/_dl/libraw").listFiles()?.filter { it.isDirectory && it.name.startsWith("LibRaw-") }?.maxByOrNull { it.name }
+val shadercExe: File? = ((project.findProperty("dapple.shaderc") as String?)?.let { listOf(file(it)) } ?: emptyList<File>())
+    .plus(listOf("build/shaderc", "build/shaderc-host").flatMap { d -> listOf("dapple_shaderc.exe", "dapple_shaderc").map { file("../../../$d/$it") } })
+    .firstOrNull { it.isFile }
+val aiEnabled = project.findProperty("dapple.ai") != "false"
+val videoEnabled = project.findProperty("dapple.video") != "false"
+val ffmpegRoot = file("../../../tools/ffmpeg")
 val aiDepth = project.findProperty("dapple.aiDepth") == "true"
 
 // Release signing (docs/release/android.md): app/android/key.properties (git-ignored, never committed) holds storeFile, storePassword, keyAlias,
@@ -23,6 +30,35 @@ val haveReleaseKey = listOf("storeFile", "storePassword", "keyAlias", "keyPasswo
 // ABIs in the package. Default arm64-v8a only. Emulator: -Pdapple.x86=true adds x86_64. Explicit list: -Pdapple.abis=arm64-v8a,x86_64
 val packAbis: List<String> = (project.findProperty("dapple.abis") as String?)?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }
     ?: if (project.hasProperty("dapple.x86")) listOf("arm64-v8a", "x86_64") else listOf("arm64-v8a")
+
+// Verify every packaged ABI, even when Gradle can reuse a native build.
+val verifyReleaseRuntimes = tasks.register("verifyReleaseRuntimes") {
+    doLast {
+        fun requireFiles(feature: String, paths: List<File>) {
+            val missing = paths.filter { !it.isFile || it.length() == 0L }
+            if (missing.isNotEmpty()) throw GradleException(
+                "Missing Dapple $feature release inputs:\n" + missing.joinToString("\n") +
+                    "\nSee docs/release/android.md or explicitly disable this feature with -Pdapple.$feature=false."
+            )
+        }
+        if (aiEnabled) {
+            val models = listOf("face_detector", "face_landmarks", "person_parts", "pose_detector", "pose_landmarks", "tap_encoder", "tap_decoder")
+            requireFiles("ai", models.map { aiRt.resolve("assets/ai-models/$it.tflite") } +
+                (if (aiDepth) listOf(aiRt.resolve("assets/ai-models/depth.ort")) else emptyList()) +
+                listOf(aiRt.resolve("dl/ort_android/headers/onnxruntime_c_api.h"), aiRt.resolve("dl/litert_1_4/headers/tflite/c/c_api.h")) +
+                packAbis.flatMap { abi -> listOf("libtensorflowlite_jni.so", "libonnxruntime.so").map { aiRt.resolve("jniLibs/$abi/$it") } })
+        }
+        if (videoEnabled) {
+            val libs = listOf("avcodec", "avformat", "avutil", "swscale", "swresample")
+            requireFiles("video", packAbis.flatMap { abi ->
+                libs.flatMap { lib -> listOf("install/$abi/lib", "jniLibs/$abi").map { ffmpegRoot.resolve("$it/lib$lib.so") } } +
+                    libs.map { ffmpegRoot.resolve("install/$abi/include/lib$it/$it.h") } +
+                    ffmpegRoot.resolve("install/$abi/include/libavutil/avconfig.h")
+            })
+        }
+    }
+}
+tasks.matching { it.name == "preReleaseBuild" }.configureEach { dependsOn(verifyReleaseRuntimes) }
 
 android {
     namespace = "com.dapple.dapple"
@@ -61,19 +97,20 @@ android {
                     "-DDAPPLE_BUILD_TESTS=OFF",
                     "-DANDROID_STL=c++_shared",
                 )
+                // a LibRaw source tree unpacked under tools/_dl saves the download (else CMake FetchContent fetches it)
+                if (librawSrc != null) arguments("-DFETCHCONTENT_SOURCE_DIR_LIBRAW=${librawSrc.invariantSeparatorsPath}")
                 // GPU executor (core/engine, docs/engine/pipeline-architecture.md 24): Vulkan + GLES 3.1 are compiled in by default and used when the
                 // start-up self-test of the device passed (no user switch; developer kill switch: setprop debug.dapple.gpu 0).
                 // -Pdapple.gpu=false builds a CPU-only app. The GLES shaders are translated by the host tool dapple_shaderc (tools/shaderc).
                 if (project.findProperty("dapple.gpu") != "false") {
-                    arguments(
-                        "-DDAPPLE_GPU=ON",
-                        "-DDAPPLE_GLES=ON",
-                        "-DDAPPLE_SHADERC_EXE=${file("../../../build/shaderc/dapple_shaderc.exe").absolutePath.replace('\\', '/')}",
-                    )
+                    arguments("-DDAPPLE_GPU=ON", "-DDAPPLE_GLES=ON")
+                    // a prebuilt host dapple_shaderc (-Pdapple.shaderc=<exe>, or build/shaderc[-host]/ of this repo); else CMake builds it for the host
+                    if (shadercExe != null) arguments("-DDAPPLE_SHADERC_EXE=${shadercExe.invariantSeparatorsPath}")
                 }
                 // AI masks (core/ai: LiteRT + ONNX Runtime, docs/engine/pipeline-architecture.md section 41): on by default when the runtime libraries are
                 // staged under tools/ai-rt/jniLibs (CMake option DAPPLE_AI=AUTO); -Pdapple.ai=false builds without them (smaller APK, C API says unavailable).
-                if (aiEnabled) arguments("-DDAPPLE_AI=AUTO") else arguments("-DDAPPLE_AI=OFF")
+                arguments("-DDAPPLE_AI=" + if (aiEnabled) "AUTO" else "OFF")
+                arguments("-DDAPPLE_ANDROID_VIDEO=" + if (videoEnabled) "ON" else "OFF")
                 targets("dapple", "dapple_video")
             }
         }
@@ -87,7 +124,7 @@ android {
         }
     }
 
-    sourceSets["main"].jniLibs.srcDir("../../../tools/ffmpeg/jniLibs")
+    if (videoEnabled) sourceSets["main"].jniLibs.srcDir("../../../tools/ffmpeg/jniLibs")
     if (aiEnabled) {
         sourceSets["main"].jniLibs.srcDir("../../../tools/ai-rt/jniLibs")  // libtensorflowlite_jni.so + libonnxruntime.so (x86_64 only ships in -Pdapple.x86 builds)
         if (file("$aiRt/assets/ai-models").isDirectory) sourceSets["main"].assets.srcDir("../../../tools/ai-rt/assets")

@@ -17,6 +17,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
 
 #if defined(__linux__) || defined(__ANDROID__)
 #include <dlfcn.h>
@@ -116,7 +119,9 @@ inline std::vector<int> poolCpus(const Topology& t) {
 }
 
 inline void cpuRelax() {
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+#if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_IX86))
+  _mm_pause();
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
   __builtin_ia32_pause();
 #elif defined(__aarch64__)
   asm volatile("yield");

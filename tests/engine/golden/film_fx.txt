@@ -1,22 +1,22 @@
 # film effects not in the edit schema: highlight boost and the enlarger diffusion filter. FNV-1a of the node chain's float output
 # (tests/engine/film_nodes_tests.cpp fx; identical to FilmSimulator::render). Re-record: DAPPLE_FX_RECORD=1 dapple_film_nodes_tests fx
 # platform kernels=avx2
-boost 1.5 EV (portra) c6af756e93e01ecd
-boost, halation off a3bff2d0b041dd77
-boost, grain off 9e81ca3b1808be32
-boost interactive b92c4b5ec575de73
-boost scan (slide) cc3e6867f9fae757
-boost + spatial off (quality 0) 63d4f178628143e6
-boost tiny 33x17 3d521a6d4eb322f0
-boost never reached (x0 >= max) c231d0d90c79c4d1
-enlarger glimmerglass 6b7fc2a479f90af2
-enlarger black_pro_mist e927e6e5068423ed
-enlarger pro_mist strong x2 3bb8dc2385e5955a
-enlarger cinebloom 01d71f1dc538e3cc
-enlarger interactive 951b4b4464345f6e
-enlarger, no grain, no halation c6cd34e288a5e645
-enlarger cine + 2383 bd6b9b75b3bd287e
-enlarger on scan film (no print) 48640b0adaed9f7c
-enlarger + spatial off (quality 0) 3b67d1c897cc1538
-enlarger tiny 33x17 0cffd6d175ae36ab
-boost + enlarger f62d094c6ec0eb96
+boost 1.5 EV (portra) 73db02336e2477d3
+boost, halation off 17027fd7d3f0b2e1
+boost, grain off ea5f045fecf2dffd
+boost interactive 3c8875dcd13e6d47
+boost scan (slide) a04def8a65ecba47
+boost + spatial off (quality 0) 23c51379c9c4c07a
+boost tiny 33x17 5192f96e354eaafd
+boost never reached (x0 >= max) 32a93982334c8e9c
+enlarger glimmerglass 6b77a4277f8ca1f4
+enlarger black_pro_mist 6b77a4277f8ca1f4
+enlarger pro_mist strong x2 4af77187f151048a
+enlarger cinebloom 56dc12bb944e0916
+enlarger interactive 2d27c0c0a4903902
+enlarger, no grain, no halation e7358b6a12516cbd
+enlarger cine + 2383 4ddc446ed2f37206
+enlarger on scan film (no print) 8f6cff23a8f53a54
+enlarger + spatial off (quality 0) 6c44abe3c17a9e64
+enlarger tiny 33x17 bed88660b4b7d359
+boost + enlarger 57eef2954579c46c

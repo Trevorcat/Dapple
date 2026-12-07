@@ -1,7 +1,7 @@
 // iOS implementation of PlatformServices (docs/ios/platform-interface.md, docs/ios/README.md).
 //
 // PhotoKit media library (DappleEnginePlugin.swift: list / copy / save / system picker / change notifications), the share sheet (share_plus),
-// AVFoundation capture (ios_capture.dart), and graceful stubs for wireless transfer and the video / codec layer (docs/ios/platform-interface.md).
+// AVFoundation capture, foreground camera FTP and the native video bridge.
 import 'dart:async';
 import 'dart:io';
 
@@ -10,6 +10,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../services/capture.dart';
 import '../services/ftp_ingest.dart';
+import '../services/foreground_ftp.dart';
 import '../services/ingest.dart';
 import '../services/live_bridge.dart';
 import '../services/media_permission.dart';
@@ -25,7 +26,8 @@ class IosPlatformServices implements PlatformServices {
   @override
   final CaptureBackend capture = IosCaptureBackend();
   @override
-  final FtpBackend wirelessTransfer = NullFtpBackend();
+  final FtpBackend wirelessTransfer = ForegroundFtp(() async =>
+      Directory(p.join((await getApplicationDocumentsDirectory()).path, 'Originals')).create(recursive: true));
   @override
   final VideoPlatform video = _IosVideo();
   @override

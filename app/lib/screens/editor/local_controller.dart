@@ -26,6 +26,7 @@ import '../../model/params.dart';
 import '../../native/local_bindings.dart';
 import '../../models.dart' show Photo;
 import '../../services/local_ai.dart';
+import '../../state/app_state.dart' show LibraryActions;
 import 'editor_controller.dart';
 import 'itemised_view.dart' show ItemSource;
 import 'pad_widgets.dart' show PadSource;
@@ -537,6 +538,7 @@ class LocalController extends ChangeNotifier {
     }
     if (r != null && r.state != 'cancelled' && r.state != 'error') {
       aiDone |= tasks;
+      ctl.app.rememberAiPlanes(ctl.id, r.planes.map((pl) => pl.id));
       for (final pl in r.planes) {
         aiPlanes[pl.key] = pl;
       }

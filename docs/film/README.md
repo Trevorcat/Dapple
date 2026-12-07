@@ -11,7 +11,10 @@ Set `film` to a stock id. Everything else is optional:
 | key | range | default | meaning |
 |---|---|---|---|
 | `film` | stock id, "" = off | "" | camera film (kind `negative` or `slide`), e.g. `kodak_portra_400` |
-| `film_paper` | paper id / "none" / "" | "" | print paper or print film (kind `paper`); "none" scans the film itself; "" = default for the stock (negatives: `kodak_portra_endura`, cine stocks: `kodak_2383`, slides: none) |
+| `film_paper` | paper id / "none" / "" | "" | print paper or print film (kind `paper`); "none" scans the film itself; "" = default for the stock (still negatives: none, i.e. scanned, the lab-scanner model; cine stocks: `kodak_2383`; slides: none; a print paper is an explicit choice) |
+| `film_scanner` | "frontier" / "noritsu" / "neutral" / "" | "" (= frontier) | lab scanner rendering of a colour negative scanned without a print (`film_paper` "none"): Fuji Frontier (lifted black L* 7, cool shadows, warm highlights, olive greens, golden skin), Noritsu (black L* 5, neutral shadows, pink-warm highlights, pinker skin) or the plain neutral scan; no effect on prints and slides |
+| `film_scan_sat` | -1..1 | 0 | the lab scanner's saturation setting for a colour negative scanned without a print: Oklab chroma x 1.4^s after the scan, before the scanner rendering (hue and lightness kept, greys exact, 0 = off). The 淡 / 浓 axis of the 成像 pad on a scanned negative; a shoot change alone barely changes a negative's colour. Baked into the scan table |
+
 | `film_strength` | 0..100 | 100 | blend of the film render against the normal pipeline |
 | `film_exp` | -60..60 (= -3..3 EV x 20) | 0 | exposure offset at the camera |
 | `film_warmth` | -100..100 | 0 | print filtration, positive = warmer |
@@ -79,3 +82,8 @@ The profile data (and therefore `dapple.dfp`, a format conversion of it) is **CC
 The code of the simulator is Dapple's own (clean-room, from the functional spec); only the profile numbers come from
 spektrafilm. Open licence questions (does a separate asset keep the app outside the ShareAlike scope; provenance of
 the KG3 / Kinoton spectra) are listed in `NOTICE.md`.
+
+## Slides: the scan white, and the 85 filter for tungsten stock (2026-11-19)
+
+* A slide (positive stock, paper "none") is viewed / scanned directly. Its white reference is the clear film (Dmin), always the display white; the print / scan EV (the automatic solve toward the standard render's median plus the user's `film_print`) is a brightness curve on the normalised transmittance t = Y / Y(Dmin): t' = expm1(-g t) / expm1(-g), g = 1.5 (2^|EV| - 1) sign(EV). Anchored at 0 and 1, monotone, C1, identity at EV 0, a gain in the shadows and midtones, so the clear film no longer clips past white. The solve travel for a slide is `kScanMaxEv` (6 stops), as for a scanned negative.
+* A tungsten-balanced stock (reference CCT < 4000 K) in daylight gets a Wratten 85 conversion filter on the camera: the scene light the film sees is shifted by +131 mired with weight 0 below 3800 K scene CCT, 1 above 4800 K (smoothstep in mired). `film_wb` keeps its meaning (-1 / 0 / +1) relative to the filtered light. Tungsten scenes on these stocks are unchanged.
