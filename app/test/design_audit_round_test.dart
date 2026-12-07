@@ -8,6 +8,7 @@ import 'package:dapple/screens/library/settings_page.dart';
 import 'package:dapple/services/merge_engine.dart';
 import 'package:dapple/state/app_state.dart';
 import 'package:dapple/theme/tokens.dart';
+import 'package:dapple/widgets/material/paper.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -80,13 +81,13 @@ void main() {
       r.app.showToast('已复位光线', actionLabel: '撤销', onAction: () {});
       await settle(t, 3);
       expect(find.text('已复位光线'), findsOneWidget);
-      final box = find.ancestor(of: find.text('已复位光线'), matching: find.byType(Container)).first;
+      final box = find.ancestor(of: find.text('已复位光线'), matching: find.byType(PaperSurface)).first;
       final panel = t.getRect(key('docked-panel'));
       expect(t.getRect(box).bottom, lessThanOrEqualTo(panel.top + 1), reason: 'never over the pad, the dock or the join of photo and panel');
-      // the capsule's surface and a hairline, not the hard dark bar
-      final deco = t.widget<Container>(box).decoration! as BoxDecoration;
-      expect(deco.color, isNot(equals(const Color(0xFF313033))));
-      expect(deco.border, isNotNull);
+      // a paper strip (matte paper colour, no outline), not the hard dark bar
+      final deco = t.widget<DecoratedBox>(find.descendant(of: box, matching: find.byType(DecoratedBox)).first).decoration as ShapeDecoration;
+      expect(deco.color, DC.light.paperBg);
+      expect((deco.shape as OutlinedBorder).side, BorderSide.none);
       // the first dock item that is not 局部: another tab
       await tapKey(t, 'dock-${padDockOrderForTest.first}');
       await settle(t, 3);
@@ -94,8 +95,9 @@ void main() {
       expect(find.text('已复位光线'), findsNothing);
     });
 
-    test('an undo toast ends within four seconds', () {
-      expect(Toast('x', actionLabel: '撤销').duration, lessThanOrEqualTo(const Duration(seconds: 4)));
+    test('an undo toast stays at least eight seconds; a plain one 2.4 s (EDT-05, recovery-feedback C1)', () {
+      expect(Toast('x', actionLabel: '撤销').duration, greaterThanOrEqualTo(const Duration(seconds: 8)));
+      expect(Toast('x').duration, const Duration(milliseconds: 2400));
     });
   });
 
