@@ -11,35 +11,20 @@ import android.content.BroadcastReceiver
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.net.wifi.WifiManager
-import android.net.wifi.SoftApConfiguration
-import android.net.wifi.WifiSsid
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
-import android.util.Base64
 import android.util.Log
 import io.flutter.plugin.common.*
-import java.security.KeyStore
-import java.security.SecureRandom
 import java.util.UUID
-import org.json.JSONObject
-import org.json.JSONArray
-import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
 
-/** Platform transport only. Sony pairing and configuration state machines live in Dart. */
+/** Bluetooth GATT transport, pairing and the secret store for the Sony camera (channel 'dapple/sony'). State machines live in Dart. */
 @SuppressLint("MissingPermission")
-class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : MethodChannel.MethodCallHandler, EventChannel.StreamHandler {
+class SonyBlePlugin(private val activity: Activity, messenger: BinaryMessenger, private val secrets: SecretStore) : MethodChannel.MethodCallHandler, EventChannel.StreamHandler {
     private val channel = MethodChannel(messenger, "dapple/sony")
     private val events = EventChannel(messenger, "dapple/sony_events")
     private val main = Handler(Looper.getMainLooper())
     private val adapter get() = activity.getSystemService(BluetoothManager::class.java)?.adapter
-    private val wifi = activity.applicationContext.getSystemService(WifiManager::class.java)
     private var sink: EventChannel.EventSink? = null
     private var gatt: BluetoothGatt? = null
     private var mtu = 23
@@ -50,17 +35,8 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
     private var scan: ScanCallback? = null
     private var permissionContinuation: (() -> Unit)? = null
     private var permissionResult: MethodChannel.Result? = null
-    private var cameraWifiPermissionResult: MethodChannel.Result? = null
-    private var hotspot: WifiManager.LocalOnlyHotspotReservation? = null
-    private var hotspotResult: MethodChannel.Result? = null
-    private var hotspotGeneration = 0
-    private var hotspotInfo: Map<String, String>? = null
-    private var fixedHotspotRejectedThisSession = false
     private var disposed = false
     private var bondReceiver: BroadcastReceiver? = null
-    private val cameraWifi = SonyCameraWifi(activity) { leaseId, reason ->
-        sink?.success(mapOf("type" to "networkLost", "leaseId" to leaseId, "reason" to reason))
-    }
 
     // Metadata only: never pass characteristic values, credentials, device IDs,
     // names, exception messages, or complete MethodCall arguments to this log.
@@ -83,35 +59,10 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
         if (disposed) { result.error("disposed", "Sony transport is closed", null); return }
         try {
             when (call.method) {
-                "scan", "connect", "characteristics", "read", "write", "notify", "disconnect", "beginPairing" -> permissions(false, result) { ble(call, result) }
-                "createHotspot" -> permissions(true, result) { createHotspot(result) }
-                "joinCameraWifi" -> {
-                    if (cameraWifiPermissionResult != null) { result.error("busy", "Camera Wi-Fi permission request is pending", null); return }
-                    cameraWifiPermissionResult = result
-                    permissions(true, result) {
-                        cameraWifiPermissionResult = null
-                        when {
-                            FtpBus.running -> result.error("ftp_active", "Stop photo reception before joining the camera Wi-Fi", null)
-                            hotspot != null || hotspotResult != null -> result.error("hotspot_active", "Release the phone hotspot before joining the camera Wi-Fi", null)
-                            else -> cameraWifi.join(required(call, "ssid"), required(call, "password"), call.argument<String>("bssid"), result)
-                        }
-                    }
-                    if (permissionResult !== result) cameraWifiPermissionResult = null
-                }
-                "releaseCameraWifi" -> {
-                    val leaseId = call.argument<String>("leaseId")
-                    if (leaseId == null && cameraWifiPermissionResult != null && permissionResult === cameraWifiPermissionResult) {
-                        val cancelled = cameraWifiPermissionResult
-                        cameraWifiPermissionResult = null; permissionResult = null; permissionContinuation = null
-                        cancelled?.error("cancelled", "Camera Wi-Fi connection cancelled", null)
-                    }
-                    cameraWifi.release(leaseId); result.success(null)
-                }
-                "releaseHotspot" -> { releaseHotspot(); result.success(null) }
-                "networkAddresses" -> result.success(FtpBus.addresses())
-                "readSecret" -> result.success(readSecret(required(call, "key")))
-                "writeSecret" -> { writeSecret(required(call, "key"), required(call, "value")); result.success(null) }
-                "deleteSecret" -> { secrets.edit().remove(required(call, "key")).commit().also { check(it) }; result.success(null) }
+                "scan", "connect", "characteristics", "read", "write", "notify", "disconnect", "beginPairing" -> permissions(result) { ble(call, result) }
+                "readSecret" -> result.success(secrets.read(required(call, "key")))
+                "writeSecret" -> { secrets.write(required(call, "key"), required(call, "value")); result.success(null) }
+                "deleteSecret" -> { secrets.delete(required(call, "key")); result.success(null) }
                 else -> result.notImplemented()
             }
         } catch (e: SecurityException) { methodFailure(result, "permission", "Platform denied permission for ${call.method}") }
@@ -119,20 +70,16 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
     }
 
     private fun methodFailure(result: MethodChannel.Result, code: String, message: String) {
-        if (cameraWifiPermissionResult === result) cameraWifiPermissionResult = null
         when {
             pending === result -> { fail(code, message); closeGatt("operation failed") }
-            hotspotResult === result -> hotspotFailure(message)
             permissionResult === result -> { permissionResult = null; permissionContinuation = null; result.error(code, message, null) }
             else -> result.error(code, message, null)
         }
     }
 
     private fun required(call: MethodCall, key: String): String = requireNotNull(call.argument<String>(key)) { "$key is required" }
-    private fun permissions(forWifi: Boolean, result: MethodChannel.Result, action: () -> Unit) {
-        val needed = if (forWifi) {
-            if (Build.VERSION.SDK_INT >= 33) listOf(Manifest.permission.NEARBY_WIFI_DEVICES) else listOf(Manifest.permission.ACCESS_FINE_LOCATION)
-        } else if (Build.VERSION.SDK_INT >= 31) listOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+    private fun permissions(result: MethodChannel.Result, action: () -> Unit) {
+        val needed = if (Build.VERSION.SDK_INT >= 31) listOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
         else listOf(Manifest.permission.ACCESS_FINE_LOCATION)
         val missing = needed.filter { activity.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (missing.isEmpty()) { action(); return }
@@ -146,7 +93,6 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
         if (requestCode != PERMISSION_REQUEST) return false
         val result = permissionResult
         val action = permissionContinuation
-        if (cameraWifiPermissionResult === result) cameraWifiPermissionResult = null
         permissionResult = null; permissionContinuation = null
         if (grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) {
             try { action?.invoke() } catch (_: SecurityException) { if (result != null) methodFailure(result, "permission", "Platform denied Bluetooth or Wi-Fi permission") }
@@ -365,169 +311,14 @@ class SonyPlugin(private val activity: Activity, messenger: BinaryMessenger) : M
         if (g === gatt) sink?.success(mapOf("type" to "notification", "uuid" to uuid.toString(), "value" to value))
     } }
 
-    private fun createHotspot(result: MethodChannel.Result) {
-        if (cameraWifi.active) { result.error("camera_wifi_active", "Release the camera Wi-Fi connection before creating a phone hotspot", null); return }
-        hotspotInfo?.let { result.success(it); return }
-        if (hotspotResult != null || hotspot != null) { result.error("busy", "Hotspot is starting", null); return }
-        if (Build.VERSION.SDK_INT < 36 || Build.VERSION.SDK_INT_FULL < Build.VERSION_CODES_FULL.BAKLAVA_1) {
-            result.error("hotspot_unsupported", "此系统不能用固定名称和密码创建本地热点。请使用系统个人热点并保存一次名称和密码，或使用共同 Wi-Fi；不会创建新的随机热点。", null)
-            return
-        }
-        if (fixedHotspotRejectedThisSession || fixedHotspotCapability.isRejected()) {
-            result.error("hotspot_unsupported", "此手机系统已确认不采用固定热点配置，已停止自动重试。请开启系统个人热点并保存一次名称和密码，或使用共同 Wi-Fi。", null)
-            return
-        }
-        val identity = try { stableHotspotIdentity() } catch (_: Exception) {
-            result.error("hotspot_configuration", "无法读取或保存固定热点配置。请使用系统个人热点或共同 Wi-Fi；不会更换随机热点名称。", null)
-            return
-        }
-        val configuration = SoftApConfiguration.Builder()
-            .setWifiSsid(WifiSsid.fromBytes(identity.ssid.toByteArray(Charsets.UTF_8)))
-            .setPassphrase(identity.password, SoftApConfiguration.SECURITY_TYPE_WPA2_PSK)
-            .build()
-        hotspotResult = result
-        val generation = ++hotspotGeneration
-        val before = FtpBus.addresses().map { "${it["iface"]}/${it["ip"]}" }.toSet()
-        wifi.startLocalOnlyHotspotWithConfiguration(configuration, activity.mainExecutor, object : WifiManager.LocalOnlyHotspotCallback() {
-            override fun onStarted(reservation: WifiManager.LocalOnlyHotspotReservation) {
-                if (disposed || generation != hotspotGeneration) { reservation.close(); return }
-                hotspot = reservation
-                val ssid: String?
-                val password: String?
-                if (Build.VERSION.SDK_INT >= 30) { ssid = reservation.softApConfiguration.ssid; password = reservation.softApConfiguration.passphrase }
-                else { ssid = reservation.wifiConfiguration?.SSID?.removeSurrounding("\""); password = reservation.wifiConfiguration?.preSharedKey?.removeSurrounding("\"") }
-                // Only equality flags and byte counts. Never log credentials,
-                // SSID text/bytes, configuration objects, fingerprints or hashes.
-                val actualConfiguration = reservation.softApConfiguration
-                val expectedSsidBytes = identity.ssid.toByteArray(Charsets.UTF_8)
-                val requestedSsidBytes = configuration.wifiSsid?.bytes
-                val actualSsidBytes = actualConfiguration.wifiSsid?.bytes
-                val deprecatedSsidBytes = ssid?.toByteArray(Charsets.UTF_8)
-                Log.i("DappleSonyBle", "stage=hotspotConfiguration " +
-                    "expectedSsidEqualsDeprecated=${identity.ssid == ssid} " +
-                    "expectedSsidEqualsWifiBytes=${actualSsidBytes?.contentEquals(expectedSsidBytes) == true} " +
-                    "expectedSsidByteLength=${expectedSsidBytes.size} " +
-                    "deprecatedSsidByteLength=${deprecatedSsidBytes?.size ?: -1} " +
-                    "wifiSsidByteLength=${actualSsidBytes?.size ?: -1} " +
-                    "wifiBytesEqualDeprecatedBytes=${actualSsidBytes != null && deprecatedSsidBytes != null && actualSsidBytes.contentEquals(deprecatedSsidBytes)} " +
-                    "expectedPasswordEqualsActual=${identity.password == password} " +
-                    "expectedPasswordByteLength=${identity.password.toByteArray(Charsets.UTF_8).size} " +
-                    "actualPasswordByteLength=${password?.toByteArray(Charsets.UTF_8)?.size ?: -1} " +
-                    "expectedSsidEqualsRequestedBytes=${requestedSsidBytes?.contentEquals(expectedSsidBytes) == true} " +
-                    "requestedSsidEqualsReservationBytes=${requestedSsidBytes != null && actualSsidBytes != null && requestedSsidBytes.contentEquals(actualSsidBytes)} " +
-                    "requestedPasswordEqualsReservation=${configuration.passphrase == actualConfiguration.passphrase} " +
-                    "requestedSecurityEqualsReservation=${configuration.securityType == actualConfiguration.securityType} " +
-                    "requestedConfigurationEqualsReservation=${configuration == actualConfiguration}")
-                if (ssid.isNullOrEmpty() || password.isNullOrEmpty()) { hotspotFailure("Hotspot credentials unavailable"); return }
-                if (!identity.matches(ssid, password)) {
-                    fixedHotspotRejectedThisSession = true
-                    try { fixedHotspotCapability.markRejected() } catch (_: Exception) {
-                        Log.w("DappleSonyBle", "stage=hotspotCapabilityPersistenceFailed")
-                    }
-                    hotspotFailure("系统未采用固定热点配置。请使用系统个人热点或共同 Wi-Fi；不会向相机添加新热点。")
-                    return
-                }
-                val deadline = android.os.SystemClock.elapsedRealtime() + 15_000
-                fun poll() {
-                    if (generation != hotspotGeneration || hotspotResult == null) return
-                    val ip = SonyGattPolicy.hotspotAddress(FtpBus.addresses(), before)
-                    if (ip != null) {
-                        hotspotInfo = mapOf("ssid" to ssid, "password" to password, "ip" to ip)
-                        val result = hotspotResult; hotspotResult = null; result?.success(hotspotInfo)
-                    } else if (android.os.SystemClock.elapsedRealtime() >= deadline) hotspotFailure("Hotspot started but its local IPv4 address is unavailable")
-                    else main.postDelayed({ poll() }, 250)
-                }
-                poll()
-            }
-            override fun onFailed(reason: Int) { if (generation == hotspotGeneration) hotspotFailure("Local hotspot failed ($reason)") }
-            override fun onStopped() { if (generation == hotspotGeneration) { hotspotInfo = null; hotspot = null; hotspotFailure("Local hotspot stopped") } }
-        })
-        main.postDelayed({ if (generation == hotspotGeneration && hotspotResult != null) hotspotFailure("Hotspot start timed out") }, 30_000)
-    }
-    private val fixedHotspotCapability: SonyHotspotCapabilityCache
-        get() {
-            val preferences = activity.getSharedPreferences("sony_platform_capabilities", Context.MODE_PRIVATE)
-            return SonyHotspotCapabilityCache(
-                Build.FINGERPRINT,
-                read = { preferences.getString("fixed_hotspot_rejected_build", null) },
-                write = { build -> check(preferences.edit().putString("fixed_hotspot_rejected_build", build).commit()) },
-            )
-        }
-    private fun stableHotspotIdentity(): SonyHotspotCredentials = SonyHotspotProfileStore(
-        read = {
-            readSecret(HOTSPOT_PROFILE_KEY)?.let { raw ->
-                val saved = JSONObject(raw)
-                SonyHotspotCredentials(saved.getString("ssid"), saved.getString("password"))
-            }
-        },
-        write = { credentials ->
-            writeSecret(HOTSPOT_PROFILE_KEY, JSONObject().put("ssid", credentials.ssid).put("password", credentials.password).toString())
-        },
-        legacy = {
-            readSecret("sony.alpha7rv.profile.v1")?.let { raw ->
-                val profile = JSONObject(raw)
-                // Current ssid/password are saved BEFORE CC71 succeeds and may
-                // describe an AP the camera rejected. Only apProfile is written
-                // after a successful AP transaction; migrate that confirmed pair.
-                val confirmed = profile.optString("apProfile", "")
-                if (!profile.optBoolean("usePhoneHotspot", false) || confirmed.isEmpty() || confirmed == "null") null
-                else {
-                    val pair = JSONArray(confirmed)
-                    require(pair.length() == 2)
-                    SonyHotspotCredentials(pair.getString(0), pair.getString(1))
-                }
-            }
-        },
-        generate = {
-            val random = SecureRandom()
-            val suffix = ByteArray(6).also(random::nextBytes).joinToString("") { "%02x".format(it.toInt() and 255) }
-            val password = Base64.encodeToString(ByteArray(18).also(random::nextBytes), Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
-            SonyHotspotCredentials("Dapple-$suffix", password)
-        },
-    ).loadOrCreate()
-    private fun hotspotFailure(message: String) { val result = hotspotResult; hotspotResult = null; releaseHotspot(); result?.error("hotspot", message, null) }
-    private fun releaseHotspot() {
-        hotspotGeneration++
-        val result = hotspotResult; hotspotResult = null
-        result?.error("cancelled", "Hotspot released", null)
-        hotspotInfo = null; val old = hotspot; hotspot = null; try { old?.close() } catch (_: Exception) {}
-    }
-
-    private val secrets get() = activity.getSharedPreferences("sony_encrypted_secrets", Context.MODE_PRIVATE)
-    private fun secretKey(): SecretKey {
-        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (store.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
-        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
-            init(KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
-        }.generateKey()
-    }
-    private fun writeSecret(key: String, value: String) {
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, secretKey()); updateAAD(key.toByteArray(Charsets.UTF_8)) }
-        val encrypted = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
-        check(secrets.edit().putString(key, Base64.encodeToString(cipher.iv + encrypted, Base64.NO_WRAP)).commit())
-    }
-    private fun readSecret(key: String): String? {
-        val stored = secrets.getString(key, null) ?: return null
-        val bytes = Base64.decode(stored, Base64.NO_WRAP)
-        require(bytes.size >= 28)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
-            init(Cipher.DECRYPT_MODE, secretKey(), GCMParameterSpec(128, bytes.copyOfRange(0, 12))); updateAAD(key.toByteArray(Charsets.UTF_8))
-        }
-        return String(cipher.doFinal(bytes.copyOfRange(12, bytes.size)), Charsets.UTF_8)
-    }
     fun dispose() {
-        cameraWifi.dispose()
-        disposed = true; stopScan(); closeGatt("disposed"); releaseHotspot()
+        disposed = true; stopScan(); closeGatt("disposed")
         permissionResult?.error("cancelled", "Sony transport disposed", null); permissionResult = null; permissionContinuation = null
-        cameraWifiPermissionResult = null
         main.removeCallbacksAndMessages(null); sink = null
         channel.setMethodCallHandler(null); events.setStreamHandler(null)
     }
     companion object {
         private const val PERMISSION_REQUEST = 7513
-        private const val KEY_ALIAS = "dapple.sony.secrets.v1"
-        private const val HOTSPOT_PROFILE_KEY = "sony.hotspot.stable.v1"
         private val CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
         private val CC40 = UUID.fromString("0000cc40-0000-1000-8000-00805f9b34fb")
     }

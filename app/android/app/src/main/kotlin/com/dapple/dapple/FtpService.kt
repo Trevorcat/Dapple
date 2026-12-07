@@ -46,23 +46,7 @@ object FtpBus {
     }
 
     /** Non-loopback IPv4 addresses with their interface names (wlan0, ap0, swlan0, ...). */
-    fun addresses(): List<Map<String, Any>> {
-        val out = ArrayList<Map<String, Any>>()
-        val hotspots = hotspotInterfaces
-        try {
-            for (ni in NetworkInterface.getNetworkInterfaces()) {
-                if (!ni.isUp || ni.isLoopback) continue
-                for (a in ni.inetAddresses) {
-                    if (a is Inet4Address && !a.isLoopbackAddress) {
-                        out.add(mutableMapOf<String, Any>("iface" to ni.name, "ip" to (a.hostAddress ?: "")).apply {
-                            if (hotspots != null) put("hotspot", ni.name in hotspots)
-                        })
-                    }
-                }
-            }
-        } catch (_: Exception) {}
-        return out.sortedWith(compareBy({ it["iface"].toString() }, { it["ip"].toString() }))
-    }
+    fun addresses(): List<Map<String, Any>> = LocalAddresses.list(hotspotInterfaces)
 }
 
 /**

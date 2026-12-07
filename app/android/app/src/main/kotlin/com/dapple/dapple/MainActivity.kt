@@ -37,16 +37,20 @@ class MainActivity : FlutterActivity() {
     private var mediaDelete: MediaDeletePlugin? = null
     private var usbPlugin: UsbCameraPlugin? = null
     private var memoryPlugin: MemoryPlugin? = null
-    private var sonyPlugin: SonyPlugin? = null
+    private var sonyPlugin: SonyBlePlugin? = null
+    private var networkPlugin: NetworkPlugin? = null
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         if (sonyPlugin?.onRequestPermissionsResult(requestCode, grantResults) == true) return
+        if (networkPlugin?.onRequestPermissionsResult(requestCode, grantResults) == true) return
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         sonyPlugin?.dispose()
         sonyPlugin = null
+        networkPlugin?.dispose()
+        networkPlugin = null
         super.cleanUpFlutterEngine(flutterEngine)
     }
 
@@ -69,6 +73,8 @@ class MainActivity : FlutterActivity() {
     override fun onDestroy() {
         sonyPlugin?.dispose()
         sonyPlugin = null
+        networkPlugin?.dispose()
+        networkPlugin = null
         mediaDelete?.dispose()
         usbPlugin?.dispose()
         memoryPlugin?.dispose()
@@ -79,7 +85,10 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         sonyPlugin?.dispose()
-        sonyPlugin = SonyPlugin(this, messenger)
+        networkPlugin?.dispose()
+        val secrets = SecretStore(applicationContext)
+        sonyPlugin = SonyBlePlugin(this, messenger, secrets)
+        networkPlugin = NetworkPlugin(this, messenger, secrets)
 
         // GPU executor: self-test on a background thread, on by default when it passes (GpuProbe.kt); frames are CPU frames until then
         GpuProbe.start(applicationContext)
