@@ -80,6 +80,9 @@ flutter:
     - assets/film/SPEKTRAFILM_LICENSE.txt
     - assets/style_sample/sample.jpg
     - assets/style_sample/NOTICE.md
+    # paper texture tiles of the new visual language (tool/gen_paper_texture.dart; docs/design/ui/material.md 1.4)
+    - assets/design/paper_light.png
+    - assets/design/paper_dark.png
     # AI masks (docs/legal/ai-models.md): licence texts of the bundled models and inference runtimes, shown on the licences page
     - assets/legal/ai/APACHE-2.0.txt
     - assets/legal/ai/ONNXRUNTIME-MIT.txt
