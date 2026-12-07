@@ -6,8 +6,8 @@ import 'package:flutter_test/flutter_test.dart';
 ///  - camera/net knows nothing about Sony or the receiver;
 ///  - camera/sony knows nothing about Flutter widgets, AppState or screens;
 ///  - camera/ never imports app state or screens;
-///  - screens reach the camera link only through camera_session.dart,
-///    camera_state.dart and the receiver / route value types they display;
+///  - screens reach the camera link only through the session, its state and
+///    the viewfinder controller (no protocol, transport or discovery imports);
 ///  - no other part of the app imports camera internals (net/sony/receiver).
 void main() {
   List<File> dartFiles(String dir) => Directory(dir).existsSync()
@@ -51,14 +51,17 @@ void main() {
     }
   }
 
-  test('camera/net knows nothing about Sony or the receiver', () {
+  const upper = ['camera/link/', 'camera/viewfinder/', 'camera/camera_'];
+  bool isUpper(String i) => upper.any(i.startsWith);
+
+  test('camera/net knows nothing about Sony, the receiver or the session', () {
     forbid(
       'camera/net',
       (i) =>
           i.startsWith('camera/sony/') ||
           i.startsWith('camera/receiver/') ||
-          i.startsWith('camera/camera_'),
-      'Sony, receiver or session code',
+          isUpper(i),
+      'Sony, receiver, link, viewfinder or session code',
     );
     for (final f in dartFiles('lib/camera/net')) {
       expect(
@@ -69,7 +72,7 @@ void main() {
     }
   });
 
-  test('camera/sony knows nothing about widgets, AppState or screens', () {
+  test('camera/sony knows nothing about widgets, AppState, screens or the session', () {
     forbid(
       'camera/sony',
       (i) =>
@@ -78,9 +81,9 @@ void main() {
           i.startsWith('widgets/') ||
           i == 'package:flutter/material.dart' ||
           i == 'package:flutter/widgets.dart' ||
-          i.startsWith('camera/camera_') ||
-          i.startsWith('camera/receiver/'),
-      'screens, state, widgets or the session',
+          i.startsWith('camera/receiver/') ||
+          isUpper(i),
+      'screens, state, widgets, the receiver, link, viewfinder or the session',
     );
   });
 
@@ -91,8 +94,30 @@ void main() {
           i.startsWith('screens/') ||
           i.startsWith('state/') ||
           i.startsWith('camera/sony/') ||
-          i.startsWith('camera/camera_'),
-      'screens, state, Sony or the session',
+          isUpper(i),
+      'screens, state, Sony, link, viewfinder or the session',
+    );
+  });
+
+  test('camera/link and camera/viewfinder never draw or reach app state', () {
+    for (final dir in ['camera/link', 'camera/viewfinder']) {
+      forbid(
+        dir,
+        (i) =>
+            i.startsWith('screens/') ||
+            i.startsWith('state/') ||
+            i.startsWith('widgets/') ||
+            i == 'package:flutter/material.dart' ||
+            i == 'package:flutter/widgets.dart' ||
+            i == 'package:flutter/cupertino.dart',
+        'screens, state or widget libraries',
+      );
+    }
+    forbid(
+      'camera/link',
+      (i) =>
+          i.startsWith('camera/viewfinder/') || i == 'camera/camera_session.dart',
+      'the viewfinder or the session (they depend on link, not the reverse)',
     );
   });
 
@@ -104,36 +129,42 @@ void main() {
     );
   });
 
-  test('screens and state use the camera link through the session only', () {
-    const allowed = {
-      'camera/camera_session.dart',
-      'camera/camera_state.dart',
-      'camera/net/local_network.dart', // address value type shown in settings
-      'camera/net/network_platform.dart', // production wiring in AppState
-      'camera/net/cancellation.dart', // cancel token handed to the session
-      'camera/net/ssdp.dart', // the live view's description lookup
-      'camera/sony/ble/sony_ble.dart', // SonyDevice / SonyPhase shown in setup
-      'camera/sony/ble/sony_ble_types.dart',
-      'camera/sony/ble/sony_gatt.dart',
-      'camera/sony/ptp/sony_liveview.dart', // the live view itself
-      'camera/sony/ptp/sony_control.dart',
-      'camera/sony/ptp/sony_frame_metadata.dart',
-      'camera/sony/ptp/sony_properties.dart',
-      'camera/sony/ptp/sony_ssh.dart',
-      'camera/sony/sony_description.dart',
-      'camera/receiver/ftp_backend.dart', // FtpEvent / FtpStatus
-      'camera/receiver/receiver.dart',
-      'camera/receiver/local_ftp_backend.dart',
-      'camera/receiver/camera_ftp_server.dart',
-      'camera/receiver/ftp_issue.dart',
-    };
-    for (final dir in ['lib/screens', 'lib/state', 'lib/widgets']) {
+  // Screens, widgets and state reach the camera through the session, its
+  // state value types and the viewfinder controller. What is closed to them is
+  // listed here, not what is open: no protocol, transport or discovery code.
+  const closed = [
+    'camera/sony/',
+    'camera/link/',
+    'camera/net/ssdp.dart',
+    'camera/net/cancellation.dart',
+    'camera/net/camera_route.dart',
+    'camera/viewfinder/viewfinder_attempt.dart',
+    'camera/viewfinder/shutter_sequence.dart',
+    'camera/camera_failure.dart',
+    'camera/ftp_provisioning.dart',
+  ];
+
+  test('screens and widgets never import protocol, transport or discovery code', () {
+    for (final dir in ['lib/screens', 'lib/widgets']) {
       for (final f in dartFiles(dir)) {
         final offenders = importsOf(f)
-            .where((i) => i.startsWith('camera/') && !allowed.contains(i))
+            .where(
+              (i) =>
+                  closed.any(i.startsWith) ||
+                  i == 'camera/net/network_platform.dart',
+            )
             .toList();
         expect(offenders, isEmpty, reason: '${rel(f)} reaches camera internals');
       }
+    }
+  });
+
+  test('state wires the session but never reaches into Sony or link code', () {
+    for (final f in dartFiles('lib/state')) {
+      final offenders = importsOf(f)
+          .where((i) => closed.any(i.startsWith))
+          .toList();
+      expect(offenders, isEmpty, reason: '${rel(f)} reaches camera internals');
     }
   });
 

@@ -4,9 +4,10 @@ import Flutter
 import Foundation
 import Security
 
-/// Only transports bytes. Sony pairing and provisioning are verified by the Dart protocol layer.
-final class DappleSonyCameraPlugin: NSObject, FlutterStreamHandler, CBCentralManagerDelegate, CBPeripheralDelegate {
-    private static let services = [CBUUID(string: "8000cc00-cc00-ffff-ffff-ffffffffffff"), CBUUID(string: "8000ee00-ee00-ffff-ffff-ffffffffffff")]
+/// Only transports bytes. Pairing and provisioning sequences live in each vendor driver (Dart).
+final class DappleBlePlugin: NSObject, FlutterStreamHandler, CBCentralManagerDelegate, CBPeripheralDelegate {
+    /// Service UUIDs of the cameras to find, set by the driver on each scan.
+    private var services: [CBUUID] = []
     private var central: CBCentralManager!
     private var sink: FlutterEventSink?
     private var devices: [UUID: CBPeripheral] = [:]
@@ -22,14 +23,15 @@ final class DappleSonyCameraPlugin: NSObject, FlutterStreamHandler, CBCentralMan
     private var timer: DispatchWorkItem?
     private var whenReady: (() -> Void)?
     private var scanStarted = false
+    private var fallbackName = "Camera"
 
     init(registrar: FlutterPluginRegistrar) {
         super.init()
-        FlutterMethodChannel(name: "dapple/sony", binaryMessenger: registrar.messenger()).setMethodCallHandler { [weak self] call, result in
-            guard let self = self else { result(FlutterError(code: "closed", message: "Sony transport closed", details: nil)); return }
+        FlutterMethodChannel(name: "dapple/ble", binaryMessenger: registrar.messenger()).setMethodCallHandler { [weak self] call, result in
+            guard let self = self else { result(FlutterError(code: "closed", message: "Bluetooth transport closed", details: nil)); return }
             self.handle(call, result)
         }
-        FlutterEventChannel(name: "dapple/sony_events", binaryMessenger: registrar.messenger()).setStreamHandler(self)
+        FlutterEventChannel(name: "dapple/ble_events", binaryMessenger: registrar.messenger()).setStreamHandler(self)
         // Lazily initialized by scan/connect so startup does not request Bluetooth access.
     }
 
@@ -101,11 +103,13 @@ final class DappleSonyCameraPlugin: NSObject, FlutterStreamHandler, CBCentralMan
         case "scan":
             guard peripheral == nil else { result(error("busy", "Disconnect before scanning")); return }
             guard begin("scan", result, seconds: 10) else { return }
+            services = ((args["services"] as? [String]) ?? []).map { CBUUID(string: $0) }
+            fallbackName = args["fallbackName"] as? String ?? "Camera"
             names.removeAll(); devices.removeAll()
             ready { [weak self] in
                 guard let self = self else { return }
                 self.scanStarted = true
-                self.central.scanForPeripherals(withServices: Self.services, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+                self.central.scanForPeripherals(withServices: self.services.isEmpty ? nil : self.services, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
                 self.armTimeout(5)
             }
         case "connect":
@@ -171,11 +175,11 @@ final class DappleSonyCameraPlugin: NSObject, FlutterStreamHandler, CBCentralMan
     func centralManager(_ central: CBCentralManager, didDiscover p: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
         guard operation == "scan", scanStarted else { return }
         devices[p.identifier] = p
-        names[p.identifier] = advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? p.name ?? "Sony camera"
+        names[p.identifier] = advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? p.name ?? fallbackName
     }
     func centralManager(_ central: CBCentralManager, didConnect p: CBPeripheral) {
         guard peripheral === p, operation == "connect" else { central.cancelPeripheralConnection(p); return }
-        p.discoverServices(Self.services)
+        p.discoverServices(self.services.isEmpty ? nil : self.services)
     }
     func centralManager(_ central: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
         disconnecting.remove(p.identifier)
@@ -214,7 +218,7 @@ final class DappleSonyCameraPlugin: NSObject, FlutterStreamHandler, CBCentralMan
     }
     private func failDiscovery() {
         closeConnection(reason: "discovery_failed")
-        finish(error("unsupported", "Sony Bluetooth services could not be discovered"))
+        finish(error("unsupported", "Camera Bluetooth services could not be discovered"))
     }
     func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
         guard peripheral === p else { return }

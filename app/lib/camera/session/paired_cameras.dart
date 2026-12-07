@@ -21,12 +21,16 @@ class SonyProfile {
     this.autoReconnect,
     this.apProfile,
     this.ftpProfile,
+    this.directViewfinder = false,
   });
   final SonyDevice? device;
   final int? slot;
   final String ssid, password, serverHost, cameraHost;
   final bool? usePhoneHotspot, autoReconnect;
   final bool paired, configured, receiverPausedForViewfinder;
+
+  /// The live view joins the camera's own Wi-Fi instead of the shared network.
+  final bool directViewfinder;
   final String? apProfile, ftpProfile;
 
   Map<String, dynamic> toJson() => {
@@ -44,6 +48,7 @@ class SonyProfile {
     'autoReconnect': autoReconnect,
     'apProfile': apProfile,
     'ftpProfile': ftpProfile,
+    'directViewfinder': directViewfinder,
   };
 
   factory SonyProfile.fromJson(Map<String, dynamic> m) => SonyProfile(
@@ -63,6 +68,7 @@ class SonyProfile {
     autoReconnect: m['autoReconnect'] as bool?,
     apProfile: m['apProfile'] as String?,
     ftpProfile: m['ftpProfile'] as String?,
+    directViewfinder: m['directViewfinder'] == true,
   );
 }
 

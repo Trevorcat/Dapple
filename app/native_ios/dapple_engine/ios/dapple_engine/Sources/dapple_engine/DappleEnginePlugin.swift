@@ -28,7 +28,7 @@ public final class DappleEnginePlugin: NSObject, FlutterPlugin, FlutterStreamHan
     private static var capturePlugin: DappleCapturePlugin?
     private static var livePlugin: DappleLivePlugin?
     private static var usbCamPlugin: DappleUsbCamPlugin?
-    private static var sonyCameraPlugin: DappleSonyCameraPlugin?
+    private static var blePlugin: DappleBlePlugin?
     private static var networkPlugin: DappleNetworkPlugin?
 
     public static func register(with registrar: FlutterPluginRegistrar) {
@@ -37,7 +37,7 @@ public final class DappleEnginePlugin: NSObject, FlutterPlugin, FlutterStreamHan
         capturePlugin = DappleCapturePlugin(registrar: registrar)  // dapple/capture (AVFoundation)
         livePlugin = DappleLivePlugin(registrar: registrar)  // dapple/live (video -> Live Photo tool: AVFoundation)
         usbCamPlugin = DappleUsbCamPlugin(registrar: registrar)  // dapple/usbcam (camera on the cable: ImageCaptureCore)
-        sonyCameraPlugin = DappleSonyCameraPlugin(registrar: registrar)
+        blePlugin = DappleBlePlugin(registrar: registrar)
         networkPlugin = DappleNetworkPlugin(registrar: registrar)  // dapple/net (addresses, camera Wi-Fi leases)
         startGpu()
         FlutterMethodChannel(name: "dapple/media", binaryMessenger: registrar.messenger()).setMethodCallHandler(p.handleMedia)

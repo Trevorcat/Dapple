@@ -87,8 +87,15 @@ abstract final class SonyControlCode {
   static String? nameOf(int code) => names[code];
 }
 
+/// A vendor request with a data-out phase: opcode, parameters, payload.
+abstract class SonyOutCommand {
+  int get opcode;
+  List<int> get parameters;
+  List<int> get data;
+}
+
 /// Encodes an SDIO_ControlDevice request without sending or awaiting anything.
-class SonyControlCommand {
+class SonyControlCommand implements SonyOutCommand {
   /// [value] is narrowed to the payload width, matching Java byte/short/int
   /// casts, including negative values (Minus = -1 and Near = -2).
   /// Only ENABLE (1) adds an option parameter; NONE (0) becomes null.
@@ -132,14 +139,30 @@ class SonyControlCommand {
 
   final int code;
   final int? flag;
+  @override
   final List<int> data;
 
+  @override
   int get opcode => 0x9207;
 
   /// PTP/IP DataOutPhase, as opposed to NoDataOrDataInPhase (1).
   int get dataPhase => 2;
 
+  @override
   List<int> get parameters => List<int>.unmodifiable([code, if (flag == 1) 1]);
+
+  /// Movie record button: press (Down) then release (Up) toggles recording.
+  static SonyControlCommand recordDown({int? flag}) =>
+      SonyControlCommand(SonyControlCode.movieRecButton, value: 2, flag: flag);
+  static SonyControlCommand recordUp({int? flag}) =>
+      SonyControlCommand(SonyControlCode.movieRecButton, value: 1, flag: flag);
+
+  /// Drops the touch-focus position set by [remoteTouch].
+  static SonyControlCommand cancelTouch({int? flag}) => SonyControlCommand(
+    SonyControlCode.cancelRemoteTouchOperation,
+    value: 2,
+    flag: flag,
+  );
 
   static SonyControlCommand pressS1({int? flag}) =>
       SonyControlCommand(SonyControlCode.s1Button, value: 2, flag: flag);
@@ -209,4 +232,35 @@ class SonyControlResult {
   final int responseCode;
 
   bool get isSuccess => responseCode == 0x2001;
+}
+
+/// SDIO_SetExtDevicePropValue (0x9205): writes one device property. The
+/// value travels in the data-out phase at the property's own wire width.
+/// [flag] is the same version-3.10 option parameter ControlDevice carries;
+/// whether the camera expects it here is not verified on hardware.
+class SonyPropertyWrite implements SonyOutCommand {
+  factory SonyPropertyWrite(int code, int type, int value, {int? flag}) {
+    final width = switch (type) {
+      1 || 2 => 1,
+      3 || 4 => 2,
+      5 || 6 => 4,
+      7 || 8 => 8,
+      _ => throw ArgumentError.value(type, 'type', 'Not a writable integer'),
+    };
+    if (flag != null && flag != 0 && flag != 1) {
+      throw ArgumentError.value(flag, 'flag', 'Expected NONE (0) or ENABLE (1)');
+    }
+    return SonyPropertyWrite._(code, type, flag == 1 ? 1 : null, [
+      for (var i = 0; i < width; i++) (value >> (8 * i)) & 0xff,
+    ]);
+  }
+  const SonyPropertyWrite._(this.code, this.type, this.flag, this.data);
+  final int code, type;
+  final int? flag;
+  @override
+  final List<int> data;
+  @override
+  int get opcode => 0x9205;
+  @override
+  List<int> get parameters => List<int>.unmodifiable([code, if (flag == 1) 1]);
 }

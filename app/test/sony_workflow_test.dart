@@ -1,3 +1,4 @@
+import 'support/session_probe.dart';
 import 'dart:async';
 
 import 'package:dapple/camera/sony/sony_description.dart';
@@ -283,35 +284,4 @@ void main() {
     state.dispose();
     await platform.source.close();
   });
-  test(
-    'old viewfinder callbacks cannot stop newer attempt or receiver',
-    () async {
-      final platform = MemorySonyPlatform();
-      var stops = 0;
-      final state = buildSession(
-        platform: platform,
-        startReceiver: () async =>
-            const ReceiverInfo('192.168.1.2', 2121, 'u', 'p'),
-        stopReceiver: () async {
-          stops++;
-        },
-      );
-      final old = Object(), current = Object();
-      state.reportViewfinderPhase(SonyViewfinderPhase.connecting, owner: old);
-      state.reportViewfinderPhase(
-        SonyViewfinderPhase.connecting,
-        owner: current,
-      );
-      state.reportViewfinderPhase(SonyViewfinderPhase.idle, owner: old);
-      expect(state.viewfinderPhase, SonyViewfinderPhase.connecting);
-      state.reportViewfinderPhase(
-        SonyViewfinderPhase.streaming,
-        owner: current,
-      );
-      expect(state.viewfinderPhase, SonyViewfinderPhase.streaming);
-      expect(stops, 0);
-      state.dispose();
-      await platform.source.close();
-    },
-  );
 }

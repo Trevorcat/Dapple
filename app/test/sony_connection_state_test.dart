@@ -1,3 +1,4 @@
+import 'support/session_probe.dart';
 import 'dart:async';
 import 'dart:convert';
 
@@ -175,7 +176,7 @@ void main() {
             const ReceiverInfo('192.168.1.2', 2121, 'dapple', 'password'),
       );
       await state.initialize(reconnect: false);
-      await state.connect(state.selectedDevice!, restore: true);
+      await state.connectSony(state.selectedDevice!, restore: true);
       await state.configure();
       expect(camera.ftpWrites, 1);
       state.dispose();
@@ -285,7 +286,7 @@ void main() {
       expect(camera.ftpWrites, 1);
       expect(state.slotNeedsConfirmation, isTrue);
       expect(state.confirmSlotOverwrite(2, 'Changed'), isTrue);
-      await state.connect(
+      await state.connectSony(
         const SonyDevice('camera-1', 'ILCE-7RM5'),
         restore: true,
       );

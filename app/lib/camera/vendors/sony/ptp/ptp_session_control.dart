@@ -13,8 +13,11 @@ extension SonyPtpSessionControl on SonyPtpSession {
 
   Future<SonyPropertyDataset> _loadDeviceProperties() async {
     try {
+      final first = _properties == null;
       final data = await operation(0x9209, [0]);
-      debugPrint('SonyLiveView stage=property_dataset bytes=${data.length}');
+      if (first) {
+        debugPrint('SonyLiveView stage=property_dataset bytes=${data.length}');
+      }
       try {
         final properties = SonyPropertyDataset.parse(
           data,
@@ -22,8 +25,10 @@ extension SonyPtpSessionControl on SonyPtpSession {
         );
         _propertyBytes = data;
         _properties = properties;
-        debugPrint('SonyLiveView stage=property_parse result=accepted');
-        if (kDebugMode) await SonyPtpDecode.capturePropertyDataset(data);
+        if (first) {
+          debugPrint('SonyLiveView stage=property_parse result=accepted');
+          if (kDebugMode) await SonyPtpDecode.capturePropertyDataset(data);
+        }
         return properties;
       } on FormatException {
         debugPrint('SonyLiveView stage=property_parse error=FormatException');
@@ -50,44 +55,30 @@ extension SonyPtpSessionControl on SonyPtpSession {
     return url;
   }
 
-  Future<void> control(SonyControlCommand command) async {
-    if (_operationActive) {
-      throw StateError('A PTP operation is already running');
-    }
-    if (_closing || _command == null) {
-      throw StateError('PTP command session is closed');
-    }
-    _operationActive = true;
+  /// The version-3.10 option parameter every vendor write carries.
+  int? get _enableFlag => (_vendorCodeVersion1 ?? 0) >= 310 ? 1 : null;
+
+  /// Sends one data-out vendor request and returns the response code.
+  Future<int> _sendOut(
+    SonyOutCommand command, {
+    int? eventCode,
+  }) async {
+    final tx = ++_tx;
+    final event = eventCode == null ? null : Completer<int?>();
+    _controlEvent = event;
+    _waitingControlCode = eventCode;
     Timer? eventTimer;
+    if (event != null) {
+      eventTimer = Timer(const Duration(seconds: 1), () {
+        if (!event.isCompleted) event.complete(null);
+      });
+    }
     try {
-      final tx = ++_tx;
-      final effective = SonyControlCommand(
-        command.code,
-        value: command.data.asMap().entries.fold<int>(
-          0,
-          (v, e) => v | (e.value << (8 * e.key)),
-        ),
-        flag: (_vendorCodeVersion1 ?? 0) >= 310 ? 1 : null,
-      );
-      final needsEvent =
-          command.code == SonyControlCode.requestOneShooting ||
-          ((command.code == SonyControlCode.s1Button ||
-                  command.code == SonyControlCode.s2Button) &&
-              command.data.isNotEmpty &&
-              command.data.first == 2);
-      final event = needsEvent ? Completer<int?>() : null;
-      _controlEvent = event;
-      _waitingControlCode = needsEvent ? command.code : null;
-      if (event != null) {
-        eventTimer = Timer(const Duration(seconds: 1), () {
-          if (!event.isCompleted) event.complete(null);
-        });
-      }
       final deadline = DateTime.now().add(const Duration(seconds: 1));
-      final packets = SonyPtpDecode.controlPackets(effective, tx);
+      final packets = SonyPtpDecode.controlPackets(command, tx);
       debugPrint(
         'SonyLiveView stage=control_tx tx=$tx opcode=0x${command.opcode.toRadixString(16)} '
-        'params=${effective.parameters} data=${command.data} frames=${packets.length}',
+        'params=${command.parameters} data=${command.data} frames=${packets.length}',
       );
       for (final packet in packets) {
         _command!.add(packet);
@@ -109,9 +100,8 @@ extension SonyPtpSessionControl on SonyPtpSession {
         // Another transaction's reply: this command's outcome is unknown.
         throw const SonyControlUnknownResult('transaction_mismatch');
       }
-      if (data.getUint16(0, Endian.little) != 0x2001) {
-        throw const SonyControlRejected();
-      }
+      final code = data.getUint16(0, Endian.little);
+      if (code != 0x2001) return code;
       if (event != null) {
         final remaining = deadline.difference(DateTime.now());
         if (!event.isCompleted && remaining <= Duration.zero) {
@@ -128,6 +118,46 @@ extension SonyPtpSessionControl on SonyPtpSession {
           throw StateError('Sony vendor control rejected: $result');
         }
       }
+      return code;
+    } finally {
+      eventTimer?.cancel();
+      _controlEvent = null;
+      _waitingControlCode = null;
+    }
+  }
+
+  void _beginOut() {
+    if (_operationActive) {
+      throw StateError('A PTP operation is already running');
+    }
+    if (_closing || _command == null) {
+      throw StateError('PTP command session is closed');
+    }
+    _operationActive = true;
+  }
+
+  Future<void> control(SonyControlCommand command) async {
+    _beginOut();
+    try {
+      final effective = SonyControlCommand(
+        command.code,
+        value: command.data.asMap().entries.fold<int>(
+          0,
+          (v, e) => v | (e.value << (8 * e.key)),
+        ),
+        flag: _enableFlag,
+      );
+      final needsEvent =
+          command.code == SonyControlCode.requestOneShooting ||
+          ((command.code == SonyControlCode.s1Button ||
+                  command.code == SonyControlCode.s2Button) &&
+              command.data.isNotEmpty &&
+              command.data.first == 2);
+      final code = await _sendOut(
+        effective,
+        eventCode: needsEvent ? command.code : null,
+      );
+      if (code != 0x2001) throw const SonyControlRejected();
     } catch (error) {
       debugPrint(
         'SonyLiveView stage=control_failed error=${error.runtimeType} recovery=reconnect',
@@ -137,9 +167,35 @@ extension SonyPtpSessionControl on SonyPtpSession {
       await close();
       rethrow;
     } finally {
-      eventTimer?.cancel();
-      _controlEvent = null;
-      _waitingControlCode = null;
+      _operationActive = false;
+    }
+  }
+
+  /// Writes one property (0x9205). A refusal by the camera leaves the session
+  /// open (nothing changed); any other failure closes it like [control].
+  Future<void> writeProperty(SonyPropertyWrite write) async {
+    _beginOut();
+    try {
+      final effective = SonyPropertyWrite(
+        write.code,
+        write.type,
+        write.data.asMap().entries.fold<int>(
+          0,
+          (v, e) => v | (e.value << (8 * e.key)),
+        ),
+        flag: _enableFlag,
+      );
+      final code = await _sendOut(effective);
+      if (code != 0x2001) throw const SonyControlRejected();
+    } on SonyControlRejected {
+      rethrow;
+    } catch (error) {
+      debugPrint(
+        'SonyLiveView stage=property_write_failed error=${error.runtimeType}',
+      );
+      await close();
+      rethrow;
+    } finally {
       _operationActive = false;
     }
   }

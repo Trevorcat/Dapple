@@ -1,3 +1,4 @@
+import 'support/session_probe.dart';
 import 'dart:async';
 
 import 'package:dapple/camera/camera_session.dart';

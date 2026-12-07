@@ -82,6 +82,24 @@ class SonyLiveView {
     await session.control(command);
   }
 
+  /// Writes one device property (SDIO_SetExtDevicePropValue).
+  Future<void> writeProperty(SonyPropertyWrite write) async {
+    final session = _session;
+    if (session == null || !session.connected) {
+      throw StateError('Live view is not connected');
+    }
+    await session.writeProperty(write);
+  }
+
+  /// Reads the whole property dataset again (the camera's confirmed values).
+  Future<SonyPropertyDataset> refreshProperties() async {
+    final session = _session;
+    if (session == null || !session.connected) {
+      throw StateError('Live view is not connected');
+    }
+    return _properties = await session.deviceProperties(force: true);
+  }
+
   Future<void> start(Uri descriptionUrl) async {
     await stop();
     final generation = _generation;

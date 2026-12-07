@@ -25,8 +25,15 @@ class SonyProperty {
     required this.defaultValue,
     List<SonyPropertyRange> ranges = const [],
     List<Object> values = const [],
+    List<Object>? setValues,
+    List<Object>? getValues,
+    this.getSet = 1,
+    int? enabledState,
   }) : ranges = List.unmodifiable(ranges),
-       values = List.unmodifiable(values);
+       values = List.unmodifiable(values),
+       setValues = List.unmodifiable(setValues ?? values),
+       getValues = List.unmodifiable(getValues ?? const []),
+       enabledState = enabledState ?? (enabled ? 1 : 0);
 
   final int code;
   String get name =>
@@ -41,6 +48,18 @@ class SonyProperty {
 
   /// Both form-2 enumeration sets, in wire order, including duplicates.
   final List<Object> values;
+
+  /// The first enumeration set (values the camera accepts as a write) and the
+  /// second (values it can report). Which is which follows the wire order;
+  /// not verified on hardware.
+  final List<Object> setValues, getValues;
+
+  /// Wire flags: [getSet] 1 = writable, 0 = read-only; [enabledState] 0 =
+  /// disabled, 1 = enabled, 2 = display only.
+  final int getSet, enabledState;
+
+  /// The camera accepts a write of this property right now.
+  bool get writable => getSet == 1 && enabledState == 1;
   bool get isString => type == 0xffff;
 }
 
@@ -101,13 +120,13 @@ class SonyPropertyDataset {
     for (var i = 0; i < count.toInt(); i++) {
       final code = reader.u16();
       final type = reader.u16();
-      reader.u8(); // Get/set flag or control type.
+      final getSet = reader.u8(); // Get/set flag or control type.
       final enabledByte = reader.u8();
       final enabled = enabledByte == 1 || enabledByte == 2;
       Object? defaultValue;
       Object? current;
       final ranges = <SonyPropertyRange>[];
-      final values = <Object>[];
+      final values = <Object>[], setValues = <Object>[], getValues = <Object>[];
       final int form;
       if (_knownControlCodes.contains(code) || controlCodes.contains(code)) {
         reader.skip(4); // Reserved payload, not typed default/current values.
@@ -130,7 +149,9 @@ class SonyPropertyDataset {
             final length = reader.u16();
             if (length > 4096) reader.invalid('enumeration_limit');
             for (var j = 0; j < length; j++) {
-              values.add(reader.value(type));
+              final v = reader.value(type);
+              values.add(v);
+              (set == 0 ? setValues : getValues).add(v);
             }
           }
         } else if (form != 0) {
@@ -156,6 +177,10 @@ class SonyPropertyDataset {
           defaultValue: defaultValue,
           ranges: ranges,
           values: values,
+          setValues: setValues,
+          getValues: getValues,
+          getSet: getSet,
+          enabledState: enabledByte,
         ),
       );
     }

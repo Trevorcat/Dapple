@@ -32,7 +32,7 @@ class SonyPtpDecode {
   }
 
   /// Encodes the complete DataOut phase without opening a transport.
-  static List<Uint8List> controlPackets(SonyControlCommand command, int tx) {
+  static List<Uint8List> controlPackets(SonyOutCommand command, int tx) {
     final parameters = command.parameters;
     final request = ByteData(10 + parameters.length * 4)
       ..setUint32(0, command.data.isEmpty ? 1 : 2, Endian.little)
