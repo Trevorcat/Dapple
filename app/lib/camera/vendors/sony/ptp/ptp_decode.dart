@@ -42,7 +42,7 @@ class SonyPtpDecode {
       request.setUint32(10 + i * 4, parameters[i], Endian.little);
     }
     if (command.data.isEmpty) {
-      return [SonyPtpPacket(6, request.buffer.asUint8List()).encode()];
+      return [PtpPacket(6, request.buffer.asUint8List()).encode()];
     }
     final start = ByteData(12)
       ..setUint32(0, tx, Endian.little)
@@ -50,9 +50,9 @@ class SonyPtpDecode {
     final end = ByteData(4)..setUint32(0, tx, Endian.little);
     final transaction = end.buffer.asUint8List();
     return [
-      SonyPtpPacket(6, request.buffer.asUint8List()).encode(),
-      SonyPtpPacket(9, start.buffer.asUint8List()).encode(),
-      SonyPtpPacket(
+      PtpPacket(6, request.buffer.asUint8List()).encode(),
+      PtpPacket(9, start.buffer.asUint8List()).encode(),
+      PtpPacket(
         12,
         Uint8List.fromList([...transaction, ...command.data]),
       ).encode(),

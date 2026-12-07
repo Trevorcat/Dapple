@@ -4,15 +4,13 @@ import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
 
-import '../camera_failure.dart';
-import '../link/viewfinder_link.dart';
+import '../core/camera_driver.dart';
+import '../core/camera_link.dart';
+import '../core/camera_settings.dart';
 import '../net/cancellation.dart';
-import '../sony/ptp/sony_control.dart';
-import '../sony/ptp/sony_liveview.dart';
-import 'camera_settings.dart';
-import 'shutter_sequence.dart';
+import '../session/camera_failure.dart';
+import '../session/viewfinder_link.dart';
 import 'touch_map.dart';
-import '../sony/ptp/sony_frame_metadata.dart';
 import 'viewfinder_attempt.dart';
 import 'viewfinder_state.dart';
 
@@ -20,14 +18,13 @@ import 'viewfinder_state.dart';
 class ViewfinderDeps {
   const ViewfinderDeps({
     required this.openNetwork,
-    required this.createView,
-    required this.findDescription,
+    required this.openLink,
+    required this.locate,
   });
   final Future<ViewfinderNetwork> Function(bool direct, Future<void> cancelled)
   openNetwork;
-  final SonyLiveView Function(Future<void> cancelled) createView;
-  final Future<Uri> Function(String? host, String? source, Cancellation c)
-  findDescription;
+  final Future<CameraLink> Function(LinkEndpoint endpoint) openLink;
+  final Future<Uri> Function(String? host, String? source, Cancellation c) locate;
 }
 
 /// The one object the viewfinder page uses: state in, commands out.
@@ -37,7 +34,6 @@ class ViewfinderController extends ChangeNotifier
     this._deps, {
     this.direct = false,
     this.reconnect = const ReconnectPolicy(),
-    this.timings = const ShutterTimings(),
     this.pollEvery = const Duration(seconds: 2),
     this.settle = const Duration(milliseconds: 150),
   });
@@ -45,7 +41,6 @@ class ViewfinderController extends ChangeNotifier
   final ViewfinderDeps _deps;
   final bool direct;
   final ReconnectPolicy reconnect;
-  final ShutterTimings timings;
   final Duration pollEvery, settle;
 
   ViewfinderState _state = const ViewfinderState();
@@ -114,33 +109,32 @@ class ViewfinderController extends ChangeNotifier
       attempt.networkLost = network.networkLost.listen(
         (_) => _dropped(attempt, '相机 Wi-Fi 已断开'),
       );
-      stage = 'discovery';
-      final description = network.descriptionUrl ??
-          await _deps.findDescription(
-            network.cameraHost,
-            network.sourceAddress,
-            attempt.cancellation,
-          );
-      if (!_current(attempt)) return;
       stage = 'liveview';
-      final view = _deps.createView(cancelled.future);
-      attempt.view = view;
-      attempt.frames = view.liveFrames.listen(
+      final link = await _deps.openLink(LinkEndpoint(
+        cameraHost: network.cameraHost,
+        sourceAddress: network.sourceAddress,
+        descriptionUrl: network.descriptionUrl,
+        locate: _deps.locate,
+        cancelled: cancelled.future,
+        cancellation: attempt.cancellation,
+      ));
+      attempt.link = link;
+      if (!_current(attempt)) return;
+      attempt.frames = link.frames.listen(
         (f) => _queueFrame(attempt, f),
         onError: (Object _) => _dropped(attempt, '取景连接中断'),
       );
-      await view.start(description);
+      await link.open();
       if (!_current(attempt) || attempt.closing) return;
       attempt.ready = true;
-      final props = view.properties;
       _set(_state.copyWith(
-        settings: props == null ? null : CameraSettings.fromDataset(props),
+        settings: link.settings,
         phase: _state.live ? null : ViewfinderPhase.waitingForFrame,
       ));
       _tick ??= Timer.periodic(const Duration(seconds: 1), (_) => _onTick());
     } catch (error) {
       if (!_current(attempt)) return;
-      final message = error is SonyPreparationFailure
+      final message = error is CameraPreparationFailure
           ? error.userMessage
           : stage == 'discovery'
           ? '没找到相机'
@@ -215,7 +209,7 @@ class ViewfinderController extends ChangeNotifier
   }
 
   // --------------------------------------------------------------- frames
-  void _queueFrame(ViewfinderAttempt a, SonyLiveViewFrame frame) {
+  void _queueFrame(ViewfinderAttempt a, LiveFrame frame) {
     if (!_current(a)) return;
     a.pending = frame;
     if (!a.decoding) unawaited(_decodeLoop(a));
@@ -270,9 +264,8 @@ class ViewfinderController extends ChangeNotifier
   Future<void> _refresh(ViewfinderAttempt a) => a.enqueue(() async {
     if (!_current(a) || !a.ready) return;
     try {
-      final ds = await a.view!.refreshProperties();
+      final settings = await a.link!.refreshSettings();
       if (!_current(a)) return;
-      final settings = CameraSettings.fromDataset(ds);
       if (settings.recording && _recordStart == null) _recordStart = DateTime.now();
       if (!settings.recording) _recordStart = null;
       _set(_state.copyWith(
@@ -287,18 +280,18 @@ class ViewfinderController extends ChangeNotifier
 
   /// Writes one setting; the screen shows the camera's confirmed value (read
   /// back after the write), not the requested one.
-  Future<void> setSetting(SettingId id, int raw) async {
+  Future<void> setSetting(SettingKey id, int raw) async {
     final a = _attempt;
-    final setting = _state.settings.byId(id);
+    final setting = _state.settings.byKey(id);
     if (a == null || !a.ready || setting == null || !setting.writable) return;
     if (!setting.options.any((o) => o.raw == raw)) return;
     _set(_state.copyWith(settingsPending: {..._state.settingsPending, id: raw}, clearMessage: true));
     await a.enqueue(() async {
       if (!_current(a)) return;
       try {
-        await a.view!.writeProperty(SonyPropertyWrite(setting.code, setting.type, raw));
+        await a.link!.setSetting(id, raw);
         await Future<void>.delayed(settle);
-      } on SonyControlRejected {
+      } on SettingRefused {
         if (_current(a)) _set(_state.copyWith(message: '相机没有接受这个设置'));
       } catch (_) {
         _dropped(a, '取景连接中断');
@@ -306,9 +299,9 @@ class ViewfinderController extends ChangeNotifier
       }
       if (!_current(a)) return;
       try {
-        final ds = await a.view!.refreshProperties();
+        final fresh = await a.link!.refreshSettings();
         if (_current(a)) {
-          _set(_state.copyWith(settings: CameraSettings.fromDataset(ds), settingsPending: const {}));
+          _set(_state.copyWith(settings: fresh, settingsPending: const {}));
         }
       } catch (_) {
         _dropped(a, '取景连接中断');
@@ -322,13 +315,6 @@ class ViewfinderController extends ChangeNotifier
     return a != null && a.ready && !a.closing && _state.live && !_state.shooting;
   }
 
-  ShutterSequence _sequence(ViewfinderAttempt a) => ShutterSequence(
-    send: a.send,
-    rejected: () => a.lastRejected,
-    focusLocked: () => _state.hasFocusLock,
-    timings: timings,
-  );
-
   /// Finger down on the shutter: half press (S1).
   void shutterDown() {
     final a = _attempt;
@@ -336,7 +322,7 @@ class ViewfinderController extends ChangeNotifier
     a.focusHeld = true;
     _set(_state.copyWith(halfPressed: true, clearMessage: true));
     unawaited(a.enqueue(() async {
-      if (!await _sequence(a).halfPress() && _current(a)) {
+      if (!await a.link!.halfPress() && _current(a)) {
         a.focusHeld = false;
         _set(_state.copyWith(halfPressed: false, message: '相机没有响应'));
       }
@@ -349,19 +335,32 @@ class ViewfinderController extends ChangeNotifier
     if (a == null || !a.focusHeld) return;
     a.focusHeld = false;
     _set(_state.copyWith(halfPressed: false, shooting: true));
-    final manual = _state.settings.byId(SettingId.focusMode)?.raw == 0x0001;
+    final focus = _state.settings.byKey(SettingKey.focusMode);
+    _shoot(a, waitForFocus: focus == null || focus.value != 'MF');
+  }
+
+  /// One tap, no half press: for cameras that cannot hold focus.
+  void shoot() {
+    final a = _attempt;
+    if (!_canControl || a == null || _state.settings.isMovie) return;
+    _set(_state.copyWith(shooting: true, clearMessage: true));
+    _shoot(a, waitForFocus: false);
+  }
+
+  void _shoot(ViewfinderAttempt a, {required bool waitForFocus}) {
     unawaited(a.enqueue(() async {
-      final outcome = await _sequence(a).shoot(waitForFocus: !manual);
+      final outcome = await a.link!.release(fire: true, waitForFocus: waitForFocus);
       if (!_current(a)) return;
+      final fired = outcome == ShotOutcome.fired;
       _set(_state.copyWith(
         shooting: false,
-        shots: outcome == ShotOutcome.fired ? _state.shots + 1 : null,
+        shots: fired ? _state.shots + 1 : null,
+        clearMessage: fired,
         message: switch (outcome) {
           ShotOutcome.fired => null,
           ShotOutcome.refused => '相机没有接受快门，检查相机状态',
           ShotOutcome.unknown => '快门结果未知，先看相机是否已拍下，不要直接重拍',
         },
-        clearMessage: outcome == ShotOutcome.fired,
       ));
     }));
   }
@@ -372,7 +371,9 @@ class ViewfinderController extends ChangeNotifier
     if (a == null || !a.focusHeld) return;
     a.focusHeld = false;
     _set(_state.copyWith(halfPressed: false));
-    unawaited(a.enqueue(() => _sequence(a).cancel()));
+    unawaited(a.enqueue(() async {
+      await a.link!.release(fire: false);
+    }));
   }
 
   // ---------------------------------------------------------- touch / movie
@@ -380,10 +381,9 @@ class ViewfinderController extends ChangeNotifier
   Future<void> touchFocus(ui.Offset point) async {
     final a = _attempt;
     if (!_canControl || a == null) return;
-    final (x, y) = cameraTouchOf(point);
     _set(_state.copyWith(touchPoint: point, clearMessage: true));
     await a.enqueue(() async {
-      if (!await a.send(SonyControlCommand.remoteTouch(x, y)) && _current(a)) {
+      if (!await a.link!.touchFocus(point) && _current(a)) {
         _set(_state.copyWith(clearTouch: true, message: '相机没有接受对焦位置'));
       }
     });
@@ -394,7 +394,7 @@ class ViewfinderController extends ChangeNotifier
     if (a == null || !a.ready) return;
     _set(_state.copyWith(clearTouch: true));
     await a.enqueue(() async {
-      await a.send(SonyControlCommand.cancelTouch());
+      await a.link!.cancelTouch();
     });
   }
 
@@ -402,8 +402,7 @@ class ViewfinderController extends ChangeNotifier
     final a = _attempt;
     if (!_canControl || a == null || !_state.settings.isMovie) return;
     await a.enqueue(() async {
-      final ok = await a.send(SonyControlCommand.recordDown()) &&
-          await a.send(SonyControlCommand.recordUp());
+      final ok = await a.link!.toggleRecord();
       if (!ok && _current(a)) _set(_state.copyWith(message: '相机没有响应'));
     });
     await _refresh(a);

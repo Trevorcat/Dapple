@@ -38,13 +38,6 @@ Offset boxPointOf(Offset point, Size box, Size image, {int quarterTurns = 0}) {
   return Offset(r.left + u * r.width, r.top + v * r.height);
 }
 
-/// The camera's touch space is 640 x 480 whatever the picture's shape: a
-/// normalised image point maps straight onto it.
-(int, int) cameraTouchOf(Offset point) => (
-  (point.dx.clamp(0.0, 1.0) * 639).round(),
-  (point.dy.clamp(0.0, 1.0) * 479).round(),
-);
-
 /// Bounded retries after a dropped live view.
 class ReconnectPolicy {
   const ReconnectPolicy({

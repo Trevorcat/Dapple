@@ -1,6 +1,9 @@
 import 'dart:ui';
 
-import 'camera_settings.dart';
+import '../core/camera_link.dart' show FocusFrame;
+import '../core/camera_settings.dart';
+
+export '../core/camera_link.dart' show FocusFrame;
 
 enum ViewfinderPhase {
   idle,
@@ -11,15 +14,6 @@ enum ViewfinderPhase {
   /// A dropped stream is being re-established; the last frame stays.
   reconnecting,
   failed,
-}
-
-/// One autofocus frame, normalised to the image (0..1, top-left origin).
-class FocusFrame {
-  const FocusFrame(this.rect, {required this.locked});
-  final Rect rect;
-
-  /// The camera reports this frame in focus (drawn green).
-  final bool locked;
 }
 
 /// What the viewfinder shows right now. Immutable; replaced on every change.
@@ -71,7 +65,7 @@ class ViewfinderState {
   final int shots;
 
   /// Settings with a write in flight: id -> the value asked for.
-  final Map<SettingId, int> settingsPending;
+  final Map<SettingKey, int> settingsPending;
 
   bool get live => frame != null;
   bool get hasFocusLock => focusFrames.any((f) => f.locked);
@@ -93,7 +87,7 @@ class ViewfinderState {
     bool clearRecord = false,
     int? reconnectAttempt,
     int? shots,
-    Map<SettingId, int>? settingsPending,
+    Map<SettingKey, int>? settingsPending,
   }) => ViewfinderState(
     phase: phase ?? this.phase,
     frame: clearFrame ? null : frame ?? this.frame,

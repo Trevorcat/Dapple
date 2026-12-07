@@ -3,20 +3,21 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
-import '../camera_failure.dart';
+import 'camera_failure.dart';
 import '../net/camera_route.dart';
 import '../net/cancellation.dart';
 import '../net/wifi_lease.dart';
 import '../receiver/receiver.dart';
-import '../sony/ble/sony_ble.dart';
-import '../sony/sony_profile.dart';
+import '../core/camera_driver.dart';
+import '../core/camera_registry.dart';
+import 'paired_cameras.dart';
 
 /// The facts the link's collaborators share: the collaborators themselves,
 /// the cancellation scope, the verified route, and the one exclusive
 /// operation that may run at a time. Nothing here is visible to screens.
 class LinkCore {
   LinkCore({
-    required this.camera,
+    required this.registry,
     required this.leases,
     required this.resolver,
     required this.receiver,
@@ -25,11 +26,11 @@ class LinkCore {
     this.manualHost,
   });
 
-  final SonyBle camera;
+  final CameraRegistry registry;
   final WifiLeases leases;
   final RouteResolver resolver;
   final PhotoReceiver receiver;
-  final SonyProfileStore profiles;
+  final PairedCameraStore profiles;
   final VoidCallback notify;
   String? manualHost;
 
@@ -37,7 +38,10 @@ class LinkCore {
   Future<void> Function() save = () async {};
 
   bool disposed = false;
-  SonyDevice? device;
+  CameraDevice? device;
+
+  /// The driver of the chosen camera (the first one before a choice).
+  CameraDriver get driver => registry.forDevice(device);
   CameraRoute? route;
   String cameraHost = '', serverHost = '';
 
@@ -51,7 +55,7 @@ class LinkCore {
   bool busy = false;
   String stage = 'bluetooth';
   String? error;
-  SonyPreparationFailure? lastFailure;
+  CameraPreparationFailure? lastFailure;
   Completer<void>? _operationDone;
 
   /// Peers present when the route last changed; they belong to an old server
@@ -127,9 +131,9 @@ class LinkCore {
     _routeCancel = cancellation;
     late final Future<CameraRoute> resolving;
     resolving = (() async {
-      final uuid = await camera.readCameraUuid();
+      final uuid = await driver.networkIdentity();
       check(s);
-      await camera.prepareRemoteControl();
+      await driver.prepareNetworkControl();
       check(s);
       final found = await resolver.resolve(
         expectedUdn: uuid,
@@ -157,7 +161,7 @@ class LinkCore {
       await operation.future;
       check(s);
       if (error != null) {
-        throw lastFailure ?? SonyPreparationFailure('上一次相机连接或配置未完成，请重试。');
+        throw lastFailure ?? CameraPreparationFailure('上一次相机连接或配置未完成，请重试。');
       }
     }
   }
@@ -183,7 +187,7 @@ class LinkCore {
     } catch (e) {
       if (!disposed && identical(s, scope)) {
         onFail?.call();
-        debugPrint('SonyFtp stage=failed stage=$stage error=$e');
+        debugPrint('CameraReceiver stage=failed stage=$stage error=$e');
         lastFailure = safeFailure(e, stage);
         error = lastFailure!.userMessage;
       }

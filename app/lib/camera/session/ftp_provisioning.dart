@@ -2,10 +2,10 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'camera_failure.dart';
-import 'net/camera_route.dart';
-import 'net/local_network.dart';
-import 'receiver/receiver.dart';
-import 'sony/ble/sony_ble.dart';
+import '../net/camera_route.dart';
+import '../net/local_network.dart';
+import '../receiver/receiver.dart';
+import '../core/camera_driver.dart';
 
 /// The FTP profile written into the camera: slot, our address and login.
 class FtpProvision {
@@ -17,8 +17,8 @@ class FtpProvision {
 /// The address written is always one this device really holds on the camera's
 /// own sub-network; otherwise nothing is written.
 class FtpProvisioner {
-  const FtpProvisioner({required this.ble, required this.resolver});
-  final SonyBle ble;
+  const FtpProvisioner({required this.driver, required this.resolver});
+  final CameraDriver driver;
   final RouteResolver resolver;
 
   /// [route] is the identity-verified camera route, or null when setup runs
@@ -65,7 +65,7 @@ class FtpProvisioner {
       verified = allowed ? address.address : null;
     }
     if (verified == null) {
-      throw SonyPreparationFailure('没有找到手机在相机网络中的地址，请重新连接相机。');
+      throw CameraPreparationFailure('没有找到手机在相机网络中的地址，请重新连接相机。');
     }
     final profile = jsonEncode([
       slot,
@@ -75,8 +75,8 @@ class FtpProvisioner {
       receiver.password,
     ]);
     if (force || profile != previousProfile) {
-      await ble.configureFtp(
-        SonyFtpSettings(
+      await driver.writeReceiver(
+        ReceiverTarget(
           slot: slot,
           host: verified,
           port: receiver.port,

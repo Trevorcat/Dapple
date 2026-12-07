@@ -2,29 +2,27 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
-import '../camera_failure.dart';
-import '../camera_state.dart';
-import '../ftp_provisioning.dart';
+import 'camera_failure.dart';
+import 'camera_state.dart';
+import 'ftp_provisioning.dart';
 import '../net/camera_route.dart';
 import '../net/cancellation.dart';
 import '../receiver/receiver.dart';
-import '../sony/ble/sony_ble.dart';
+import '../core/camera_driver.dart';
 import 'link_core.dart';
 
 /// Pairing, choosing the camera's server slot, and the one-time provisioning
 /// of the camera (Wi-Fi access point and photo receiver).
 class SetupFlow {
   SetupFlow(this._core, {required bool phoneHotspot, required this.onConfigured})
-    : usePhoneHotspot = phoneHotspot,
-      _provisioner = FtpProvisioner(ble: _core.camera, resolver: _core.resolver);
+    : usePhoneHotspot = phoneHotspot;
 
   final LinkCore _core;
-  final FtpProvisioner _provisioner;
 
   /// Called after a successful [configure]: the camera now pushes to us.
   final VoidCallback onConfigured;
 
-  final List<SonyDevice> devices = [];
+  final List<CameraDevice> devices = [];
   int? slot;
   String ssid = '', password = '';
   bool usePhoneHotspot, configured = false, hotspotOwned = false;
@@ -33,14 +31,17 @@ class SetupFlow {
   int? _approvedSlot;
   String? _approvedSlotName;
 
-  bool get paired => _core.camera.paired;
-  List<String> get _slots => _core.camera.slots;
-  bool get slotExists =>
-      slot != null &&
-      slot! >= 1 &&
-      slot! <= _slots.length &&
-      FtpSlots.isReal(_slots[slot! - 1]);
-  String? get slotName => slotExists ? FtpSlots.label(_slots[slot! - 1]) : null;
+  bool get paired => _core.driver.paired;
+  List<CameraSlot> get slotList => _core.driver.slots;
+  CameraSlot? get _slotEntry {
+    for (final s in slotList) {
+      if (s.number == slot) return s;
+    }
+    return null;
+  }
+
+  bool get slotExists => _slotEntry != null;
+  String? get slotName => _slotEntry?.label;
 
   /// Overwriting a slot that holds another server needs the user's approval.
   bool get slotNeedsConfirmation {
@@ -50,11 +51,6 @@ class SetupFlow {
         name.toLowerCase() != 'dapple' &&
         (_approvedSlot != slot || _approvedSlotName != name);
   }
-
-  List<CameraSlot> get slotList => [
-    for (var i = 0; i < _slots.length; i++)
-      if (FtpSlots.isReal(_slots[i])) CameraSlot(i + 1, FtpSlots.label(_slots[i])),
-  ];
 
   void chooseSlot(int? number) {
     slot = number;
@@ -87,11 +83,25 @@ class SetupFlow {
 
   /// The first free or Dapple slot, when none is chosen yet.
   void pickSafeSlot() {
-    if (!slotExists) slot = FtpSlots.safe(_slots);
+    if (!slotExists) slot = _safeSlot();
+  }
+
+  /// The slot already named "dapple", else the first free one.
+  int? _safeSlot() {
+    for (final s in slotList) {
+      if (s.isDapple) return s.number;
+    }
+    for (final s in slotList) {
+      if (s.isFree) return s.number;
+    }
+    return null;
   }
 
   Future<void> scan() => _core.run((scope) async {
-    final found = await _core.camera.scan();
+    final found = <CameraDevice>[];
+    for (final d in _core.registry.drivers) {
+      found.addAll(await d.scan());
+    }
     _core.check(scope);
     devices
       ..clear()
@@ -99,7 +109,7 @@ class SetupFlow {
     _core.notify();
   });
 
-  Future<void> connect(SonyDevice device, {bool restore = false}) =>
+  Future<void> connect(CameraDevice device, {bool restore = false}) =>
       _core.run((scope) async {
         clearApproval();
         if (_core.device?.id != device.id) {
@@ -110,14 +120,14 @@ class SetupFlow {
           ftpProfile = null;
         }
         _core.device = device;
-        await _core.camera.connect(
+        await _core.driver.pair(
           device,
           previouslyPaired: restore && rememberedPair,
         );
         _core.check(scope);
         rememberedPair = true;
         if (!slotExists || (slotName!.isNotEmpty && slotName!.toLowerCase() != 'dapple')) {
-          slot = FtpSlots.safe(_slots);
+          slot = _safeSlot();
         }
         if (slotName?.toLowerCase() != 'dapple') {
           ftpProfile = null;
@@ -133,7 +143,10 @@ class SetupFlow {
     Cancellation scope, {
     bool force = false,
   }) async {
-    final written = await _provisioner.write(
+    final written = await FtpProvisioner(
+      driver: _core.driver,
+      resolver: _core.resolver,
+    ).write(
       receiver: info,
       route: _core.route,
       hostHint: host,
@@ -151,13 +164,13 @@ class SetupFlow {
   Future<void> configure({bool force = false}) => _core.run(
     (scope) async {
       if (_core.leases.inUse) {
-        throw SonyPreparationFailure('相机直连正在使用 Wi-Fi，请先停止取景，再恢复照片接收。');
+        throw CameraPreparationFailure('相机直连正在使用 Wi-Fi，请先停止取景，再恢复照片接收。');
       }
       configured = false;
-      if (!paired) throw SonyPreparationFailure('请先连接并配对相机。');
-      if (!slotExists) throw SonyPreparationFailure('请选择一个相机上的服务器设置。');
+      if (!paired) throw CameraPreparationFailure('请先连接并配对相机。');
+      if (!slotExists) throw CameraPreparationFailure('请选择一个相机上的服务器设置。');
       if (slotNeedsConfirmation) {
-        throw SonyPreparationFailure('请先确认覆盖所选相机服务器设置。');
+        throw CameraPreparationFailure('请先确认覆盖所选相机服务器设置。');
       }
       var acquiredHotspot = false, acquiredReceiver = false;
       final hadHotspot = hotspotOwned;
@@ -177,14 +190,14 @@ class SetupFlow {
           }
         }
         if (ssid.trim().isEmpty) {
-          throw SonyPreparationFailure('请输入相机要连接的热点或 Wi-Fi 名称。');
+          throw CameraPreparationFailure('请输入相机要连接的热点或 Wi-Fi 名称。');
         }
         await _core.save();
         _core.check(scope);
         final profile = jsonEncode([ssid, password]);
         if (force || profile != apProfile) {
           _core.stage = 'access_point';
-          await _core.camera.configureAccessPoint(ssid: ssid, password: password);
+          await _core.driver.configureAccessPoint(ssid: ssid, password: password);
           _core.check(scope);
           apProfile = profile;
           await _core.save();

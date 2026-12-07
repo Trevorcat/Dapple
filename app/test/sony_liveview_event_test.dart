@@ -3,8 +3,8 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:dapple/camera/sony/ptp/sony_liveview.dart';
-import 'package:dapple/camera/sony/ptp/sony_control.dart';
+import 'package:dapple/camera/vendors/sony/ptp/sony_liveview.dart';
+import 'package:dapple/camera/vendors/sony/ptp/sony_control.dart';
 
 void main() {
   for (final mode in [
@@ -29,7 +29,7 @@ void main() {
       Socket? events;
       final requests = <List<int>>[];
       void send(Socket s, int type, List<int> bytes) =>
-          s.add(SonyPtpPacket(type, Uint8List.fromList(bytes)).encode());
+          s.add(PtpPacket(type, Uint8List.fromList(bytes)).encode());
       void event(int code, int result) {
         final b = ByteData(14)
           ..setUint16(0, 0xc222, Endian.little)
@@ -40,7 +40,7 @@ void main() {
 
       final sub = server.listen((socket) async {
         sockets.add(socket);
-        final reader = SonyByteReader(socket);
+        final reader = PtpByteReader(socket);
         try {
           final init = await reader.packet();
           if (init.type == 3) {
@@ -182,7 +182,7 @@ void main() {
                 ..setUint16(0, 0xc222, Endian.little)
                 ..setUint32(6, (0x9207 << 16) | 0xd2c1, Endian.little)
                 ..setUint32(10, 1, Endian.little);
-              oldEvents.add(SonyPtpPacket(8, stale.buffer.asUint8List()).encode());
+              oldEvents.add(PtpPacket(8, stale.buffer.asUint8List()).encode());
               await expectLater(pending, throwsA(isA<TimeoutException>()));
               expect(fresh.connected, isFalse);
             } finally {

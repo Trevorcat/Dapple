@@ -1,6 +1,6 @@
 import 'dart:typed_data';
 
-import 'package:dapple/camera/sony/ptp/sony_properties.dart';
+import 'package:dapple/camera/vendors/sony/ptp/sony_properties.dart';
 
 List<int> le(int value, int width) => [
   for (var i = 0; i < width; i++) (value >> (8 * i)) & 255,

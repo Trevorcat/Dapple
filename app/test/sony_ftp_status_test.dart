@@ -7,10 +7,10 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUp(() {
     for (final channel in [
-      'dapple/sony',
+      'dapple/ble',
       'dapple/net',
       'dapple/net_events',
-      'dapple/sony_events',
+      'dapple/ble_events',
       'dapple/ftp_events',
     ]) {
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger

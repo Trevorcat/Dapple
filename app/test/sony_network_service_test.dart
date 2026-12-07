@@ -3,7 +3,7 @@ import 'dart:io';
 
 import 'package:dapple/camera/net/ssdp.dart';
 import 'package:dapple/camera/net/camera_route.dart';
-import 'package:dapple/camera/sony/sony_description.dart';
+import 'package:dapple/camera/vendors/sony/sony_description.dart';
 import 'package:dapple/camera/net/local_network.dart';
 import 'package:dapple/camera/net/upnp_xml.dart';
 import 'package:flutter_test/flutter_test.dart';

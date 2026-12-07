@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
-import 'package:path/path.dart' as p;import 'ftp_backend.dart';
+import 'package:path/path.dart' as p;import './ftp_backend.dart';
 import '../net/local_network.dart';
 import '../../services/ingest.dart';
 

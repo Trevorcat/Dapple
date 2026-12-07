@@ -8,10 +8,10 @@ abstract class SecretStore {
   Future<void> deleteSecret(String key);
 }
 
-/// Android Keystore / iOS Keychain behind the 'dapple/sony' channel.
+/// Android Keystore / iOS Keychain behind the generic 'dapple/ble' channel.
 class ChannelSecretStore implements SecretStore {
   const ChannelSecretStore();
-  static const _channel = MethodChannel('dapple/sony');
+  static const _channel = MethodChannel('dapple/ble');
   @override
   Future<String?> readSecret(String key) =>
       _channel.invokeMethod<String>('readSecret', {'key': key});

@@ -1,8 +1,8 @@
 import 'dart:typed_data';
 
-import 'package:dapple/camera/sony/ptp/sony_control.dart';
-import 'package:dapple/camera/sony/ptp/sony_liveview.dart';
-import 'package:dapple/camera/sony/ptp/sony_properties.dart';
+import 'package:dapple/camera/vendors/sony/ptp/sony_control.dart';
+import 'package:dapple/camera/vendors/sony/ptp/sony_liveview.dart';
+import 'package:dapple/camera/vendors/sony/ptp/sony_properties.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 // In-memory property transport: no sockets or camera data.

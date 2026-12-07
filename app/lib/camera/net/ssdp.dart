@@ -78,7 +78,7 @@ class SsdpDiscovery {
   final Future<void> Function(Duration) delay;
 
   static void _debugTrace(String stage, [String detail = '']) =>
-      debugPrint('SonyDiscovery stage=$stage${detail.isEmpty ? '' : ' $detail'}');
+      debugPrint('CameraDiscovery stage=$stage${detail.isEmpty ? '' : ' $detail'}');
 
   Future<SsdpResult> find({required List<String> localAddresses,
     String? unicastHost, String? expectedUdn,

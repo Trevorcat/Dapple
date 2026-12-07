@@ -2,15 +2,10 @@ import 'dart:async';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
-import 'package:dapple/camera/link/viewfinder_link.dart';
-import 'package:dapple/camera/net/cancellation.dart';
-import 'package:dapple/camera/sony/ptp/sony_control.dart';
-import 'package:dapple/camera/sony/ptp/sony_frame_metadata.dart';
-import 'package:dapple/camera/sony/ptp/sony_liveview.dart';
-import 'package:dapple/camera/sony/ptp/sony_properties.dart';
-import 'package:dapple/camera/viewfinder/shutter_sequence.dart';
-import 'package:dapple/camera/viewfinder/touch_map.dart';
-import 'package:dapple/camera/viewfinder/viewfinder_controller.dart';
+import 'package:dapple/camera/vendors/sony/ptp/sony_control.dart';
+import 'package:dapple/camera/vendors/sony/ptp/sony_frame_metadata.dart';
+import 'package:dapple/camera/vendors/sony/ptp/sony_liveview.dart';
+import 'package:dapple/camera/vendors/sony/ptp/sony_properties.dart';
 
 import 'sony_dataset.dart';
 
@@ -98,61 +93,5 @@ class FakeView extends SonyLiveView {
   Future<void> dispose() async {
     disposed++;
     await source.close();
-  }
-}
-
-/// Wires a controller to [FakeView]s; each (re)connect gets the next view.
-class Rig {
-  Rig({
-    this.reconnectDelays = const [Duration(milliseconds: 5), Duration(milliseconds: 5)],
-    this.timings = const ShutterTimings(
-      s2Hold: Duration(milliseconds: 2),
-      focusWait: Duration(milliseconds: 30),
-      focusPoll: Duration(milliseconds: 5),
-    ),
-  });
-  final List<Duration> reconnectDelays;
-  final ShutterTimings timings;
-  final views = <FakeView>[];
-  int networkOpens = 0, networkCloses = 0;
-  Object? networkError;
-  final lost = StreamController<void>.broadcast();
-  late final FakeView first = FakeView();
-
-  FakeView get view => views.last;
-
-  late final ViewfinderController controller = ViewfinderController(
-    ViewfinderDeps(
-      openNetwork: (direct, cancelled) async {
-        networkOpens++;
-        if (networkError != null) throw networkError!;
-        return ViewfinderNetwork(
-          sourceAddress: '192.168.1.2',
-          cameraHost: '192.168.1.3',
-          descriptionUrl: Uri.parse('http://192.168.1.3:64321/dd.xml'),
-          networkLost: lost.stream,
-          release: () async => networkCloses++,
-        );
-      },
-      createView: (_) {
-        final v = views.isEmpty ? first : FakeView();
-        views.add(v);
-        return v;
-      },
-      findDescription: (host, source, Cancellation c) async =>
-          Uri.parse('http://${host ?? '192.168.1.3'}:64321/dd.xml'),
-    ),
-    reconnect: ReconnectPolicy(delays: reconnectDelays),
-    timings: timings,
-    pollEvery: const Duration(seconds: 1),
-    settle: Duration.zero,
-  );
-
-  Future<void> until(bool Function() test, {int ms = 3000}) async {
-    final end = DateTime.now().add(Duration(milliseconds: ms));
-    while (!test() && DateTime.now().isBefore(end)) {
-      await Future<void>.delayed(const Duration(milliseconds: 5));
-    }
-    if (!test()) throw StateError('condition not reached; state ${controller.value.phase}');
   }
 }

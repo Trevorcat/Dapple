@@ -33,7 +33,7 @@ import '../camera/receiver/local_ftp_backend.dart';
 import '../camera/receiver/receiver.dart';
 import '../camera/net/local_network.dart';
 import '../camera/net/network_platform.dart';
-import '../camera/camera_session.dart';
+import '../camera/session/camera_session.dart';
 import '../camera/receiver/camera_ftp_server.dart';
 import '../camera/receiver/ftp_issue.dart';
 import '../services/usb_ingest.dart';

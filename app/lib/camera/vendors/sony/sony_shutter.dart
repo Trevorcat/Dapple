@@ -1,6 +1,7 @@
 import 'dart:async';
 
-import '../sony/ptp/sony_control.dart';
+import '../../core/camera_link.dart' show ShotOutcome;
+import 'ptp/sony_control.dart';
 
 /// Waits used by the shutter; tests shorten them.
 class ShutterTimings {
@@ -17,8 +18,6 @@ class ShutterTimings {
   final Duration focusWait;
   final Duration focusPoll;
 }
-
-enum ShotOutcome { fired, refused, unknown }
 
 /// The shutter button as the camera's own: touch down = S1 (half press, AF);
 /// lift on the button = S2 down, hold, S2 up, then S1 up; lift anywhere else =

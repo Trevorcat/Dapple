@@ -1,30 +1,24 @@
 import 'dart:async';
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart';
-
-import '../link/viewfinder_link.dart';
+import '../core/camera_link.dart';
 import '../net/cancellation.dart';
-import '../sony/ptp/sony_control.dart';
-import '../sony/ptp/sony_frame_metadata.dart';
-import '../sony/ptp/sony_liveview.dart';
-import 'viewfinder_state.dart';
+import '../session/viewfinder_link.dart';
 
-/// One run of the live view: its transport, its network lease, and the queue
-/// that keeps camera commands strictly in order (one PTP operation at a time).
+/// One run of the live view: its camera link, its network lease, and the queue
+/// that keeps camera commands strictly in order.
 class ViewfinderAttempt {
   ViewfinderAttempt(this.cancelled);
 
   /// Completes when the attempt is torn down; in-flight network work stops.
   final Completer<void> cancelled;
   final cancellation = Cancellation();
-  SonyLiveView? view;
+  CameraLink? link;
   ViewfinderNetwork? network;
-  StreamSubscription<SonyLiveViewFrame>? frames;
+  StreamSubscription<LiveFrame>? frames;
   StreamSubscription<void>? networkLost;
-  SonyLiveViewFrame? pending;
-  bool decoding = false, ready = false, closing = false;
-  bool focusHeld = false, lastRejected = false;
+  LiveFrame? pending;
+  bool decoding = false, ready = false, closing = false, focusHeld = false;
   int _queued = 0;
   Future<void> _tail = Future<void>.value();
 
@@ -42,29 +36,18 @@ class ViewfinderAttempt {
     });
   }
 
-  /// Sends one control command; only an explicit refusal counts as
-  /// "rejected" (anything else leaves the physical outcome unknown).
-  Future<bool> send(SonyControlCommand command) async {
-    lastRejected = false;
-    try {
-      await view!.control(command);
-      return true;
-    } catch (error) {
-      lastRejected = error is SonyControlRejected;
-      if (kDebugMode) {
-        debugPrint('Viewfinder control ${command.code} failed: ${error.runtimeType}');
-      }
-      return false;
-    }
-  }
-
   /// Releases a held half-press; queued even while the press is in flight.
   void releaseFocus() {
     if (!focusHeld) return;
     focusHeld = false;
-    unawaited(enqueue(() async {
-      await send(SonyControlCommand.releaseS1());
-    }));
+    final l = link;
+    if (l != null) {
+      unawaited(enqueue(() async {
+        try {
+          await l.release(fire: false);
+        } catch (_) {}
+      }));
+    }
   }
 
   Future<void>? _closing;
@@ -73,14 +56,14 @@ class ViewfinderAttempt {
     closing = true;
     cancellation.cancel();
     ready = false;
-    if (view != null) releaseFocus();
+    releaseFocus();
     pending = null;
     final cancelFrames = frames?.cancel();
     final cancelLost = networkLost?.cancel();
     await _tail.catchError((Object _) {});
     if (!cancelled.isCompleted) cancelled.complete();
     try {
-      await view?.dispose();
+      await link?.close();
     } catch (_) {
       /* transport teardown is best effort */
     }
@@ -88,9 +71,7 @@ class ViewfinderAttempt {
     if (cancelLost != null) unawaited(cancelLost.catchError((Object _) {}));
     try {
       await network?.close();
-    } catch (error) {
-      debugPrint('Viewfinder network release failed: ${error.runtimeType}');
-    }
+    } catch (_) {}
   }
 }
 
@@ -101,9 +82,9 @@ class DecodedFrame {
   final List<FocusFrame> focus;
 }
 
-/// Decodes one JPEG off the UI thread (engine codec) and maps its AF frames
-/// to the image. Throws FormatException for an oversized picture.
-Future<DecodedFrame> decodeLiveFrame(SonyLiveViewFrame frame) async {
+/// Decodes one JPEG off the UI thread (engine codec). Throws FormatException
+/// for an oversized picture.
+Future<DecodedFrame> decodeLiveFrame(LiveFrame frame) async {
   ui.ImmutableBuffer? buffer;
   ui.ImageDescriptor? descriptor;
   ui.Codec? codec;
@@ -119,27 +100,10 @@ Future<DecodedFrame> decodeLiveFrame(SonyLiveViewFrame frame) async {
     }
     codec = await descriptor.instantiateCodec();
     final image = (await codec.getNextFrame()).image;
-    return DecodedFrame(image, focusFramesOf(frame.metadata));
+    return DecodedFrame(image, frame.focus);
   } finally {
     codec?.dispose();
     descriptor?.dispose();
     buffer?.dispose();
   }
 }
-
-/// AF frames as normalised rectangles; status 2 = in focus (unverified on
-/// hardware: taken from the camera's frame-state enumeration).
-List<FocusFrame> focusFramesOf(SonyFrameMetadata m) => [
-  for (final f in m.afFrames)
-    FocusFrame(
-      ui.Rect.fromCenter(
-        center: ui.Offset(
-          f.rect.x / f.rect.xDenominator,
-          f.rect.y / f.rect.yDenominator,
-        ),
-        width: f.rect.w / f.rect.xDenominator,
-        height: f.rect.h / f.rect.yDenominator,
-      ),
-      locked: f.status == 2,
-    ),
-];

@@ -1,7 +1,7 @@
 
 import 'package:xml/xml.dart';
 
-import '../net/upnp_xml.dart';
+import '../../net/upnp_xml.dart';
 
 /// Sony's UPnP device description: validates that the device offers the
 /// DigitalImaging service and that its camera URLs stay on the same device.

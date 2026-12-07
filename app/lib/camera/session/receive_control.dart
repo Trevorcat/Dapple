@@ -2,8 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
-import '../camera_failure.dart';
-import '../ftp_provisioning.dart';
+import 'camera_failure.dart';
+import 'ftp_provisioning.dart';
 import '../net/cancellation.dart';
 import 'link_core.dart';
 import 'setup_flow.dart';
@@ -53,11 +53,11 @@ class ReceiveControl {
       }
       await _core.run((scope) async {
         if (_core.leases.inUse) {
-          throw SonyPreparationFailure('请先退出备用相机直连，再连接收图。');
+          throw CameraPreparationFailure('请先退出备用相机直连，再连接收图。');
         }
         _setup.pickSafeSlot();
         if (!_setup.slotExists || _setup.slotNeedsConfirmation) {
-          throw SonyPreparationFailure('请在连接详情中选择并确认用于 Dapple 的相机服务器。');
+          throw CameraPreparationFailure('请在连接详情中选择并确认用于 Dapple 的相机服务器。');
         }
         _core.stage = 'network';
         _core.route = null;
@@ -177,7 +177,7 @@ class ReceiveControl {
       if (route.localAddress == _core.serverHost) return;
       await _setup.writeReceiver(info, route.localAddress, scope, force: true);
     } catch (e) {
-      debugPrint('Sony receive resync failed: ${e.runtimeType}');
+      debugPrint('Camera receive resync failed: ${e.runtimeType}');
       if (!_core.disposed && scope == _core.scope) {
         _core.error = '手机在相机网段中的地址缺失或不唯一，请检查网络后重试。';
         _core.notify();

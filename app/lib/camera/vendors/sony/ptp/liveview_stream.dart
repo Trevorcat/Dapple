@@ -14,7 +14,7 @@ class SonyFrameStream {
   SonyFrameStream({this.timeout = const Duration(seconds: 10)});
   final Duration timeout;
   HttpClient? _client;
-  SonyByteReader? _reader;
+  PtpByteReader? _reader;
   bool _closed = false;
   final _liveFrames = StreamController<SonyLiveViewFrame>.broadcast();
 
@@ -76,7 +76,7 @@ class SonyFrameStream {
       if (response.statusCode != 200) {
         throw HttpException('Live-view HTTP ${response.statusCode}');
       }
-      _reader = SonyByteReader(
+      _reader = PtpByteReader(
         response,
         timeout: timeout,
         maxBytes: 16 * 1024 * 1024,

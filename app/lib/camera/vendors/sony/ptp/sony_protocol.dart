@@ -1,11 +1,14 @@
+import '../../../core/user_failure.dart';
+
 import 'dart:convert';
 import 'dart:typed_data';
 
-class SonyApConfigurationFailure extends StateError {
+class SonyApConfigurationFailure extends StateError implements UserFacingFailure {
   SonyApConfigurationFailure(this.result, this.reason)
     : userMessage = _message(result, reason),
       super(_message(result, reason));
   final int result, reason;
+  @override
   final String userMessage;
   static String _message(int result, int reason) {
     if (result == 3) {

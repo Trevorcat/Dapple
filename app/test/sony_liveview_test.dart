@@ -3,7 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:dapple/camera/sony/ptp/sony_liveview.dart';
+import 'package:dapple/camera/vendors/sony/ptp/sony_liveview.dart';
 
 void main() {
   test('property failures expose only structural offset code type and form diagnostics', () {
@@ -159,7 +159,7 @@ void main() {
   );
   test('closing pending fragmented read cancels immediately', () async {
     final bus = StreamController<List<int>>();
-    final reader = SonyByteReader(bus.stream);
+    final reader = PtpByteReader(bus.stream);
     final pending = reader.read(16);
     final check = expectLater(pending, throwsFormatException);
     bus.add([1, 2]);
@@ -224,14 +224,14 @@ void main() {
       final seen = <int>[];
       int index = 0;
       server.listen((s) {
-        final reader = SonyByteReader(s);
+        final reader = PtpByteReader(s);
         unawaited(() async {
           try {
             final init = await reader.packet();
             if (index++ == 0) {
               expect(init.type, 1);
               s.add(
-                SonyPtpPacket(
+                PtpPacket(
                   2,
                   Uint8List.fromList([
                     1,
@@ -283,10 +283,10 @@ void main() {
                   final start = ByteData(12)
                     ..setUint32(0, tx, Endian.little)
                     ..setUint64(4, payload.length, Endian.little);
-                  s.add(SonyPtpPacket(9, start.buffer.asUint8List()).encode());
+                  s.add(PtpPacket(9, start.buffer.asUint8List()).encode());
                   final end = ByteData(4)..setUint32(0, tx, Endian.little);
                   s.add(
-                    SonyPtpPacket(
+                    PtpPacket(
                       12,
                       Uint8List.fromList([
                         ...end.buffer.asUint8List(),
@@ -298,11 +298,11 @@ void main() {
                 final res = ByteData(6)
                   ..setUint16(0, 0x2001, Endian.little)
                   ..setUint32(2, tx, Endian.little);
-                s.add(SonyPtpPacket(7, res.buffer.asUint8List()).encode());
+                s.add(PtpPacket(7, res.buffer.asUint8List()).encode());
               }
             } else {
               expect(init.type, 3);
-              s.add(SonyPtpPacket(4, Uint8List(0)).encode());
+              s.add(PtpPacket(4, Uint8List(0)).encode());
             }
           } catch (_) {}
         }());

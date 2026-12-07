@@ -1,7 +1,9 @@
 import 'dart:ui';
 
-import 'package:dapple/camera/sony/ptp/sony_control.dart';
-import 'package:dapple/camera/viewfinder/shutter_sequence.dart';
+import 'package:dapple/camera/vendors/sony/ptp/sony_control.dart';
+import 'package:dapple/camera/core/camera_link.dart';
+import 'package:dapple/camera/vendors/sony/sony_link.dart';
+import 'package:dapple/camera/vendors/sony/sony_shutter.dart';
 import 'package:dapple/camera/viewfinder/touch_map.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -116,10 +118,10 @@ void main() {
     });
 
     test('camera touch space is 640 x 480 and clamped', () {
-      expect(cameraTouchOf(const Offset(0, 0)), (0, 0));
-      expect(cameraTouchOf(const Offset(1, 1)), (639, 479));
-      expect(cameraTouchOf(const Offset(0.5, 0.5)), (320, 240));
-      expect(cameraTouchOf(const Offset(-1, 2)), (0, 479));
+      expect(sonyTouchOf(const Offset(0, 0)), (0, 0));
+      expect(sonyTouchOf(const Offset(1, 1)), (639, 479));
+      expect(sonyTouchOf(const Offset(0.5, 0.5)), (320, 240));
+      expect(sonyTouchOf(const Offset(-1, 2)), (0, 479));
       // The command accepts exactly that range.
       expect(SonyControlCommand.remoteTouch(639, 479).data.length, 4);
     });

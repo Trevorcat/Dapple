@@ -4,25 +4,25 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 
 import 'camera_state.dart';
-import 'link/link_core.dart';
-import 'link/receive_control.dart';
-import 'link/setup_flow.dart';
-import 'link/viewfinder_link.dart';
-import 'net/camera_route.dart';
-import 'net/network_platform.dart';
-import 'net/ssdp.dart';
-import 'net/wifi_lease.dart';
-import 'receiver/receiver.dart';
-import 'sony/ble/sony_ble.dart';
-import 'sony/ptp/sony_liveview.dart';
-import 'sony/ptp/sony_ssh.dart';
-import 'sony/secret_store.dart';
-import 'sony/sony_profile.dart';
-import 'viewfinder/viewfinder_controller.dart';
+import 'link_core.dart';
+import 'receive_control.dart';
+import 'setup_flow.dart';
+import 'viewfinder_link.dart';
+import '../net/camera_route.dart';
+import '../net/network_platform.dart';
+import '../net/ssdp.dart';
+import '../net/wifi_lease.dart';
+import '../receiver/receiver.dart';
+import '../core/camera_driver.dart';
+import '../core/camera_registry.dart';
+import '../vendors/vendors.dart';
+import '../core/secret_store.dart';
+import 'paired_cameras.dart';
+import '../viewfinder/viewfinder_controller.dart';
 
-export 'camera_failure.dart' show SonyPreparationFailure;
+export 'camera_failure.dart' show CameraPreparationFailure;
 export 'camera_state.dart';
-export 'receiver/receiver.dart' show ReceiverInfo;
+export '../receiver/receiver.dart' show ReceiverInfo;
 
 /// The camera link as one object. It composes the collaborators that own the
 /// parts of the link: [SetupFlow] (pairing and provisioning), [ReceiveControl]
@@ -30,17 +30,17 @@ export 'receiver/receiver.dart' show ReceiverInfo;
 /// the shared [LinkCore]. Screens read [state] and call the commands here.
 class CameraSession extends ChangeNotifier {
   CameraSession({
-    required SonyBle camera,
+    required CameraRegistry registry,
     required WifiLeases leases,
     required RouteResolver resolver,
     required PhotoReceiver receiver,
-    required SonyProfileStore profiles,
+    required PairedCameraStore profiles,
     String? manualHost,
     bool Function()? receiverEnabled,
     bool? automaticHotspot,
   }) {
     _core = LinkCore(
-      camera: camera,
+      registry: registry,
       leases: leases,
       resolver: resolver,
       receiver: receiver,
@@ -55,13 +55,16 @@ class CameraSession extends ChangeNotifier {
     );
     _receive = ReceiveControl(_core, _setup, enabledOverride: receiverEnabled);
     _link = ViewfinderLink(_core, _setup, _receive, load: _load);
-    _cameraSub = camera.changes.listen((_) {
-      if (!camera.paired) {
-        _setup.clearApproval();
-        _core.route = null;
-      }
-      _changed();
-    });
+    _cameraSubs = [
+      for (final d in registry.drivers)
+        d.changes.listen((_) {
+          if (!d.paired) {
+            _setup.clearApproval();
+            _core.route = null;
+          }
+          _changed();
+        }),
+    ];
     receiver.addListener(_core.onReceiver);
     _addressSub = resolver.network.changes.listen(
       (_) => unawaited(_receive.resyncAddress(viewing: _link.active)),
@@ -78,21 +81,22 @@ class CameraSession extends ChangeNotifier {
     bool Function()? receiverEnabled,
     NetworkPlatform platform = const ChannelNetworkPlatform(),
   }) {
-    final profiles = SonyProfileStore(const ChannelSecretStore());
+    final profiles = PairedCameraStore(const ChannelSecretStore(), legacy: legacyProfiles);
+    final registry = defaultCameraRegistry();
     final ports = _SessionPorts(profiles);
     final resolver = RouteResolver(
       network: receiver.network,
       discovery: SsdpDiscovery(
         network: receiver.network,
-        validate: SonyDescription.check,
+        validate: registry.checkDescription,
         trace: (stage, [detail = '']) =>
-            debugPrint('SonyDiscovery stage=$stage${detail.isEmpty ? '' : ' $detail'}'),
+            debugPrint('CameraDiscovery stage=$stage${detail.isEmpty ? '' : ' $detail'}'),
       ),
       ports: ports,
-      validate: SonyDescription.check,
+      validate: registry.checkDescription,
     );
     return ports.session = CameraSession(
-      camera: SonyBle(const ChannelSonyGatt()),
+      registry: registry,
       leases: WifiLeases(platform),
       resolver: resolver,
       receiver: receiver,
@@ -105,7 +109,7 @@ class CameraSession extends ChangeNotifier {
   late final SetupFlow _setup;
   late final ReceiveControl _receive;
   late final ViewfinderLink _link;
-  late final StreamSubscription<SonyPhase> _cameraSub;
+  late final List<StreamSubscription<void>> _cameraSubs;
   late final StreamSubscription<void> _addressSub, _lostSub, _leaseSub;
   Future<void>? _loading;
   bool _directViewfinder = false, _disposed = false;
@@ -128,7 +132,7 @@ class CameraSession extends ChangeNotifier {
       );
     }
     if (_core.busy || _receive.workflow != null) {
-      return _core.camera.phase == SonyPhase.pairing
+      return _core.driver.phase == DriverPhase.pairing
           ? CameraPairing(details)
           : CameraConnecting(details, _core.stage);
     }
@@ -146,7 +150,10 @@ class CameraSession extends ChangeNotifier {
 
   CameraDetails _details() => CameraDetails(
     cameraName: _core.device?.name,
-    devices: [for (final d in _setup.devices) CameraDevice(d.id, d.name)],
+    brand: _core.driver.displayName,
+    capabilities: _core.driver.capabilities,
+    setupSteps: _core.driver.setupSteps,
+    devices: List.unmodifiable(_setup.devices),
     slots: _setup.slotList,
     slot: _setup.slot,
     slotNeedsConfirmation: _setup.slotNeedsConfirmation,
@@ -165,6 +172,9 @@ class CameraSession extends ChangeNotifier {
   bool get cameraWifiInUse => _core.leases.inUse;
   bool get directViewfinder => _directViewfinder;
 
+  /// A camera was chosen before (paired or not).
+  bool get hasSelectedCamera => _core.device != null;
+
   void _changed() {
     if (!_disposed) notifyListeners();
   }
@@ -172,7 +182,7 @@ class CameraSession extends ChangeNotifier {
   // ------------------------------------------------------------- commands
   Future<void> scan() => _setup.scan();
   Future<void> connect(CameraDevice device, {bool restore = false}) =>
-      _setup.connect(SonyDevice(device.id, device.name), restore: restore);
+      _setup.connect(device, restore: restore);
   Future<void> connectAndReceive() => _receive.connectAndReceive();
   Future<void> setAutomaticReceive(bool on) => _receive.setAutomatic(on);
   Future<void> configure({bool force = false}) => _setup.configure(force: force);
@@ -193,15 +203,8 @@ class CameraSession extends ChangeNotifier {
     ViewfinderDeps(
       openNetwork: (direct, cancelled) =>
           _link.open(direct: direct, cancelled: cancelled),
-      createView: (cancelled) => SonyLiveView(
-        timeout: const Duration(seconds: 30),
-        secureTransport: (host) => openSonySecureRoute(
-          host,
-          _core.camera.platform,
-          cancelled: cancelled,
-        ),
-      ),
-      findDescription: (host, source, cancellation) =>
+      openLink: (endpoint) => _core.driver.openLink(endpoint),
+      locate: (host, source, cancellation) =>
           _core.resolver.discovery.locate(
             cameraHost: host == null || host.isEmpty ? null : host,
             sourceAddress: source,
@@ -248,7 +251,7 @@ class CameraSession extends ChangeNotifier {
   }
 
   Future<void> _save() => _core.profiles.save(
-    SonyProfile(
+    CameraProfile(
       device: _core.device,
       slot: _setup.slot,
       ssid: _setup.ssid,
@@ -282,7 +285,7 @@ class CameraSession extends ChangeNotifier {
     _core.cancelRoute();
     _core.newScope();
     _setup.clearApproval();
-    await _core.camera.disconnect();
+    await _core.driver.disconnect();
     _changed();
   }
 
@@ -294,7 +297,7 @@ class CameraSession extends ChangeNotifier {
     _core.newScope();
     _setup.clearApproval();
     try {
-      await _core.camera.disconnect();
+      await _core.driver.disconnect();
     } finally {
       try {
         await _core.receiver.setEnabled(false);
@@ -315,12 +318,14 @@ class CameraSession extends ChangeNotifier {
     _core.cancelRoute();
     _core.scope.cancel();
     _core.receiver.removeListener(_core.onReceiver);
-    unawaited(_cameraSub.cancel());
+    for (final s in _cameraSubs) {
+      unawaited(s.cancel());
+    }
     unawaited(_addressSub.cancel());
     unawaited(_lostSub.cancel());
     unawaited(_leaseSub.cancel());
     unawaited(_link.releaseAll().catchError((Object _) {}));
-    unawaited(_core.camera.dispose().catchError((Object _) {}));
+    unawaited(_core.registry.dispose().catchError((Object _) {}));
     unawaited(_core.leases.releaseHotspot().catchError((Object _) {}));
     super.dispose();
   }
@@ -329,7 +334,7 @@ class CameraSession extends ChangeNotifier {
 /// Route persistence backed by the session's own profile.
 class _SessionPorts implements RoutePorts {
   _SessionPorts(this.profiles);
-  final SonyProfileStore profiles;
+  final PairedCameraStore profiles;
   late final CameraSession session;
   @override
   Future<String?> savedCameraHost() => profiles.savedCameraHost();
@@ -337,5 +342,5 @@ class _SessionPorts implements RoutePorts {
   Future<void> remember(CameraRoute route) => session.rememberRoute(route);
   @override
   void trace(String stage, [String detail = '']) =>
-      debugPrint('Sony network $stage${detail.isEmpty ? '' : ' $detail'}');
+      debugPrint('Camera network $stage${detail.isEmpty ? '' : ' $detail'}');
 }

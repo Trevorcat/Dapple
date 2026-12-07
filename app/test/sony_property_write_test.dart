@@ -1,9 +1,8 @@
-import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:dapple/camera/sony/ptp/sony_control.dart';
-import 'package:dapple/camera/sony/ptp/sony_liveview.dart';
+import 'package:dapple/camera/vendors/sony/ptp/sony_control.dart';
+import 'package:dapple/camera/vendors/sony/ptp/sony_liveview.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -63,10 +62,10 @@ void main() {
         final requests = <Uint8List>[];
         final dataStart = <Uint8List>[], dataEnd = <Uint8List>[];
         void send(Socket s, int type, List<int> bytes) =>
-            s.add(SonyPtpPacket(type, Uint8List.fromList(bytes)).encode());
+            s.add(PtpPacket(type, Uint8List.fromList(bytes)).encode());
         final sub = server.listen((socket) async {
           sockets.add(socket);
-          final reader = SonyByteReader(socket);
+          final reader = PtpByteReader(socket);
           try {
             final init = await reader.packet();
             if (init.type == 3) {

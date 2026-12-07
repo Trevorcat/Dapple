@@ -19,8 +19,8 @@ abstract class SonyGatt {
 
 class ChannelSonyGatt implements SonyGatt {
   const ChannelSonyGatt();
-  static const _channel = MethodChannel('dapple/sony');
-  static const _events = EventChannel('dapple/sony_events');
+  static const _channel = MethodChannel('dapple/ble');
+  static const _events = EventChannel('dapple/ble_events');
   static final Stream<Map<dynamic, dynamic>> _eventStream = _events
       .receiveBroadcastStream()
       .map((e) => e as Map<dynamic, dynamic>);
@@ -28,7 +28,7 @@ class ChannelSonyGatt implements SonyGatt {
   Stream<Map<dynamic, dynamic>> get events => _eventStream;
   @override
   Future<List<SonyDevice>> scan() async => [
-    for (final e in await _channel.invokeListMethod<dynamic>('scan') ?? [])
+    for (final e in await _channel.invokeListMethod<dynamic>('scan', sonyScanFilter) ?? [])
       SonyDevice(e['id'] as String, e['name'] as String? ?? 'Sony'),
   ];
   @override
@@ -71,3 +71,14 @@ class ChannelSonyGatt implements SonyGatt {
   }
 
 }
+
+/// What the generic Bluetooth plugin looks for when scanning for a Sony: its
+/// two GATT service UUIDs or a model name. (Native code knows no brand.)
+const sonyScanFilter = <String, dynamic>{
+  'services': [
+    '8000cc00-cc00-ffff-ffff-ffffffffffff',
+    '8000ee00-ee00-ffff-ffff-ffffffffffff',
+  ],
+  'names': ['ILCE', 'Sony'],
+  'fallbackName': 'Sony',
+};

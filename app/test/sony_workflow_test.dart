@@ -1,7 +1,7 @@
 import 'support/session_probe.dart';
 import 'dart:async';
 
-import 'package:dapple/camera/sony/sony_description.dart';
+import 'package:dapple/camera/vendors/sony/sony_description.dart';
 import 'package:dapple/camera/net/local_network.dart';
 import 'package:dapple/camera/net/cancellation.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,8 +9,8 @@ import 'support/camera_fakes.dart';import 'package:dapple/camera/receiver/ftp_b
 import 'package:dapple/camera/net/camera_route.dart';
 import 'package:dapple/camera/net/ssdp.dart';
 
-import 'package:dapple/camera/camera_session.dart';
-import 'package:dapple/camera/sony/ble/sony_ble.dart';
+import 'package:dapple/camera/session/camera_session.dart';
+import 'package:dapple/camera/vendors/sony/ble/sony_ble.dart';
 
 import 'sony_connection_state_test.dart' show MemorySonyPlatform, PairedCamera;
 

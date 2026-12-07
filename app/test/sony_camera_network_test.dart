@@ -1,9 +1,9 @@
 import 'support/session_probe.dart';
 import 'dart:async';
 
-import 'package:dapple/camera/camera_session.dart';
+import 'package:dapple/camera/session/camera_session.dart';
 import 'package:dapple/state/app_state.dart';
-import 'package:dapple/camera/sony/ble/sony_ble.dart';
+import 'package:dapple/camera/vendors/sony/ble/sony_ble.dart';
 import 'package:dapple/camera/net/network_platform.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'support/camera_fakes.dart';

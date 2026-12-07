@@ -1,8 +1,11 @@
 import 'package:dapple/camera/net/cancellation.dart';
-import 'package:dapple/camera/sony/sony_description.dart';
+import 'package:dapple/camera/vendors/sony/sony_description.dart';
 import 'dart:async';
 
-import 'package:dapple/camera/camera_session.dart';
+import 'package:dapple/camera/core/camera_registry.dart';
+import 'package:dapple/camera/vendors/vendors.dart' show legacyProfiles;
+import 'package:dapple/camera/vendors/sony/sony_driver.dart';
+import 'package:dapple/camera/session/camera_session.dart';
 import 'package:dapple/camera/net/camera_route.dart';
 import 'package:dapple/camera/net/local_network.dart';
 import 'package:dapple/camera/net/network_platform.dart';
@@ -10,9 +13,9 @@ import 'package:dapple/camera/net/ssdp.dart';
 import 'package:dapple/camera/net/wifi_lease.dart';
 import 'package:dapple/camera/receiver/ftp_backend.dart';
 import 'package:dapple/camera/receiver/receiver.dart';
-import 'package:dapple/camera/sony/ble/sony_ble.dart';
-import 'package:dapple/camera/sony/secret_store.dart';
-import 'package:dapple/camera/sony/sony_profile.dart';
+import 'package:dapple/camera/vendors/sony/ble/sony_ble.dart';
+import 'package:dapple/camera/core/secret_store.dart';
+import 'package:dapple/camera/session/paired_cameras.dart';
 import 'package:dapple/services/ingest.dart';
 
 /// A route as older tests injected it: the camera's address and ours.
@@ -104,7 +107,7 @@ class MemorySecrets implements SecretStore {
 /// The collaborators of a session, for test doubles that subclass it.
 class SessionParts {
   SessionParts({
-    required this.camera,
+    required this.registry,
     required this.leases,
     required this.resolver,
     required this.receiver,
@@ -113,11 +116,11 @@ class SessionParts {
     this.receiverEnabled,
     this.automaticHotspot,
   });
-  final SonyBle camera;
+  final CameraRegistry registry;
   final WifiLeases leases;
   final RouteResolver resolver;
   final PhotoReceiver receiver;
-  final SonyProfileStore profiles;
+  final PairedCameraStore profiles;
   final String? manualHost;
   final bool Function()? receiverEnabled;
   final bool? automaticHotspot;
@@ -126,6 +129,7 @@ class SessionParts {
 SessionParts sessionParts({
   required Object platform,
   SonyBle? controller,
+  CameraRegistry? registry,
   RouteResolver? networkService,
   Future<FixedRoute> Function()? resolveCameraNetwork,
   Future<ReceiverInfo> Function()? startReceiver,
@@ -157,7 +161,7 @@ SessionParts sessionParts({
     );
   }
   receiverEvents?.listen(photoReceiver.applyEvent);
-  final profiles = SonyProfileStore(secrets);
+  final profiles = PairedCameraStore(secrets, legacy: legacyProfiles);
   final resolver =
       networkService ??
       (resolveCameraNetwork != null
@@ -173,7 +177,7 @@ SessionParts sessionParts({
               ports: MemoryRoutePorts(loadSavedHost: profiles.savedCameraHost),
             ));
   return SessionParts(
-    camera: controller ?? SonyBle(platform as SonyGatt),
+    registry: registry ?? CameraRegistry([SonyDriver(platform as SonyGatt, ble: controller)]),
     leases: WifiLeases(net),
     resolver: resolver,
     receiver: photoReceiver,
@@ -187,6 +191,7 @@ SessionParts sessionParts({
 CameraSession buildSession({
   required Object platform,
   SonyBle? controller,
+  CameraRegistry? registry,
   RouteResolver? networkService,
   Future<FixedRoute> Function()? resolveCameraNetwork,
   Future<ReceiverInfo> Function()? startReceiver,
@@ -202,6 +207,7 @@ CameraSession buildSession({
   final p = sessionParts(
     platform: platform,
     controller: controller,
+    registry: registry,
     networkService: networkService,
     resolveCameraNetwork: resolveCameraNetwork,
     startReceiver: startReceiver,
@@ -215,7 +221,7 @@ CameraSession buildSession({
     receiver: receiver,
   );
   return CameraSession(
-    camera: p.camera,
+    registry: p.registry,
     leases: p.leases,
     resolver: p.resolver,
     receiver: p.receiver,
@@ -266,4 +272,15 @@ abstract class TestPlatform extends ChannelSonyGatt
   }) => Future.error(UnimplementedError());
   @override
   Future<void> releaseCameraWifi({String? leaseId}) async {}
+}
+
+/// An in-memory keystore keyed like the real one.
+class KeyedSecrets implements SecretStore {
+  final values = <String, String>{};
+  @override
+  Future<String?> readSecret(String key) async => values[key];
+  @override
+  Future<void> writeSecret(String key, String value) async => values[key] = value;
+  @override
+  Future<void> deleteSecret(String key) async => values.remove(key);
 }

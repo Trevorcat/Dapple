@@ -26,7 +26,7 @@ class SonyPtpSession {
   final Duration timeout;
   final Uint8List? _initiatorGuid;
   Socket? _command, _event;
-  SonyByteReader? _reader, _eventReader;
+  PtpByteReader? _reader, _eventReader;
   int _tx = 0;
   bool _closing = false;
   bool _operationActive = false;
@@ -55,7 +55,7 @@ class SonyPtpSession {
         throw StateError('Live view cancelled');
       }
       _command = command;
-      _reader = SonyByteReader(_command!, timeout: timeout);
+      _reader = PtpByteReader(_command!, timeout: timeout);
       final random = Random.secure();
       final name = [
         for (final c in 'Dapple'.codeUnits) ...[c, 0],
@@ -63,7 +63,7 @@ class SonyPtpSession {
         0,
       ];
       _command!.add(
-        SonyPtpPacket(
+        PtpPacket(
           1,
           Uint8List.fromList([
             ...(_initiatorGuid ??
@@ -99,8 +99,8 @@ class SonyPtpSession {
         throw StateError('Live view cancelled');
       }
       _event = event;
-      _eventReader = SonyByteReader(_event!, timeout: timeout);
-      _event!.add(SonyPtpPacket(3, Uint8List.fromList(connection)).encode());
+      _eventReader = PtpByteReader(_event!, timeout: timeout);
+      _event!.add(PtpPacket(3, Uint8List.fromList(connection)).encode());
       if ((await _eventReader!.packet()).type != 4) {
         throw const FormatException('PTP event initialization rejected');
       }
@@ -194,7 +194,7 @@ class SonyPtpSession {
     for (var i = 0; i < parameters.length; i++) {
       b.setUint32(10 + i * 4, parameters[i], Endian.little);
     }
-    _command!.add(SonyPtpPacket(6, b.buffer.asUint8List()).encode());
+    _command!.add(PtpPacket(6, b.buffer.asUint8List()).encode());
     final output = BytesBuilder(copy: false);
     int? expected;
     final deadline = DateTime.now().add(timeout);
@@ -252,18 +252,18 @@ class SonyPtpSession {
   Future<void> _events() async {
     try {
       while (!_closing) {
-        SonyPtpPacket p;
+        PtpPacket p;
         try {
           p = await _eventReader!.packet();
         } on TimeoutException {
-          _event!.add(SonyPtpPacket(13, Uint8List(0)).encode());
+          _event!.add(PtpPacket(13, Uint8List(0)).encode());
           p = await _eventReader!.packet();
           if (p.type != 14) {
             throw const FormatException('Camera keepalive failed');
           }
         }
         if (p.type == 13) {
-          _event!.add(SonyPtpPacket(14, Uint8List(0)).encode());
+          _event!.add(PtpPacket(14, Uint8List(0)).encode());
         } else if (p.type == 8) {
           if (p.payload.length < 6 || (p.payload.length - 6) % 4 != 0) {
             throw const FormatException('Malformed PTP event');

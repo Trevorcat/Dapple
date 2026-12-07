@@ -2,7 +2,7 @@ import 'dart:typed_data';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:dapple/camera/sony/ptp/sony_protocol.dart';
+import 'package:dapple/camera/vendors/sony/ptp/sony_protocol.dart';
 
 void main() {
   test(

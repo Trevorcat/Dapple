@@ -2,8 +2,8 @@ import 'support/session_probe.dart';
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:dapple/camera/camera_session.dart';import 'package:dapple/camera/receiver/ftp_backend.dart';
-import 'package:dapple/camera/sony/ble/sony_ble.dart';
+import 'package:dapple/camera/session/camera_session.dart';import 'package:dapple/camera/receiver/ftp_backend.dart';
+import 'package:dapple/camera/vendors/sony/ble/sony_ble.dart';
 import 'package:dapple/camera/net/network_platform.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'support/camera_fakes.dart';
@@ -214,12 +214,6 @@ void main() {
       await platform.source.close();
     },
   );
-
-  test('selects an existing Dapple slot before an empty slot and never an unrelated slot', () {
-    expect(FtpSlots.safe(['Studio', '', 'Dapple']), 3);
-    expect(FtpSlots.safe(['Studio', '\u0000', 'Other']), isNull);
-    expect(FtpSlots.safe(['Studio', 'Other']), isNull);
-  });
 
   test(
     'occupied or sentinel slots cannot be configured without confirmation',

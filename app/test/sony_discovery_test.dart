@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:dapple/camera/net/ssdp.dart';
-import 'package:dapple/camera/sony/sony_description.dart';
+import 'package:dapple/camera/vendors/sony/sony_description.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 String cameraXml([String udn = 'uuid:paired']) =>

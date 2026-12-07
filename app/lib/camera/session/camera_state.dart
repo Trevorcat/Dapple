@@ -1,31 +1,20 @@
-import 'net/camera_route.dart';
+import '../core/camera_driver.dart';
+import '../core/capabilities.dart';
+import '../net/camera_route.dart';
+
+export '../core/camera_driver.dart' show CameraDevice, CameraSlot, SetupStep;
+export '../core/capabilities.dart';
 
 /// What the user can do about a failure.
 enum CameraAction { retry, pairAgain, none }
-
-/// A camera found by the Bluetooth scan.
-class CameraDevice {
-  const CameraDevice(this.id, this.name);
-  final String id, name;
-}
-
-/// One server entry stored in the camera.
-class CameraSlot {
-  const CameraSlot(this.number, this.label);
-
-  /// 1-based, as the camera numbers them.
-  final int number;
-
-  /// The name stored in the camera; empty for a free entry.
-  final String label;
-  bool get isFree => label.isEmpty;
-  bool get isDapple => label.toLowerCase() == 'dapple';
-}
 
 /// What the setup and connection details show; read-only, copied per snapshot.
 class CameraDetails {
   const CameraDetails({
     this.cameraName,
+    this.brand = '',
+    this.capabilities = const CameraCapabilities(),
+    this.setupSteps = const [],
     this.devices = const [],
     this.slots = const [],
     this.slot,
@@ -42,6 +31,11 @@ class CameraDetails {
   });
   static const empty = CameraDetails();
   final String? cameraName;
+
+  /// The driver's display name (copy uses it, never a hard-coded brand).
+  final String brand;
+  final CameraCapabilities capabilities;
+  final List<SetupStep> setupSteps;
   final List<CameraDevice> devices;
   final List<CameraSlot> slots;
   final int? slot;
@@ -109,21 +103,4 @@ final class CameraFailed extends CameraState {
   });
   final String stage, message;
   final CameraAction action;
-}
-
-/// The camera server slot Dapple writes into. A NUL-only entry is the camera's
-/// list terminator, not an empty FTP slot.
-abstract final class FtpSlots {
-  static String label(String name) => name.trim();
-  static bool isReal(String name) => !name.contains('\u0000');
-
-  /// The slot already named "dapple", else the first empty one.
-  static int? safe(List<String> slots) {
-    final own = slots.indexWhere(
-      (s) => isReal(s) && label(s).toLowerCase() == 'dapple',
-    );
-    if (own >= 0) return own + 1;
-    final empty = slots.indexWhere((s) => isReal(s) && label(s).isEmpty);
-    return empty < 0 ? null : empty + 1;
-  }
 }

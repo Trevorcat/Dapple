@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import '../camera_failure.dart';
+import 'camera_failure.dart';
 import 'link_core.dart';
 import 'receive_control.dart';
 import 'setup_flow.dart';
@@ -69,23 +69,23 @@ class ViewfinderLink {
     void check() {
       _core.check(scope);
       if (wasCancelled || !identical(owner, _latest)) {
-        throw SonyPreparationFailure('取景连接已取消。');
+        throw CameraPreparationFailure('取景连接已取消。');
       }
     }
 
     Future<T> wait<T>(Future<T> work) => Future.any<T>([
       work,
-      cancelled.then<T>((_) => throw SonyPreparationFailure('取景连接已取消。')),
+      cancelled.then<T>((_) => throw CameraPreparationFailure('取景连接已取消。')),
     ]);
 
     Future<void> ensurePaired() async {
       if (_setup.paired) return;
       final device = _core.device;
-      if (device == null) throw SonyPreparationFailure('请先选择并配对相机。');
+      if (device == null) throw CameraPreparationFailure('请先选择并配对相机。');
       await wait(_setup.connect(device, restore: true));
       check();
       if (!_setup.paired) {
-        throw _core.lastFailure ?? SonyPreparationFailure('请唤醒相机并开启蓝牙。');
+        throw _core.lastFailure ?? CameraPreparationFailure('请唤醒相机并开启蓝牙。');
       }
     }
 
@@ -128,7 +128,7 @@ class ViewfinderLink {
       await wait(_core.save());
       check();
       _core.notify();
-      final preparation = _core.camera.prepareCameraAccessPoint(cancelled: cancelled);
+      final preparation = _core.driver.cameraAccessPoint(cancelled: cancelled);
       _preparationDone = preparation.then<void>((_) {}, onError: (Object _) {});
       final ap = await wait(preparation);
       check();

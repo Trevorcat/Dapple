@@ -2,11 +2,11 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:dapple/camera/sony/sony_description.dart';
+import 'package:dapple/camera/vendors/sony/sony_description.dart';
 import 'package:dapple/camera/net/local_network.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:dapple/camera/sony/ble/sony_ble.dart';
-import 'package:dapple/camera/sony/ptp/sony_protocol.dart';
+import 'package:dapple/camera/vendors/sony/ble/sony_ble.dart';
+import 'package:dapple/camera/vendors/sony/ptp/sony_protocol.dart';
 import 'package:dapple/camera/net/ssdp.dart';
 
 import 'sony_ble_test.dart' show FakeGatt;

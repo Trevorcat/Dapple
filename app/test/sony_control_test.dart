@@ -1,4 +1,4 @@
-import 'package:dapple/camera/sony/ptp/sony_control.dart';
+import 'package:dapple/camera/vendors/sony/ptp/sony_control.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 // Independently specified protocol fixtures; no camera capture is required.

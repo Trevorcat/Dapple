@@ -6,7 +6,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:dapple/camera/net/ssdp.dart';
 import 'package:flutter/services.dart';
-import 'package:dapple/camera/sony/ptp/sony_liveview.dart';
+import 'package:dapple/camera/vendors/sony/ptp/sony_liveview.dart';
 import 'package:dapple/camera/receiver/local_ftp_backend.dart';
 
 void main() {
@@ -120,7 +120,7 @@ void main() {
     final secrets = <String, String>{};
     var writes = 0;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(const MethodChannel('dapple/sony'), (
+        .setMockMethodCallHandler(const MethodChannel('dapple/ble'), (
           call,
         ) async {
           final args = call.arguments as Map;
@@ -150,7 +150,7 @@ void main() {
     } finally {
       await camera.close();
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(const MethodChannel('dapple/sony'), null);
+          .setMockMethodCallHandler(const MethodChannel('dapple/ble'), null);
     }
   });
   test('live view obtains the advertised URL from Sony property D278 after PTP initialization', () async {
@@ -435,7 +435,7 @@ void main() {
     'reader errors stay terminal even with buffered or subsequent bytes',
     () async {
       final bus = StreamController<List<int>>(sync: true);
-      final reader = SonyByteReader(bus.stream);
+      final reader = PtpByteReader(bus.stream);
       bus.add([1, 2]);
       bus.addError(const FormatException('bad'));
       bus.add([3, 4]);
@@ -718,21 +718,21 @@ class LoopbackCamera {
   }
 
   Future<void> peer(Socket s) async {
-    final reader = SonyByteReader(s);
+    final reader = PtpByteReader(s);
     try {
       final init = await reader.packet();
       if (init.type == 3) {
-        s.add(SonyPtpPacket(4, Uint8List(0)).encode());
+        s.add(PtpPacket(4, Uint8List(0)).encode());
         while (true) {
           final p = await reader.packet();
-          if (p.type == 13) s.add(SonyPtpPacket(14, Uint8List(0)).encode());
+          if (p.type == 13) s.add(PtpPacket(14, Uint8List(0)).encode());
         }
       }
       if (init.type != 1) throw StateError('Unexpected init packet');
       guids.add(init.payload.sublist(0, 16));
       command = s;
       s.add(
-        SonyPtpPacket(
+        PtpPacket(
           2,
           Uint8List.fromList([
             1,
@@ -817,10 +817,10 @@ class LoopbackCamera {
           final start = ByteData(12)
             ..setUint32(0, tx, Endian.little)
             ..setUint64(4, bytes.length, Endian.little);
-          s.add(SonyPtpPacket(9, start.buffer.asUint8List()).encode());
+          s.add(PtpPacket(9, start.buffer.asUint8List()).encode());
           final end = ByteData(4)..setUint32(0, tx, Endian.little);
           s.add(
-            SonyPtpPacket(
+            PtpPacket(
               12,
               Uint8List.fromList([...end.buffer.asUint8List(), ...bytes]),
             ).encode(),
@@ -829,7 +829,7 @@ class LoopbackCamera {
         final result = ByteData(6)
           ..setUint16(0, 0x2001, Endian.little)
           ..setUint32(2, wrongTransaction ? tx + 1 : tx, Endian.little);
-        s.add(SonyPtpPacket(7, result.buffer.asUint8List()).encode());
+        s.add(PtpPacket(7, result.buffer.asUint8List()).encode());
       }
     } catch (_) {
     } finally {

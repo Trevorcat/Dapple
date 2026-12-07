@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 
-import 'package:dapple/camera/sony/ptp/sony_liveview.dart';
+import 'package:dapple/camera/vendors/sony/ptp/sony_liveview.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'support/camera_fakes.dart';
@@ -114,12 +114,12 @@ void main() {
     final listener = server.listen((socket) async {
       connections++;
       peers.add(socket);
-      final reader = SonyByteReader(socket);
+      final reader = PtpByteReader(socket);
       try {
         final init = await reader.packet();
         expect(init.type, 1);
         expect(init.payload.sublist(0, 16), identity);
-        socket.add(SonyPtpPacket(5, Uint8List.fromList([1, 0, 0, 0])).encode());
+        socket.add(PtpPacket(5, Uint8List.fromList([1, 0, 0, 0])).encode());
         await socket.flush();
       } finally {
         await reader.close();
@@ -160,7 +160,7 @@ void main() {
     final peers = <Socket>[];
     final listener = server.listen((socket) async {
       peers.add(socket);
-      final reader = SonyByteReader(socket);
+      final reader = PtpByteReader(socket);
       try {
         await reader.packet();
         waiting.complete();
