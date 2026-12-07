@@ -22,9 +22,6 @@ final class DappleSonyCameraPlugin: NSObject, FlutterStreamHandler, CBCentralMan
     private var timer: DispatchWorkItem?
     private var whenReady: (() -> Void)?
     private var scanStarted = false
-    private lazy var cameraWifi = DappleSonyWifiConnection(addresses: Self.networkAddresses) { [weak self] value in
-        self?.sink?(value)
-    }
 
     init(registrar: FlutterPluginRegistrar) {
         super.init()
@@ -94,14 +91,9 @@ final class DappleSonyCameraPlugin: NSObject, FlutterStreamHandler, CBCentralMan
     func handle(_ call: FlutterMethodCall, _ result: @escaping FlutterResult) {
         let args = call.arguments as? [String: Any] ?? [:]
         switch call.method {
-        case "joinCameraWifi": cameraWifi.join(args, result)
-        case "releaseCameraWifi": cameraWifi.release(args["leaseId"] as? String); result(nil)
-        case "createHotspot": result(error("unsupported", "iOS cannot create Personal Hotspot through a public API. Enable it in Settings or use shared Wi-Fi."))
-        case "releaseHotspot": result(nil)
         // iOS has no explicit bonding API. A protected EE characteristic operation
         // lets CoreBluetooth present the system pairing dialog when necessary.
         case "beginPairing": result(false)
-        case "networkAddresses": result(Self.networkAddresses())
         case "readSecret", "writeSecret", "deleteSecret": secret(call.method, args, result)
         case "disconnect":
             closeConnection(reason: "requested")
@@ -266,33 +258,6 @@ final class DappleSonyCameraPlugin: NSObject, FlutterStreamHandler, CBCentralMan
                 status = SecItemAdd(query.merging(attributes) { _, new in new } as CFDictionary, nil)
             }
             result(status == errSecSuccess ? nil : error("keychain", "Could not save camera credentials"))
-        }
-    }
-
-    private static func networkAddresses() -> [[String: String]] {
-        var head: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&head) == 0 else { return [] }
-        defer { freeifaddrs(head) }
-        var rows: [[String: String]] = []
-        var cursor = head
-        while let item = cursor {
-            defer { cursor = item.pointee.ifa_next }
-            guard let address = item.pointee.ifa_addr, address.pointee.sa_family == UInt8(AF_INET),
-                  (item.pointee.ifa_flags & UInt32(IFF_UP)) != 0,
-                  (item.pointee.ifa_flags & UInt32(IFF_LOOPBACK)) == 0 else { continue }
-            let iface = String(cString: item.pointee.ifa_name)
-            // Cellular and VPN endpoints are not reachable by a nearby camera.
-            guard iface.hasPrefix("en") || iface.hasPrefix("bridge") || iface.hasPrefix("ap") else { continue }
-            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-            guard getnameinfo(address, socklen_t(address.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
-            let ip = String(cString: host)
-            if !ip.hasPrefix("169.254.") { rows.append(["iface": iface, "ip": ip]) }
-        }
-        return rows.sorted { left, right in
-            let l = left["iface"] ?? "", r = right["iface"] ?? ""
-            if l == "en0", r != "en0" { return true }
-            if r == "en0", l != "en0" { return false }
-            return l < r
         }
     }
 }
