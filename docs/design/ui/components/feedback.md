@@ -79,7 +79,16 @@ TXT-02、TXT-03：说发生了什么、影响是什么、下一步；失败 = �
 
 ## 实现契约
 
-**实现说明（Flutter）。** 现有 `ToastLayer`、`DProgress`、`Spinner`（`widgets/controls.dart`）。新写 `PaperSurface`（宣纸底 + 平铺纹理 + 接触影），`ToastLayer` 改用它；暂停计时：用 `Listener` 监测面板区域的指针事件并 `Timer` 续期。纹理用预生成的 PNG 平铺（未验证低分辨率屏效果与内存）。未验证：宣纸在照片上的可读性；`liveRegion` 与暂停计时的组合。页面尚未接入。
+**实现说明（Flutter，2026-12-08 已接入提示条与进度）。** 在 `app/lib/widgets/toast_layer.dart`（`controls.dart` 重新导出，`ToastLayer` 的构造不变）与 `widgets/material/paper.dart`。
+
+- **宣纸提示条**：`PaperSurface`（圆角 8，宣纸底色 + 预先生成的纤维纹理平铺 + 接触影，无描边无亮边），最小高 40，内边距 `16 0 6 0`，字 13 / 18（`T.small`）。**“撤销”是文字链接（文字级强调色，高 44、宽 ≥ 48），不是陶瓷或琉璃的小块**：任务说明里曾写“撤销坐在陶瓷 / 琉璃芯片上”，而本页与 [material.md](../material.md) 规定“宣纸里没有按钮”，以文档为准（已向协调者标出）。按下时文字变淡（不压、不下沉）。
+- **时长**：带动作的 8 s，普通的 2.4 s（`Toast.duration`；代码原来是 4000 ms，注释写的是 8 s，已改对，见 [recovery-feedback.md](../../ux/recovery-feedback.md) C1）。
+- **暂停计时**：计时器是每 100 ms 一跳的 `Timer.periodic`，不暂停时累加。暂停条件（任一为真）：① `AppState.toastHolds > 0`——`ToastPauseRegion`（本文件）包住动作来源的区域，区域里有手指按下就加一，抬起减一；目前接在**编辑页的照片区**（`ZoomView`）；其他页面的动作来源区域随各页面改版时包上；② 手指按在提示条上；③ 读屏焦点落在提示条或它的“撤销”节点上（`onDidGainAccessibilityFocus` / `onDidLoseAccessibilityFocus`）。**恢复后至少再留 2 s**（`kToastMinAfterPause`；理由：用户抬手后要有时间点到“撤销”，而暂停前可能已经只剩零点几秒；2 s 是我定的值，不是文档里的数）。
+- **读屏**：外层是 `liveRegion` 的 `container`（读出文字）；“撤销”是自己的语义节点（`container`、`button`、`onTap`），可单独聚焦与激活，`excludeSemantics` 去掉内部重复。**没有在 TalkBack 上试过。**
+- **淡入淡出** 200 ms（`FadeTransition`；到期后留一个 ghost 淡出，ghost 不接收指针也不进语义树）；减少动态效果时直接显隐。
+- **提示消失后顶栏撤销仍可撤回同一步**：编辑类的提示（粘贴、同步、还原）本来就是 `applyEdit` + `undo(id)`，历史在 `AppState` 里，不依赖提示条；`design_motion_test.dart` 有一条测试：粘贴 → 提示超时 → `undo` 复原。设置类（默认成像、默认风格）是“再改一次”；删除是“最近删除”页（不在本步骤）。
+- **进度**（`DProgress`）：凹槽（薄）+ primary 琉璃填充（`thin`），高 4 / 6，圆角 = 高 / 2（用普通圆角，太矮不值得超椭圆）。`Spinner` 不变。
+- 未验证：宣纸在复杂照片上的可读性（截图 `toast_over_photo_*.png` 在样例照片上看过，一张不代表全部）；`liveRegion` 与暂停计时的组合；读屏聚焦的实际触发。
 
 ## 示例与反例
 

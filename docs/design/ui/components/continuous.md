@@ -78,7 +78,12 @@ updated: 2026-12-07
 
 ## 实现契约
 
-**实现说明（Flutter）。** 现有 `DSlider`、`StrengthStrip`、`PadFace`（`screens/editor/pad_widgets.dart`）、`ValueStrip`（`screens/camera/viewfinder_controls.dart`）。新材质下改：轨道换 `CeramicWell`，生效段换 `GlazeFill`（tertiary），旋钮换 `CeramicKnob`（渐变 + `Ceramic.knobShadowLight / Dark`，`BoxShadow` 画外影即可，不需要内阴影）。手柄放大用 150 ms `Curves.easeOutCubic`（无过冲）；切换分类的 460 ms 用 `MatMotion.brush`。未验证：旋钮落影在盘面上的辨认度（网页上通过，Flutter 的阴影渲染不同）；落影在 60 fps 拖动中的开销。
+**实现说明（Flutter，2026-12-08 已接入滑杆）。** `DSlider` 现在在 `app/lib/widgets/d_slider.dart`（`controls.dart` 重新导出，页面的 import 不变）。
+
+- 轨道 = 薄凹槽（8 dp 高，`CeramicLook.wellThin`，4 dp 太矮装不下文档的 `inset 0 2 4`，只留一条细内影）；生效段 = `GlazeFill`（tertiary，`thin`）；渐变数据轨（色温、色调等）画在凹槽里（同样的内影压在渐变上），不画生效段；旋钮 = `CeramicKnob`（22 dp，`Ceramic.knobShadowLight / Dark` 的外影，不描边，按下时下沉 1 dp 并收紧落影）。行高 32、标签行 28 不变，页面版式不动。
+- 手指在上：旋钮 1:1 跟手，不加动画；其他任何改值（复位按钮、切类别、读屏的增减、方向键）用 `BrushGlide` 460 ms 走运笔曲线滑过去。`EditInteraction` 的“正在拖”标记照旧。
+- 键盘：聚焦后方向键按 `step` 改值、Home / End 到端点，焦点环套在旋钮上（2 dp，离 3 dp）。
+- 未做：`PadFace`（2D 盘面）、`StrengthStrip`、相机页的 `ValueStrip` 还是旧画法（色已换），随步骤 B 与各页面改版；手柄放大 150 ms 随盘面一起做。旋钮落影在盘面最亮处的可辨认度、60 fps 拖动下的落影开销：未验证。
 
 ## 示例与反例
 

@@ -72,7 +72,11 @@ updated: 2026-12-07
 
 ## 实现契约
 
-**实现说明（Flutter）。** 现有 `showDialog`/底部面板用 Material 的 `Dialog` 与 `showModalBottomSheet`，圆角 20/24/28，面板见 `editor/pad_panel.dart`。新写 `CeramicSheet`（`RoundedSuperellipseBorder(34)` + `Ceramic` 渐变 + 外影），所有悬浮层统一用它；`FloatBar`（旧玻璃胶囊）改为陶瓷。未验证：超椭圆裁剪下的 `ClipPath` 在面板内容滚动时的开销；暗色上沿亮边；对话框的预测性返回动画。页面尚未接入。
+**实现说明（Flutter，2026-12-08 已接入换材质，未接入新版式）。**
+
+- **全局换材质，不改布局**：`buildTheme` 里的 `dialogTheme`（陶瓷色、超椭圆 34）、`bottomSheetTheme`（陶瓷色、顶部超椭圆 34）、`popupMenuTheme`（陶瓷色、超椭圆 22）。理由：现有 13 处 `showDialog` / `showModalBottomSheet` / 菜单一次全部变成陶瓷，不用逐页改，也不会留下玻璃或旧圆角；代价是它们仍是“贴边的底部面板”（上圆下直），内缩 8 dp、四角都圆的版式要随页面改版换。
+- **件已写**：`CeramicSheet`（半径 34 / 22，`margin`、`padding`，陶瓷釉面 + 外影）与 `CeramicMenuItem`（高 44、圆角 16，按下沉入凹槽：1 dp、97 %、凹槽色底，破坏性项 danger 字）在 `widgets/material/ceramic_sheet.dart`；页面改版时直接用。
+- **未改**：`FloatBar`（旧玻璃胶囊）与 `GlassCapsule` 仍在，颜色已是不透明的陶瓷中段（`DC.glass`），残留的模糊无效果；面板 `editor/pad_panel.dart` 的几何不动（步骤 B）。未验证：超椭圆裁剪在面板滚动时的开销、暗色上沿亮边、对话框预测性返回。
 
 ## 示例与反例
 

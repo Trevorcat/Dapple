@@ -63,7 +63,7 @@ updated: 2026-12-07
 
 ## 实现契约
 
-**实现说明（Flutter）。** 现有设置页 `screens/library/settings_page.dart` 与连接卡 `screens/home/conn_card.dart`。新写 `CeramicCard` / `SettingsRow`（`InkWell` 换成 `PressableCeramic`，整行 `Semantics(mergeAllDescendants)`）。未验证：长列表里每行 `Listener` 的开销；暗色上沿亮边在滚动中的画法。页面尚未接入。
+**实现说明（Flutter，2026-12-08）。** 本步骤**没有**写 `CeramicCard` / `SettingsRow`：设置页与连接卡的版式不在“基础步骤”范围内，它们只通过 `DC` 换了色（卡面是陶瓷釉面中段，行分隔线是文档的 1 dp 暖灰 / 白 7 %）。`Pressable`（整行点击用 `delayInScrollable` 的自动判断，即在列表里延迟 50 ms 再压）与 `ChangedDot`、`DSwitch` 已可用，页面改版时直接拼。未验证：长列表里每行一个 `Listener` 的开销。
 
 ## 示例与反例
 

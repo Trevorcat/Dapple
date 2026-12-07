@@ -135,6 +135,19 @@ iOS 系统色整体退出后，这些颜色不再有“系统色”的出处，�
 
 “选中 + 键盘焦点 + 处理中”可以同时出现。颜色只表达一件事：选中（凸起白瓷）和生效（tertiary 琉璃）是形，焦点是 2 dp 的 primary 色环（偏移 3 dp，对舞台与陶瓷都 ≥ 3:1，未实测），处理中是进度环。三者不互相覆盖：焦点环最外，选中的形在内，进度在对象上。
 
+## 实现说明（Flutter，2026-12-08 已接入）
+
+代码：`app/lib/theme/tokens.dart`（`DC.build`、`buildTheme`）、`app/lib/theme/system_seed.dart`、`app/android/.../ThemeSeedPlugin.kt`、`app/lib/app.dart`。每条决定写出原因。
+
+- **角色表换值，字段名不变。** 每个页面都读 `context.c`（`DC`），所以换值就让没改版式的页面一起变色，不用逐页动手。映射：`bg` = 舞台（页面底，已定）；`surface` = 釉面中段；`surfaceHi` = 亮色釉面下段 / 暗色釉面顶段；`text`、`text2` = 陶瓷文字；`accent` = primary 的文字级强调（亮 tone 40 / 暗 tone 85）；`accentBtn` = primary 琉璃中段；`onAccent` = primary 的字色；`accentSoft`、`chip`、`track` = 凹槽顶色；`secContainer` / `onSecContainer` = tertiary 琉璃中段与字（旧的“选中容器”就是“选中 / 生效”）；`glass`、`navAnd` = 陶瓷釉面中段（不再半透明）；`warnBg`、`okBg`、`snackBg` = 宣纸底，`snackText` = 宣纸字，`snackAct` = 文字级强调；`sep` = 行分隔线值；`outline` = 单一中性 `#8A867E`（描边、未选边线；对陶瓷中段的对比没有逐项算，待核）。新增字段：`ceramic`、`glaze`（两款琉璃）、`paperBg`、`paperText`、`highContrast`、`changedGlaze`。
+- **`DC.light` / `DC.darkTheme` 改成 `static final`**（默认种子），因为琉璃要在运行时由 `buildGlaze` 算；旧的 `const` 用法只有三处（编辑页的 `stage`、一个测试），都不要求 const。`buildTheme(brightness, {seed, highContrast})`：没有种子也不高对比时直接返回缓存的默认值。
+- **系统种子。** Android 12+（API 31）：`ThemeSeedPlugin.kt` 在通道 `dapple/theme` 的 `seed` 调用里返回 `android.R.color.system_accent1_500`。理由：这是系统 primary 色板的 tone 50 色块；用它做 TonalSpot 的源色，得到的色相与系统自己的方案一致、色度近似（没有逐值与系统的 primary 比对，待真机看）。没有新增 pub 包，没有用 `dynamic_color`。Dart 侧 `SystemSeed.read()`；`DappleApp` 是 `WidgetsBindingObserver`：启动、回到前台（`resumed`）、平台亮度变化时重读，**只有读到的种子变了才重建主题**，与当前照片无关（MAT-04）。壁纸在应用前台时被换掉，Android 通常会重建 Activity，之后经 `resumed` 读到；没有单独监听壁纸变化（未验证）。主题切换走 `MaterialApp` 自带的 200 ms 过渡，`DC.lerp` 在中点跳变（未做逐色插值，因为字段多、收益小）。
+- **macOS 没做。** 取 `NSColor.controlAccentColor` 要改 Swift，而这台机器上不能编译 macOS，盲写会有破坏构建的风险；任务说明允许“不便宜就用默认”。约定已留好：macOS 端以后在同一通道 `dapple/theme` 的 `seed` 返回 ARGB int 即可，Dart 侧不用改。iOS 与其他平台：默认种子 `#2F6656`。
+- **高对比。** `MediaQuery` 在 `MaterialApp` 之上取不到，所以 `DappleApp` 读 `PlatformDispatcher.accessibilityFeatures.highContrast` 并在 `didChangeAccessibilityFeatures` 里更新；`DC.highContrast` 为真时：琉璃平涂（亮 tone 30 / 暗 tone 90，字白 / tone 10，对比 ≥ 7，有测试），陶瓷、宣纸、凹槽加 1 dp 的 `text` 色描边，渐变与柔光关闭。
+- **减少透明度。** Flutter 在 Android 上没有这个开关的接口；陶瓷、琉璃、宣纸本来就不透明；照片上的半透明黑徽标用 `DC.badge(base)`，在高对比时把不透明度抬到 0.75（把“高对比”当作最近的信号，未与 iOS 的“降低透明度”对接）。`Fx.overlay*` 常量不变，需要抬的地方改用 `c.badge(...)`（目前只有 `SelectDot`）。
+- **删掉的平台色值与替换。** `#1F5FD1` 蓝、`#2D6BDB`、`#6B9BF2`、`#1C1C1E` 类暗灰、`#34C759` 绿都已不在 `DC`；`Fx.adjusted` → `#C23A26`（红琉璃中段，画点用 `ChangedDot`，三段渐变、无白圈，照片格上 8 dp，分类图标角上 6 dp）；`Fx.star` → 琥珀 `#F0A020`；`Fx.chRgb` → `#8A867E`（const 取不到主题，取与 `text2` 相近的中性）；`Fx.hueTrack` 改为 `HSL(h, 78 %, 52 %)` 每 60° 七个停点（`static final`，不再是 const）；`Fx.shadowPanel` / `shadowFloat` 改为陶瓷的“贴身 + 落影”两层（中性色，亮暗底都可读），大扩散阴影去掉。`PrimaryButton(danger: true)` 改为陶瓷底 + danger 字（面板文档“破坏性确认无填充”；暗色 danger 字也到不了琉璃上的对比）。
+- **种子检查（交付项，已做计算部分）。** `app/test/design_theme_test.dart` 对 6 个种子（默认青绿、暖橙 `#C8662E`、蓝 `#1E66D0`、紫 `#7B4FA8`、粉 `#D8457A`、黄 `#C9A400`）× 亮 / 暗，断言两款琉璃每一段上的字对比 ≥ 4.5，以及文字级强调对陶瓷、对宣纸 ≥ 4.5；全部通过。原因：琉璃按色调（tone）取值，对比只取决于色调，与色相无关。**仍未做、需要真机肉眼：** 暖橙壁纸下 primary（橙）与“已改动”的红是否会混（图在 `app/test/goldens/design/gallery_*_seed2.png`，已改动红点与橙色按钮并排，肉眼看得出区别但很近）。
+
 ## 示例与反例
 
 | 情况 | 做法 | 避免 |
@@ -155,3 +168,4 @@ iOS 系统色整体退出后，这些颜色不再有“系统色”的出处，�
 | 日期 | 变更 |
 |---|---|
 | 2026-12-07 | 新建，重写旧指南 §2 的颜色部分。 |
+| 2026-12-08 | 基础步骤 A：Flutter 实现说明写入（共享控件、材质件、系统种子、动效）；弹簧阻尼改临界；确认的 7 项行为变更生效。 |

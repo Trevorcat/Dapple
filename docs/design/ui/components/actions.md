@@ -82,11 +82,13 @@ updated: 2026-12-07
 
 状态由业务层持有（可执行、等待、结果），组件只表达与反馈（ACT-05）。
 
-**实现说明（Flutter）。**
+**实现说明（Flutter，2026-12-08 已接入）。**
 
-- 现有：`PrimaryButton`、`SecondaryButton`、`TextAction`、`DIconButton`、`HitBox`（`app/lib/widgets/controls.dart`）。新材质下需新写一个 `PressableCeramic`（用 `Listener.onPointerDown` 立即压下，`AnimationController` 70 / 180 ms，最短 80 ms 的 `Timer`），并让上述四个按钮都用它。尚未写，页面未接入。
-- 琉璃：`Ink` / `DecoratedBox` + `LinearGradient`（160°，三段取自 `buildGlaze`）；内高光用 `CustomPainter`。
-- 未验证：落指即压在 `ListView` 里与滚动手势的竞争；`Listener` 与 `Semantics` 的组合是否仍触发读屏的激活事件（快门已有 `Semantics` + `Listener` 的先例）。
+- `PrimaryButton`、`SecondaryButton`、`ActionChip32`、`TextAction`、`DIconButton`（`app/lib/widgets/controls.dart`）都建在 `Pressable`（`widgets/material/press.dart`）上，公开构造不变，页面不用改。落下即压、70 / 180 ms、最短 80 ms 的细节见 [motion.md](../motion.md) 的实现说明。用 `Pressable` 而不是文档里设想的 `PressableCeramic`：按压是行为，材质是画法，分开后陶瓷、琉璃、凹槽里的格、纯文字都能共用同一套按压。
+- 主按钮 = `GlazeFill`（primary，`button: true` 带外影）；次按钮 = `CeramicSurface`；`soft` 变体保留（强调色文字）。**`PrimaryButton(danger: true)` 改为陶瓷底 + danger 字，无填充**：面板文档规定破坏性确认无填充，且暗色的 danger 字（`#F2736D`）放在琉璃上对比不够。禁用 = 0.4 不透明度（沿用）。
+- **`DIconButton` 默认仍是无底的图标**（按下时背后出现一个凹槽色圆盘作反馈），`ceramic: true` 才画 44 dp 的陶瓷圆钮（命中仍 48）。原因：现有页面大多把它放在已有的胶囊或行里，一律变成陶瓷圆会在材质上重复嵌套、改变尺寸与观感；顶栏圆钮随各页面改版时打开 `ceramic`。
+- `ActionChip32` 现在是 36 高的陶瓷小块 + 文字级强调字（旧 32 高、`accentSoft` 底）；`color:` 参数保留为平涂覆盖。命中仍 48，所以版式不动。
+- 未验证：落指即压在 `ListView` 里与滚动手势的竞争只在假时钟下测过（见 motion.md）；`Listener` + `Semantics` 的组合在读屏下是否仍触发激活（`excludeSemantics` 的父节点提供 `onTap`，下层 `GestureDetector` 也提供，已有快门的先例，未在 TalkBack 上点过）。
 
 ## 示例与反例
 

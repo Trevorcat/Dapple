@@ -86,7 +86,13 @@ SEL-02：下列状态可以同时存在，不以一个 `active` 代表。
 
 ## 实现契约
 
-**实现说明（Flutter）。** 现有 `DSegmented`、`DSwitch`、`DCheckbox`、`FilterChip32`（`widgets/controls.dart`）与 `DockItem`（`screens/editor/pad_dock.dart`）是旧画法。新写：`CeramicWell`（凹槽）、`RaisedIndicator`（凸起指示块，带飞白）、`GlazeFill`（琉璃，带渐显与斜光）；坞与分段共用一个 `RaisedIndicator`。飞白遮罩、内阴影的开销、暗色上沿亮边的画法都未验证。页面尚未接入。
+**实现说明（Flutter，2026-12-08 已接入）。** 在 `app/lib/widgets/controls.dart`，件在 `widgets/material/`。公开构造不变。
+
+- 文档设想的 `CeramicWell`（凹槽）、`GlazeFill`（琉璃）已写；`RaisedIndicator` 的实际名字是 **`BrushIndicator`**（`brush.dart`）：它一次包含凸起块（`CeramicRaised`）、运笔曲线的移动和飞白，分段与坞共用它。
+- `DSegmented`：凹槽（16）+ `BrushIndicator`（块 13、离边 3）+ 一排 `Pressable` 的格（按下的格下沉 1 dp、缩到 97 %）。选中的字是 `ceramic.raisedText`（暗色 `#F4F2EC`，对凸起块 4.63）、字重 600，未选的是 `text2`。**去掉了选中格里的勾**：凸起块本身就是形，不再靠勾；高度仍是 40（见 [geometry.md](../geometry.md)）。
+- `DSwitch`：凹槽轨道 48 × 28 + tertiary 琉璃（`thin`，开则渐显 250 ms + 一道斜光）+ 22 dp 白瓷旋钮，旋钮 260 ms 走运笔曲线（`BrushGlide`）；整个 48 × 44 是命中区。`DCheckbox`：凹槽方块 + tertiary 琉璃 + 勾（仍是纯图示，没有自己的手势）。
+- `FilterChip32`：未选 = 凹槽，选中 = tertiary 琉璃，**选中仍带一个勾**（“选中不只靠颜色”）。`ActionChip32` 见 [actions.md](actions.md)。
+- 未做（页面改版时做）：坞 `DockItem`（`screens/editor/pad_dock.dart`）还是旧画法，色已随 `DC` 换；坞里“已改动”的点要换成 `ChangedDot`（6 dp 红琉璃、无白圈，件已写）。飞白遮罩、内阴影的开销、暗色亮边的画法都未在设备上看。
 
 ## 示例与反例
 

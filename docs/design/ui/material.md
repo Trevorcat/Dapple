@@ -92,12 +92,19 @@ MAT-02 把“选中的照片”列在琉璃里，MAT-03 又说琉璃不放在照
 | 减少动态效果 | 见 [motion.md](motion.md) | |
 | 暗色 | 不是反相：用中性黑釉与亮边分层（MAT-06） | 原型试用，真机面板下沿与舞台可分开（负责人，原型 0.14） |
 
-## 实现说明（Flutter）
+## 实现说明（Flutter，2026-12-08 已接入）
 
-- 渐变与外影可用 `BoxDecoration`（`LinearGradient`、`boxShadow`）。**内阴影（凹槽、按下、釉面内沿）Flutter 的 `BoxShadow` 不支持**，需要自绘（`CustomPainter` 用裁剪加模糊描边画内阴影）或预绘图。自绘的开销、在长列表里的表现都没有测，是否降级为“只画外影”要等真机。待反馈。
-- 暗色“上沿亮边 28 % 白”与“四周细亮边 9 % 白”可以用 `Border` 加渐变描边近似；与原型的像素差异未比对。
-- 琉璃的斜光流过：用一个裁剪在圆角内的 `ShaderMask` 或 `CustomPaint` 的平移渐变，770 ms；未验证。
-- `token`：`Ceramic`、`Paper`、`MatFixed`、`GlazeTones` 已在 `app/lib/theme/tokens.dart`，页面尚未接入。
+控件在 `app/lib/widgets/material/`（一个文件一件事）：`smooth_shape.dart`、`inset_shadow.dart`、`ceramic.dart`（陶瓷、凹槽、凸起）、`glaze.dart`、`paper.dart`、`knob.dart`、`press.dart`、`brush.dart`、`ceramic_sheet.dart`。
+
+- **内阴影自绘**（`InsetShadowPainter`）。做法：裁到形状内，再用“大矩形减去偏移了 (dx, dy) 的形状”填充并 `MaskFilter.blur`（σ = CSS 模糊半径 / 2）；`inset 0 0 0 Npx` 的环用描边裁在形内画。理由：这是 CSS `inset` 的最直接对应，数值可以原样取自上游变量。代价：每次绘制一次 `Path.combine`，**没有缓存**；按压动画每帧都会重绘；长列表里的开销没有测。降级办法（只画外影）留着，没有做。
+- **暗色“亮边”**：上沿用 `dy = 1` 的内阴影（28 % 白），四周用环（9 % 白），没有用渐变描边——和原型最接近、也最便宜。亮 / 暗两套数值写在 `CeramicLook`（`ceramic.dart`）里，与本页 1.1、1.2 的表一一对应。
+- **一个绘制例程**：`MatSurface`（渐变填充 + 外影 + 内阴影 + 柔光 + 按压位移）是陶瓷、凹槽、凸起、琉璃共用的底层；按压量 `press` 0..1 由 `Pressable` 给，外影按 (1 − press) 淡出，按下的内阴影按 press 淡入，位移 = 下沉 2 dp（凹槽里的格 1 dp）、缩放 97.5 %（琉璃 98.5 %，凹槽格 97 %）、变暗 3 %（琉璃 6 %）。陶瓷不变形：只有平移和等比缩放。
+- **琉璃**（`GlazeFill`）：160° 三段渐变（`Alignment(±0.342, ±0.94)`），内高光三条（`inset 0 1`、`0 6 10`、`0 -5 10`），主按钮另有外影。`on` 由假变真：250 ms 渐显 + 一次 770 ms 斜光（`CustomPaint`，倾斜 −18°、峰值白 34 %、`MaskFilter.blur(0.75)`、不透明度包络 0 → 1（12 %）→ 0.8（75 %）→ 0，位移用 `easeOutCubic`）；首次构建时已经开着的（主按钮）不播；减少动态效果时直接切换、不播。**`thin` 模式**（开关轨道、进度填充、滑杆生效段）：这些形状只有 4–28 dp 高，装不下 6 / 5 dp 的内阴影，只保留上沿高光与一条细下影——这是对文档数值的小改动，原因是尺寸。
+- **宣纸**（`PaperSurface`）：纹理由 `app/tool/gen_paper_texture.dart` 生成（纯 Dart，无依赖；`dart run tool/gen_paper_texture.dart`）。纤维用与 `paper.js` 相同的种子、数量、颜色和宽度；云絮用可平铺的值噪声（每块 5 / 10 / 20 格，对应 feTurbulence 0.018 的三层）代替 SVG 滤镜，颗粒用逐像素噪声，所以**同一族但不是逐像素一致**。输出 520 px、绘制时 `scale: 2`（260 dp，在 2x、3x 屏上不糊）；`assets/design/paper_light.png` 710 KB、`paper_dark.png` 424 KB，包体增加约 1.1 MB。若嫌大：改成 1x（约四分之一），代价是 3x 屏上纹理略软。接触影沿用 `Paper.shadowLight / Dark`；高对比下加 1 dp `text` 描边。宣纸里没有按钮：撤销是文字链接（见 [feedback.md](components/feedback.md)）。
+- **超椭圆**：`smoothShape(r, smooth: true)` = `RoundedSuperellipseBorder`；`smooth: false` 回退到普通圆角（网格缩略图用）。
+- **对话框、底部面板、菜单**：先在 `buildTheme` 里用 `dialogTheme`（34）、`bottomSheetTheme`（顶部 34）、`popupMenuTheme`（22）把所有现有的系统弹层一次换成陶瓷色 + 超椭圆圆角，**不改布局**；悬浮内缩 8 dp、四角都圆的版式随各页面改版时换成 `CeramicSheet` / `CeramicMenuItem`（件已写好，圆角 34 / 22 / 16）。这样没改版的页面也立刻得到新材质，不留玻璃与旧圆角。
+- **玻璃**：`DC.glass` 现在是不透明的陶瓷色，页面里残留的 `BackdropFilter` 模糊对不透明底无效果（不会出错，只是多一层，页面改版时删除）。
+- **画廊**：`app/test/design_gallery_test.dart` 把每种材质、每个控件的各状态画到 `app/test/goldens/design/`（亮 / 暗 × 两个种子、宣纸提示条在照片上、按压序列）。它是给人看的截图，不做逐像素比对。
 
 ## 适用与依据
 
@@ -110,3 +117,4 @@ MAT-02 把“选中的照片”列在琉璃里，MAT-03 又说琉璃不放在照
 | 日期 | 变更 |
 |---|---|
 | 2026-12-07 | 新建，重写旧指南 §1、§10.10 与阴影部分。 |
+| 2026-12-08 | 基础步骤 A：Flutter 实现说明写入（共享控件、材质件、系统种子、动效）；弹簧阻尼改临界；确认的 7 项行为变更生效。 |
