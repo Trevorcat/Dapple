@@ -1,3 +1,5 @@
+> 已被取代（2026-12-07）：见 docs/design/README.md；本文保留为历史版本
+
 # Publish presets: limits, sizes, open-app data (researched 2026-11-13)
 
 Method: web search only (no logged-in platform consoles). "Confidence" is about the value in `app/lib/model/catalog.dart`. Anything marked 未核实 stays as the

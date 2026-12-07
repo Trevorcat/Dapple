@@ -29,6 +29,7 @@ environment:
 # versions available, run `flutter pub outdated`.
 dependencies:
   xml: ^7.0.1
+  material_color_utilities: ^0.13.0
   flutter:
     sdk: flutter
 

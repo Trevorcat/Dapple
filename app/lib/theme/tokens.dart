@@ -4,6 +4,7 @@
 
 import 'package:flutter/cupertino.dart' show CupertinoPageTransitionsBuilder;
 import 'package:flutter/material.dart';
+import 'package:material_color_utilities/material_color_utilities.dart' show Hct, SchemeTonalSpot;
 
 /// Visual platform language. Only [material] is implemented in this pass; the
 /// enum exists so Cupertino variants can be added without touching call sites.
@@ -294,4 +295,216 @@ ThemeData buildTheme(Brightness b) {
       TargetPlatform.iOS: CupertinoPageTransitionsBuilder(),
     }),
   );
+}
+
+// =====================================================================================================================
+// 新视觉语言（docs/design/ui/…），页面尚未接入。
+//
+// Everything below is the value table of the new visual language (MAT-01..07 of the design repository, material-language
+// 0.3.2, trial), written down in code so the pages can adopt it later. NO page reads these yet; the DC / Fx / Rd / Mo tokens
+// above stay the ones in use. Values come from docs/design/ui/*.md; the dp / pt numbers are Dapple's own (the prototype's
+// 360-wide layout numbers are not product numbers). Nothing here is verified on a device.
+// =====================================================================================================================
+
+/// MAT-06 ceramic (a held, raised, opaque component) for one theme: the glaze runs top -> bottom through three stops.
+class Ceramic {
+  const Ceramic({
+    required this.glaze,
+    required this.wellTop,
+    required this.wellBottom,
+    required this.raisedTop,
+    required this.raisedBottom,
+    required this.knobTop,
+    required this.knobBottom,
+    required this.stage,
+    required this.text,
+    required this.text2,
+  });
+
+  /// Ceramic glaze, top -> middle (45 %) -> bottom.
+  final List<Color> glaze;
+
+  /// The groove an unselected chip / segment / switch track sits in (top -> bottom).
+  final Color wellTop, wellBottom;
+
+  /// The raised "current" block (top -> bottom).
+  final Color raisedTop, raisedBottom;
+
+  /// The white-ceramic knob (top -> bottom).
+  final Color knobTop, knobBottom;
+
+  /// Photo stage (MAT-05) and text on ceramic.
+  final Color stage, text, text2;
+
+  static const light = Ceramic(
+    glaze: [Color(0xFFFFFFFF), Color(0xFFF6F5F0), Color(0xFFEEECE5)],
+    wellTop: Color(0xFFE7E5DE),
+    wellBottom: Color(0xFFEFEDE7),
+    raisedTop: Color(0xFFFFFFFF),
+    raisedBottom: Color(0xFFF4F2EC),
+    knobTop: Color(0xFFFFFFFF),
+    knobBottom: Color(0xFFF3F1EB),
+    stage: Color(0xFFE5E5E4),
+    text: Color(0xFF24221E),
+    text2: Color(0xFF6C6860),
+  );
+
+  /// "Neutral black glaze": not warm; layered by depth and a thin bright edge instead of shadows.
+  static const dark = Ceramic(
+    glaze: [Color(0xFF3E3D3B), Color(0xFF2E2D2B), Color(0xFF1F1E1D)],
+    wellTop: Color(0xFF090909),
+    wellBottom: Color(0xFF0F0F0E),
+    raisedTop: Color(0xFF6E6D69),
+    raisedBottom: Color(0xFF5C5B58),
+    knobTop: Color(0xFFF4F2EC),
+    knobBottom: Color(0xFFD8D5CD),
+    stage: Color(0xFF0D0D0D),
+    text: Color(0xFFECEAE5),
+    text2: Color(0xFFA39F97),
+  );
+
+  /// Knob shadow, light theme (MAT-03 0.3.2): no outline; a hair of shade hugging the knob, a contact shadow, a soft drop.
+  static const knobShadowLight = [
+    BoxShadow(color: Color(0x8C281E0F), blurRadius: 1, spreadRadius: 0.5),
+    BoxShadow(color: Color(0x80281E0F), blurRadius: 2, offset: Offset(0, 1.5)),
+    BoxShadow(color: Color(0x33282319), blurRadius: 10, offset: Offset(0, 4)),
+  ];
+  static const knobShadowDark = [
+    BoxShadow(color: Color(0x99000000), blurRadius: 2, offset: Offset(0, 1)),
+    BoxShadow(color: Color(0x66000000), blurRadius: 8, offset: Offset(0, 3)),
+  ];
+}
+
+/// MAT-02/03 paper (text to be read): thin, flat, matte; no outline, no highlight, only a faint contact shadow.
+class Paper {
+  static const bgLight = Color(0xFFF5F1E8), bgDark = Color(0xFF23211E);
+  static const textLight = Color(0xFF4E4A43), textDark = Color(0xFFC4BEB3);
+  static const shadowLight = [BoxShadow(color: Color(0x1A3C321E), blurRadius: 1, offset: Offset(0, 0.5))];
+  static const shadowDark = [BoxShadow(color: Color(0x99000000), blurRadius: 1, offset: Offset(0, 0.5))];
+}
+
+/// MAT-05 fixed colours (they do not follow the system theme): the changed mark is a red glaze, three stops, no white ring.
+class MatFixed {
+  static const changedLight = [Color(0xFFE8735C), Color(0xFFC23A26), Color(0xFFA92F1E)];
+  static const changedDark = [Color(0xFFF4886F), Color(0xFFD94933), Color(0xFFBC3B27)];
+}
+
+/// One glaze: three gradient stops (lightest end first), the ink for text and icons on it, and the colour of text-sized
+/// accents (a toast action) of the same hue.
+class GlazeTones {
+  const GlazeTones({required this.a, required this.b, required this.c, required this.ink, required this.text});
+  final Color a, b, c, ink, text;
+  List<Color> get stops => [a, b, c];
+}
+
+/// The two glazes MAT-04 derives from the seed: [action] (primary) is the main action; [on] (tertiary) is "on / selected /
+/// in effect". Their hues are about 60 degrees apart, so emphasis is not one colour.
+class GlazeSet {
+  const GlazeSet({required this.action, required this.on});
+  final GlazeTones action, on;
+}
+
+/// MAT-04 default seed (iOS, Android below 12, or dynamic colour off).
+const Color kDefaultSeed = Color(0xFF2F6656);
+
+/// Glaze tones of a TonalSpot scheme: light 45 / 40 / 33 with white ink; dark 85 / 78 / 70 with the tone-20 ink.
+/// On Android 12+ pass the system's primary seed; elsewhere [kDefaultSeed].
+GlazeSet buildGlaze(Color seed, {required bool dark}) {
+  final scheme = SchemeTonalSpot(sourceColorHct: Hct.fromInt(seed.toARGB32()), isDark: dark, contrastLevel: 0);
+  Color p(int tone) => Color(scheme.primaryPalette.get(tone));
+  Color t(int tone) => Color(scheme.tertiaryPalette.get(tone));
+  final tones = dark ? const [85, 78, 70] : const [45, 40, 33];
+  return GlazeSet(
+    action: GlazeTones(
+      a: p(tones[0]),
+      b: p(tones[1]),
+      c: p(tones[2]),
+      ink: dark ? p(20) : const Color(0xFFFFFFFF),
+      text: dark ? p(85) : p(40),
+    ),
+    on: GlazeTones(
+      a: t(tones[0]),
+      b: t(tones[1]),
+      c: t(tones[2]),
+      ink: dark ? t(20) : const Color(0xFFFFFFFF),
+      text: dark ? t(85) : t(40),
+    ),
+  );
+}
+
+/// MAT-01 radii in dp / pt (one number for both platforms), as outer / gap / inner. Inner = outer - gap (concentric).
+/// Draw them with a superellipse border; see docs/design/ui/geometry.md for the Flutter caveats.
+class MatRadii {
+  static const double panel = 34, panelGap = 12, panelInner = 22;
+  static const double dock = 26, dockGap = 5, dockItem = 21;
+  static const double segment = 16, segmentGap = 3, segmentItem = 13;
+  static const double menu = 22, menuGap = 6, menuItem = 16;
+  static const double dialog = 34, card = 26, chip = 14, topButton = 22, cta = 22, tile = 16, thumb = 8, badge = 8;
+  static const double paperInfo = 10, paperToast = 8;
+
+  /// Concentric inner radius.
+  static double inner(double outer, double gap) => outer - gap;
+}
+
+/// MAT-07 brush curve (the CSS `linear()` points of the prototype): slow start, fast middle, a blunt end that passes the
+/// target by about 1 % near 80 % and settles back. Piecewise linear between the points.
+class BrushCurve extends Curve {
+  const BrushCurve();
+
+  /// (progress, value) pairs; the first is (0, 0), the last (1, 1).
+  static const points = <(double, double)>[
+    (0.0, 0.0),
+    (0.10, 0.012),
+    (0.18, 0.045),
+    (0.26, 0.12),
+    (0.36, 0.3),
+    (0.47, 0.58),
+    (0.58, 0.82),
+    (0.68, 0.95),
+    (0.80, 1.012),
+    (0.89, 1.006),
+    (1.0, 1.0),
+  ];
+
+  @override
+  double transformInternal(double t) {
+    for (var i = 1; i < points.length; i++) {
+      final (x1, y1) = points[i];
+      if (t <= x1) {
+        final (x0, y0) = points[i - 1];
+        return y0 + (y1 - y0) * ((t - x0) / (x1 - x0));
+      }
+    }
+    return 1.0;
+  }
+}
+
+/// MAT-07 motion values.
+class MatMotion {
+  static const brush = BrushCurve();
+
+  /// Press: down fast, back steady, never bounce; a quick tap still shows the pressed state for [minPressVisible].
+  static const pressDown = Duration(milliseconds: 70), pressUp = Duration(milliseconds: 180);
+  static const minPressVisible = Duration(milliseconds: 80);
+
+  /// A knob / handle sliding to a new value.
+  static const knob = Duration(milliseconds: 460);
+
+  /// Dock / segment indicator: 370 ms + 60 ms per cell crossed.
+  static Duration indicator(int cells) => Duration(milliseconds: 370 + 60 * cells.abs());
+
+  /// Dry-brush trail behind an indicator: lasts 1.15 x the indicator's time, peak opacity about 0.55 (colour of the raised block).
+  static const trailFactor = 1.15, trailPeakOpacity = 0.55;
+
+  /// Glaze appearing (fade) and the one sheen that passes through it.
+  static const glazeFade = Duration(milliseconds: 250), sheen = Duration(milliseconds: 770);
+
+  /// A switch knob sliding (brush curve).
+  static const switchKnob = Duration(milliseconds: 260);
+
+  /// Interruptible springs of the editor tiers (docs/design/ui/motion.md): the old tiers' stiffness, damping raised to
+  /// critical (c = 2 * sqrt(k), mass 1), so nothing overshoots. Index 0 small, 1 medium, 2 large.
+  static const stiffness = [1100.0, 600.0, 200.0];
+  static SpringDescription spring(int tier) =>
+      SpringDescription.withDampingRatio(mass: 1, stiffness: stiffness[tier], ratio: 1.0);
 }
