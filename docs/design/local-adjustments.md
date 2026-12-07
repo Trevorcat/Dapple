@@ -1,5 +1,7 @@
 # 局部调整（区域 = 哪里 + 怎么调）
 
+> 已被取代（2026-12-07）：见 docs/design/README.md；本文保留为历史版本
+
 版本 0.4（2026-11-14；0.2 加入 AI 区域，0.3 加入人像，第 9 节；0.4 按负责人批准的统一规则 U1–U8 改：页眉、强度读数、加 / 减开关、再点芯片 = 动作卡、按住对比，见 guidelines 15.1、15.2.8–15.2.10）。范围：所有屏幕。引擎契约：`docs/engine/pipeline-architecture.md` 第 40 节（40.1 数据模型、40.6 界面契约）。沿用 `guidelines.md` 15.1（v0.6）与 `editor-panel.md` v0.6 的全部规则，本文只写局部调整新增的部分。代码：`lib/model/local_adjust.dart`（数据，与引擎 JSON 逐键一致）、`lib/model/local_kinds.dart`（区域种类登记表）、`lib/model/local_pad.dart`（配方）、`lib/editor/mask_geometry.dart`（坐标、手柄几何）、`lib/native/local_bindings.dart`（新增的 C 调用）、`lib/screens/editor/local_controller.dart`、`local_layer.dart`（照片上的手柄、画笔、蒙版色）、`local_panel.dart`（面板、区域芯片、工具条）。
 
 ## 1. 用户怎么想

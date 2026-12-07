@@ -8,7 +8,7 @@ updated: 2026-12-07
 
 # Dapple 设计文档（新版）：UI 设计
 
-Dapple 的 UI 设计文档按设计仓库的视觉语言与方法重写：陶瓷为底，琉璃作强调，宣纸承载文字；每个决定写出任务与妨碍、备选、原则、代价和证据。这是第一部分（UI：视觉基础与组件）。UX 要求（页面与任务的目标、流程、状态、失败与恢复）是第二部分，**尚未重写**。页面代码没有改动；`app/lib/theme/tokens.dart` 新增了一个页面尚未接入的令牌段。
+Dapple 的 UI 设计文档按设计仓库的视觉语言与方法重写：陶瓷为底，琉璃作强调，宣纸承载文字；每个决定写出任务与妨碍、备选、原则、代价和证据。这是第一部分（UI：视觉基础与组件）。UX 要求（页面与任务的目标、流程、状态、失败与恢复、无障碍）是第二部分，已在 [ux/](ux/README.md) 写成 11 页（草稿，同样没有真机验证）。页面代码没有改动；`app/lib/theme/tokens.dart` 新增了一个页面尚未接入的令牌段。
 
 **状态：草稿，交负责人过目。** 没有任何一项在 Flutter 构建或真机上验证过。
 
@@ -90,17 +90,19 @@ Dapple 的 UI 设计文档按设计仓库的视觉语言与方法重写：陶瓷
 | §10.11 列表与卡片 | [ui/components/lists-settings.md](ui/components/lists-settings.md) |
 | §10.12、10.14、10.17 照片格、直方图、胶片条 | [ui/components/media.md](ui/components/media.md) |
 | §11 平台差异汇总 | 外观部分被 ui/ 取消（两平台一个样子）；剩下的平台要求（命中区、系统返回、安全区）在 geometry 与 layout |
-| §12 无障碍 | 各组件页“无障碍”；对比在 color.md；完整的页面级无障碍要求待第二部分 |
-| §13 文案规范 | **仍有效**，属 UX 要求，待第二部分重写 |
+| §12 无障碍 | 各组件页“无障碍”；对比在 color.md；页面级无障碍见 [ux/accessibility.md](ux/accessibility.md) |
+| §13 文案规范 | **仍有效**；错误、空状态、进度、提示条的文案要求并入 [ux/recovery-feedback.md](ux/recovery-feedback.md)、[ux/library.md](ux/library.md) |
 | §14 开放与缺陷 | 已并入各页“适用与依据” |
-| §15 编辑器交互 v2 | 外观：continuous、panels、selection、motion、layout；行为（强度条含义、再点已选中、返回一层等）**仍有效**，待第二部分 |
+| §15 编辑器交互 v2 | 外观：continuous、panels、selection、motion、layout；行为（强度条含义、再点已选中、返回一层等）**仍有效**，已并入 [ux/editor.md](ux/editor.md) |
 | §15.9 折叠屏版式、`foldables.md` | [ui/layout.md](ui/layout.md) |
-| §16 审查清单 | 仍有效，待第二部分与 `audit-2026-11.md` 一并重写 |
+| §16 审查清单 | 仍有效；`audit-2026-11.md` 的结论已并入 [ux/](ux/README.md) |
 | `design-philosophy.md` | 仍是 Dapple 的设计思想；与设计仓库 `philosophy.md` 第 1–5 节一致（比对结果：只差文件头与第 6、7 节的归属说明），以设计仓库为较新来源 |
-| `editor-panel.md` | 外观并入 continuous、panels；配方、映射、持久化等行为待第二部分 |
-| `local-panel-redesign.md` | 方案推导属 UX，待第二部分 |
-| `publish-presets.md` | 数据研究（上限、尺寸、URL scheme），不属于 UI；待第二部分决定归处 |
-| `requirements.md`、`audit-2026-11.md`、`fold-editor-study.md`、`local-adjustments.md` | 未动（UX 与历史，第二部分处理） |
+| `editor-panel.md` | 外观并入 continuous、panels；行为部分并入 [ux/editor.md](ux/editor.md)、[ux/editor-film.md](ux/editor-film.md) |
+| `local-panel-redesign.md` | 方案推导属 UX，并入 [ux/editor-local.md](ux/editor-local.md)（方案 A / B 未决，见 ux/README Q1） |
+| `publish-presets.md` | 数据研究（上限、尺寸、URL scheme），不属于 UI；保留在原处，[ux/publish.md](ux/publish.md) 引用它 |
+| `requirements.md`、`local-adjustments.md`、`fold-editor-study.md` | 已被 [ux/](ux/README.md) 取代，文件顶部加横幅并保留为历史版本 |
+| `audit-2026-11.md` | 历史审计记录，结论已并入 [ux/](ux/README.md)，文件顶部加说明 |
+| `foldables.md` | 版式部分在 [ui/layout.md](ui/layout.md)，行为并入 [ux/adaptive.md](ux/adaptive.md) |
 
 ### 替换了什么、保留了什么
 
@@ -192,9 +194,24 @@ Dapple 的 UI 设计文档按设计仓库的视觉语言与方法重写：陶瓷
 - 计算值：对比数（2026-12-07，WCAG 相对亮度公式）；琉璃色值用 Dart `material_color_utilities` 0.13.0 算出，与上游网页原型用的 JS 0.3.0 没有逐值对照。
 - 其他壁纸色下的琉璃与红色标记是否相撞。
 
-## 第二部分（尚未做）
+## 第二部分（已做）
 
-UX 要求的重写：每个页面和任务的用户目标、妨碍、流程、状态、失败与恢复、无障碍，按手册组件与模式写；涉及 `requirements.md`、`audit-2026-11.md`、`editor-panel.md`、`local-panel-redesign.md`、`fold-editor-study.md`、`local-adjustments.md`，以及旧指南 §12、§13、§15 的行为部分。完成后才开始翻新页面。
+UX 要求在 [ux/](ux/README.md)：照片页、导入、编辑（含局部、成像）、发布、相机、设置、适配、恢复与反馈、无障碍，共 11 页，另有产品结构、对象模型与名称、待负责人确认的改动、两张方法检查表。下面是第二部分向设计仓库回馈的条目（F16 起）。
+
+### 回馈设计仓库（第二部分）
+
+| 编号 | 规则 | Dapple 的做法（已定） | 建议上游 |
+|---|---|---|---|
+| F16 | EDT-05、ASY-05 | 带撤销的提示 ≥ 8 秒，同区域操作与读屏聚焦时暂停，顶栏撤销常驻（待负责人确认 C1） | 无；规则已有。实现里 4000 ms 与注释 8 s 的差，是 Dapple 自己的问题 |
+| F17 | COL-03 | 选择中改筛选，被筛掉的已选项从选择里去掉，顶栏计数立即更新 | 建议 COL-03 说明：选择与筛选冲突时，是去掉、保留并显示隐藏数，还是禁止改筛选 |
+| F18 | EDT-01 | 基线表：原片 / 自动结果 / 当前 / 已保存 / 导出产物；“还原为自动结果”的范围含裁切与局部 | 建议 EDT-01 要求复位类动作写出范围（菜单项下一行小字） |
+| F19 | EDT-02 | 粘贴 = 替换，同步 = 合并；两者用不同的词与对话框 | 建议 EDT-02 举例区分“替换”与“合并”两种范围语义 |
+| F20 | ADJ-05、A11Y-01 | 二维盘面拆成两个可调节节点并保留“回到自动”；是否比“增减 + 自定义动作”更适合读屏，需要真机读屏实测 | 请上游给出二维盘面在 TalkBack、VoiceOver 下的推荐语义，或做实测 |
+| F21 | ASY-01、ASY-03 | 推送式接收（相机推，总数未知）：进度条 = 当前这一张，状态行写“第 N 张” | 建议 ASY-01 说明总数未知时的诚实进度写法 |
+| F22 | COL-05 | 封面小窗的判断是“宽 < 480 且高 < 520”；高而窄的外屏（351 × 805）仍走手机版式 | 建议 COL-05 把“小窗”定义写成尺寸条件，而不是“窄” |
+| F23 | A11Y-03、MOT-02 | 批量到达聚合播报（3 秒无新增读一次）；触感只在地标、永远不是唯一反馈 | 建议 A11Y-03 给出批量聚合的节流建议值 |
+
+这些回馈由协调者追加到设计仓库讨论；本目录不改设计仓库。
 
 ## 适用与依据
 
@@ -205,3 +222,4 @@ UX 要求的重写：每个页面和任务的用户目标、妨碍、流程、�
 | 日期 | 变更 |
 |---|---|
 | 2026-12-07 | 新建：UI 设计文档第一部分、令牌段与测试；旧文档加横幅。 |
+| 2026-12-07 | 第二部分：ux/ 11 页；旧文档横幅；F16–F23。 |
