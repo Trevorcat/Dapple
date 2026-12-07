@@ -60,6 +60,9 @@ class Photo {
     this.takenMs,
     this.pairedJpeg,
     this.pairedJpegUri,
+    this.ftpExport,
+    this.ftpExportError,
+    this.ftpExportMs,
     this.liveSrc,
     this.liveStartMs,
     this.liveCoverMs,
@@ -111,6 +114,21 @@ class Photo {
   int? pxW, pxH;
   String? exif;
 
+  void readExposureMetadata(Map<String, dynamic> info) {
+    double value(String key) => (info[key] as num?)?.toDouble() ?? 0;
+    String number(double x) => x == x.roundToDouble() ? x.toInt().toString() : x.toStringAsFixed(1);
+    final iso = value('iso'), shutter = value('shutter'), aperture = value('aperture'), focal = value('focalLength');
+    final denominator = shutter > 0 && shutter < 1 ? (1 / shutter).round() : 0;
+    final reciprocal = denominator > 1 && (shutter * denominator - 1).abs() < .015;
+    final fields = [
+      if (iso > 0) 'ISO ${number(iso)}',
+      if (shutter > 0) reciprocal ? '1/$denominator s' : '${number(shutter)} s',
+      if (aperture > 0) 'ƒ/${number(aperture)}',
+      if (focal > 0) '${number(focal)} mm',
+    ];
+    if (fields.isNotEmpty) exif = fields.join('  ·  ');
+  }
+
   /// Index into `demoPhotos` (tests / screenshots only).
   int? demo;
 
@@ -130,6 +148,8 @@ class Photo {
   /// RAW+JPEG pair: the camera JPEG that arrived with this RAW (kept, never listed on its own).
   String? pairedJpeg;
   String? pairedJpegUri;
+  String? ftpExport, ftpExportError;
+  int? ftpExportMs;
 
   /// Motion Photo (kind == live) provenance, so it can be regenerated: source video (MediaStore URI, or a path),
   /// clip start / cover time in ms, mute flag, and the generator revision that wrote the still and clip
@@ -217,6 +237,7 @@ class Photo {
         'takenMs': takenMs,
         'pairedJpeg': pairedJpeg,
         if (pairedJpegUri != null) 'pairedJpegUri': pairedJpegUri,
+        if (ftpExport != null) ...{'ftpExport': ftpExport, 'ftpExportError': ftpExportError, 'ftpExportMs': ftpExportMs},
         if (kind == PhotoKind.live) ...{'liveSrc': liveSrc, 'liveStartMs': liveStartMs, 'liveCoverMs': liveCoverMs, 'liveMute': liveMute, 'liveGen': liveGen, 'liveSource': liveSource, 'liveInfo': liveInfo},
         if (kind != PhotoKind.photo || isMerged) ...{'kind': kind.name, 'badge': badge},
         if (mergeSources.isNotEmpty) 'mergeSources': mergeSources,
@@ -248,6 +269,9 @@ class Photo {
         takenMs: (j['takenMs'] as num?)?.toInt(),
         pairedJpeg: j['pairedJpeg'] as String?,
         pairedJpegUri: j['pairedJpegUri'] as String?,
+        ftpExport: j['ftpExport'] == 'saving' ? 'queued' : j['ftpExport'] as String?,
+        ftpExportError: j['ftpExportError'] as String?,
+        ftpExportMs: j['ftpExportMs'] as int?,
         liveSrc: j['liveSrc'] as String?,
         liveStartMs: (j['liveStartMs'] as num?)?.toInt(),
         liveCoverMs: (j['liveCoverMs'] as num?)?.toInt(),
@@ -278,6 +302,9 @@ class AppSettings {
     this.ftpUser = 'dapple',
     this.ftpPass = '',
     this.ftpPort = 2121,
+    this.ftpAutoExport = false,
+    this.ftpRawOnly = true,
+    this.ftpStyle,
     this.handedness = 0,
     this.haptics = true,
     this.handSide = 1,
@@ -303,6 +330,8 @@ class AppSettings {
   String ftpUser;
   String ftpPass;
   int ftpPort;
+  bool ftpAutoExport, ftpRawOnly;
+  String? ftpStyle;
 
   /// Editor handedness (requirements 4.15.12): 0 auto, 1 left, 2 right.
   int handedness;

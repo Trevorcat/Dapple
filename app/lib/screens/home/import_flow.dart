@@ -34,8 +34,9 @@ bool get canPickFiles => Platform.isAndroid;
 /// (iOS today: one source, no tools) it goes straight to the album.
 Future<void> importMenu(BuildContext context, AppState app) async {
   final merge = app.engine.available, live = app.videoLayer;
+  final desktop = app.usesDesktopFiles;
   final wireless = Platform.isAndroid || Platform.isIOS || app.isDemo;
-  if (!canPickFiles && !merge && !live && !wireless) return importAndEdit(context, app);
+  if (!desktop && !canPickFiles && !merge && !live && !wireless) return importAndEdit(context, app);
   final source = await showModalBottomSheet<String>(
     context: context,
     backgroundColor: context.c.surface,
@@ -60,8 +61,9 @@ Future<void> importMenu(BuildContext context, AppState app) async {
           );
       return SafeArea(
         child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
-          row('import-photos', DI.photos, '从相册选…', 'photos'),
-          if (canPickFiles) row('import-files', DI.folder, '从文件选…', 'files'),
+          if (desktop) row('import-folder', DI.folder, '打开文件夹…', 'folder'),
+          if (!desktop) row('import-photos', DI.photos, '从相册选…', 'photos'),
+          if (desktop || canPickFiles) row('import-files', DI.folder, '从文件选…', 'files'),
           if (wireless) row('import-wireless', DI.camera, '从相机无线导入…', 'camera:wireless'),
           if (merge || live) Divider(height: Sp.l, color: c.sep),
           if (merge) row('tool-hdr', DI.hdr, 'HDR 合成…', 'tool:hdr'),

@@ -10,6 +10,7 @@ import '../../widgets/float_bar.dart';
 import '../../widgets/icons.dart';
 import '../../widgets/photo_art.dart';
 import 'capture_flow.dart';
+import 'desktop_library.dart';
 import 'conn_card.dart';
 import 'camera_flow.dart';
 import 'import_flow.dart';
@@ -63,6 +64,7 @@ class _HomePageState extends State<HomePage> {
 
   @override
   Widget build(BuildContext context) {
+    if (app.usesDesktopFiles) return DesktopLibrary(app: app);
     final c = context.c;
     final top = MediaQuery.paddingOf(context).top;
     return ColoredBox(
@@ -484,14 +486,15 @@ class _Empty extends StatelessWidget {
           width: 200,
           child: KeyedSubtree(
               key: const ValueKey('empty-import'),
-              child: PrimaryButton('从相册选…', height: 48, onPressed: () => importAndEdit(context, app))),
+              child: PrimaryButton(app.usesDesktopFiles ? '打开文件夹…' : '从相册选…', height: 48,
+                  onPressed: () => importAndEdit(context, app, source: app.usesDesktopFiles ? 'folder' : 'photos'))),
         ),
         // one main action: connecting the camera lives on the connection card and the top bar's camera icon, not a third time here
         if (app.mediaLimited)
           KeyedSubtree(
               key: const ValueKey('empty-more'),
               child: TextAction('选择更多照片…', onPressed: () => app.chooseMorePhotos())),
-        if (canPickFiles)
+        if (canPickFiles || app.usesDesktopFiles)
           KeyedSubtree(
               key: const ValueKey('empty-import-files'),
               child: TextAction('从文件选…', onPressed: () => importAndEdit(context, app, source: 'files'))),

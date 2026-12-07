@@ -1,5 +1,7 @@
 # Dapple on iOS
 
+The macOS desktop runner shares the iOS Metal presenter. Its release build and app-owned screenshot procedure are documented in the [macOS guide](../macos/README.md).
+
 Status 2026-11-13 (round 2): the app builds for the iOS simulator and for devices (arm64, iOS 16+) and runs on the simulator, an iPhone XR (A12, iOS 18.7.10) and an iPhone X (A11, iOS 16.7.16). The engine runs on **Metal on both phones**
 (317 GPU frames in a measurement run, 0 failures), RAW (ARW, RAF, DNG) is developed on the phones, the film pads / strength / map editor works on the iPhone X screenshot, the library has a PhotoKit implementation, the picture can be shown
 through a zero-copy Flutter texture. Not verified: PhotoKit end to end (needs a touch on the permission prompt), the editor's own use of the texture on screen, full-resolution export on the phones.

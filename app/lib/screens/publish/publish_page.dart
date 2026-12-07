@@ -190,7 +190,7 @@ class _PublishPageState extends State<PublishPage> {
               child: Text('分享 ${_cur.length} 张', style: T.body17(c.text, w: FontWeight.w500)),
             ),
             _HandoffRow(key: const ValueKey('handoff-system'), label: '系统分享…', onTap: () => Navigator.pop(ctx, 'system')),
-            if (_preset.app != null)
+            if (_preset.app != null && !app.usesDesktopFiles)
               _HandoffRow(
                   key: const ValueKey('handoff-gallery'),
                   label: '存入相册，再打开${_preset.app}',

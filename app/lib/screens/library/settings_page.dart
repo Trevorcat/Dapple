@@ -18,6 +18,7 @@ import 'codec_diagnostics_page.dart';
 import 'licenses_page.dart';
 import 'page_bar.dart';
 import 'ftp_password_dialog.dart';
+import 'desktop_ftp.dart';
 
 /// 设置 tab (requirements 4.13). Android: no cards, accent section titles. Wide: categories + detail.
 class SettingsPage extends StatefulWidget {
@@ -35,7 +36,7 @@ const kAppVersion = '1.0.0';
 const _cats = ['相机', '相机无线接收', '自动处理', '发布', '编辑', '关于'];
 
 class _SettingsPageState extends State<SettingsPage> {
-  int _cat = 0;
+  late int _cat = app.usesDesktopFiles ? 1 : 0;
   AppState get app => widget.app;
 
   @override
@@ -134,6 +135,7 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   List<Widget> _ftpSection(BuildContext context) {
+    if (app.usesDesktopFiles) return [DesktopFtpSettings(app)];
     final c = context.c;
     final s = app.settings;
     final addr = app.ftpAddresses;
@@ -226,6 +228,7 @@ class _SettingsPageState extends State<SettingsPage> {
           ConnState.idle => '未连接',
         };
         final act = app.connAction;
+        if (app.usesDesktopFiles) return [_row(context, '本地文件', sub: '通过文件菜单或拖放导入照片')];
         if (!app.isDemo) {
           return [
             _row(context, '手机相册',

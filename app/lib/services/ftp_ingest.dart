@@ -91,6 +91,13 @@ class FtpEvent {
   final String? error;
   final int? modifiedMs;
 
+  String get filename => p.posix.basename(name ?? '');
+  String? get folder {
+    final parent = p.posix.dirname(name ?? '');
+    return parent == '.' ? null : parent;
+  }
+  double? get fraction => (size ?? 0) > 0 ? ((bytes ?? 0) / size!).clamp(0.0, 1.0) : null;
+
   factory FtpEvent.fromMap(Map m) => FtpEvent(
     m['type'] as String,
     peer: m['peer'] as String?,

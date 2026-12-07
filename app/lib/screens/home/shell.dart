@@ -152,7 +152,8 @@ class _SelectBar extends StatelessWidget {
     final list = app.selectedPhotos;
     final n = await app.saveToGallery(list);
     app.exitSelect();
-    app.showToast('已存入相册「Dapple」· $n 张');
+    if (app.usesDesktopFiles && n == 0) return;
+    app.showToast(app.usesDesktopFiles ? '已导出 $n 张 JPEG' : '已存入相册「Dapple」· $n 张');
   }
 
   Future<void> _publish(BuildContext context) async {
@@ -193,7 +194,7 @@ class _SelectBar extends StatelessWidget {
       capsuleKey: const ValueKey('select-bar'),
       children: [
         // three items of one width, one icon-over-word layout; 发布 is the filled one
-        FloatBarItem(key: const ValueKey('sel-save'), label: '存相册', icon: DI.save, width: width, onTap: on ? () => _save(context) : null),
+        FloatBarItem(key: const ValueKey('sel-save'), label: app.usesDesktopFiles ? '导出' : '存相册', icon: DI.save, width: width, onTap: on ? () => _save(context) : null),
         // HDR / panorama need the engine's merge build (not on iOS yet): no entry rather than a tool that can only fail.
         // always there (the row does not change with the count); with fewer than two photos it is drawn off and the tap says why
         if (app.engine.available)

@@ -204,6 +204,7 @@ class SessionCache {
       PerfProbe.log(phase, {'photo': ph.id, 'background': background, 'ms': timing?.elapsedMilliseconds});
       phase = 'refreshCorrection';
       timing?.reset();
+      if (_app.usesDesktopFiles && ph.exif == null) ph.readExposureMetadata(await s.info());
       await _app.refreshCorrection(ph, s); // a correction of an older algorithm is recomputed before the first render
       PerfProbe.log(phase, {'photo': ph.id, 'background': background, 'ms': timing?.elapsedMilliseconds});
       return s;

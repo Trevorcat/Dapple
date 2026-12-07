@@ -195,7 +195,7 @@ class EditorTopBar extends StatelessWidget {
                             DIconButton(
                               DI.save,
                               key: const ValueKey('toolbar-save'),
-                              label: done ? '已保存到相册，再存一次' : '保存到相册',
+                              label: app.usesDesktopFiles ? '导出 JPEG' : (done ? '已保存到相册，再存一次' : '保存到相册'),
                               size: 20,
                               color: done ? c.okIcon : null,
                               onPressed: () {

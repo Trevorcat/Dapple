@@ -1,0 +1,97 @@
+import 'package:flutter/material.dart';
+
+import '../models.dart';
+import '../services/ftp_ingest.dart';
+import '../theme/tokens.dart';
+import 'photo_art.dart';
+import 'controls.dart' show Dot;
+
+/// A desktop thumbnail and its filename share one selection and hit target.
+class DesktopThumbnail extends StatelessWidget {
+  const DesktopThumbnail({super.key, required this.photo, required this.selected, required this.onTap, this.onOpen, this.transfer});
+  final Photo photo;
+  final bool selected;
+  final VoidCallback onTap;
+  final VoidCallback? onOpen;
+  final FtpEvent? transfer;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.c;
+    return Semantics(
+      selected: selected,
+      label: photo.edit.isAdjusted ? '${photo.name}，已调整' : photo.name,
+      child: InkWell(
+        onTap: onTap,
+        onDoubleTap: onOpen,
+        child: Container(
+          padding: const EdgeInsets.all(3),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(4),
+            border: Border.all(color: selected ? c.accent : Colors.transparent, width: 2),
+            color: selected ? c.accentSoft : null,
+          ),
+          child: transfer != null ? _ReceivingTile(transfer!) : Column(
+            children: [
+              Expanded(
+                child: SizedBox.expand(child: ClipRect(child: PhotoArt(photo, cacheWidth: 400))),
+              ),
+              const SizedBox(height: 3),
+              Row(
+                children: [
+                  if (photo.edit.isAdjusted)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 4),
+                      child: Dot(c.accent, size: 6),
+                    ),
+                  Expanded(
+                    child: Text(photo.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: T.small(c.text)),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ReceivingTile extends StatelessWidget {
+  const _ReceivingTile(this.transfer);
+  final FtpEvent transfer;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.c;
+    return ColoredBox(
+      color: c.surfaceHi,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6),
+        child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+          SizedBox.square(
+            dimension: 26,
+            child: CircularProgressIndicator(value: transfer.fraction, strokeWidth: 3, backgroundColor: c.track, semanticsLabel: '正在接收'),
+          ),
+          const SizedBox(height: 6),
+          Text(transfer.filename, maxLines: 1, overflow: TextOverflow.ellipsis, style: T.small(c.text)),
+          if (transfer.folder case final folder?) Text(folder, maxLines: 1, overflow: TextOverflow.ellipsis, style: T.cap(c.text2)),
+        ]),
+      ),
+    );
+  }
+}
+
+class ThumbnailSize extends StatelessWidget {
+  const ThumbnailSize({super.key, required this.value, required this.onChanged});
+  final double value;
+  final ValueChanged<double> onChanged;
+  @override
+  Widget build(BuildContext context) => Tooltip(
+    message: '缩略图大小',
+    child: SizedBox(
+      width: 104,
+      child: Slider(value: value, onChanged: onChanged, semanticFormatterCallback: (v) => '${(v * 100).round()}%'),
+    ),
+  );
+}

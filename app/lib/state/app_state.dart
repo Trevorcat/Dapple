@@ -12,6 +12,7 @@ import 'package:permission_handler/permission_handler.dart';
 import '../services/live_edit.dart';
 import '../services/safe_name.dart';
 import '../platform/platform_services.dart';
+import '../platform/mac_services.dart';
 import '../services/media_permission.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -31,6 +32,8 @@ import '../services/local_ftp_backend.dart';
 import '../platform/sony_camera.dart';
 import 'sony_connection.dart';
 import '../services/sony/sony_network.dart';
+import '../services/camera_ftp_server.dart';
+import '../services/ftp_issue.dart';
 import '../services/usb_ingest.dart';
 import '../services/ingest.dart';
 import '../services/ingest_log.dart';
@@ -48,6 +51,7 @@ import '../services/skin_planes.dart';
 import '../services/memory_policy.dart';
 import '../services/tool_models.dart';
 part 'library_actions.dart';
+part 'desktop_ftp_exports.dart';
 
 /// Native adapters and persistence for the shared Sony network service.
 class ProductionSonyNetworkPorts implements SonyNetworkPorts {
@@ -119,6 +123,7 @@ class ProductionSonyNetworkPorts implements SonyNetworkPorts {
   void trace(String stage, [String detail = '']) =>
       debugPrint('Sony network $stage${detail.isEmpty ? '' : ' $detail'}');
 }
+
 
 /// A transient message (Snackbar on Android). Single instance, newest replaces older
 /// (requirements 3.3). [actionLabel] toasts stay 8 s, plain ones 2.4 s.
@@ -407,7 +412,7 @@ class AppState extends ChangeNotifier {
       final first = DateTime.fromMillisecondsSinceEpoch(l.map((e) => e.addedMs).reduce((a, b) => a < b ? a : b));
       final place = l.map((e) => e.place).whereType<String>().cast<String?>().firstWhere((_) => true, orElse: () => null);
       final day = k == 't' ? '今天' : k == 'y' ? '昨天' : '${first.month} 月 ${first.day} 日';
-      final where = place ?? (!isDemo && !cameraSource ? '手机相册' : null);
+      final where = place ?? (!isDemo && !cameraSource ? sourceLabel : null);
       final title = where == null ? day : '$day · $where';
       final unit = k == 'y' ? '项' : '张';
       out.add(PhotoGroup(title, '${l.length} $unit · ${_hhmm(first)}${k == 'y' ? '' : ' 起'}', l,
@@ -427,7 +432,7 @@ class AppState extends ChangeNotifier {
   late String cameraName = isDemo ? 'Sony α7R V' : '';
 
   /// What the status UI calls the origin of the photos.
-  String get sourceLabel => cameraSource && cameraName.isNotEmpty ? cameraName : '手机相册';
+  String get sourceLabel => cameraSource && cameraName.isNotEmpty ? cameraName : (usesDesktopFiles ? '本地文件' : '手机相册');
 
   ConnState get connState {
     if (usbCardActive) {
@@ -463,9 +468,13 @@ class AppState extends ChangeNotifier {
   }
 
   /// The production app without the photo permission: not a lost link, just nothing to read yet.
+  bool get usesDesktopFiles => !isDemo && defaultTargetPlatform == TargetPlatform.macOS && PlatformServices.current.media is MacFiles;
+  bool get supportsFilmSkin => !usesDesktopFiles || AiMasks.instance.availability.person;
+
   bool get needsMediaPermission => !isDemo && !mediaPermitted;
 
   String get connTitle {
+    if (usesDesktopFiles) return sourceLabel;
     if (usbCardActive) return usb.cardTitle;
     if (needsMediaPermission) return '还不能读取照片';
     switch (connState) {
@@ -480,6 +489,7 @@ class AppState extends ChangeNotifier {
   }
 
   String get connLine {
+    if (usesDesktopFiles) return processingCount > 0 ? '正在处理 $processingCount 张' : '可将照片或文件夹拖入窗口';
     if (usbCardActive) return usb.cardLine;
     // the action says what to do (允许访问 / 打开设置): the line only states what happened, or nothing (audit C)
     if (needsMediaPermission) return mediaBlocked ? '已被系统拒绝' : (mediaAddOnly ? '只能存入照片，读不到相册' : '');
@@ -507,6 +517,7 @@ class AppState extends ChangeNotifier {
 
   /// Label of the card's action button or null.
   String? get connAction {
+    if (usesDesktopFiles) return null;
     if (usbCardActive) return usb.cardAction;
     if (needsMediaPermission) return mediaBlocked || mediaAddOnly ? '打开设置' : '允许访问';
     switch (connState) {
@@ -781,16 +792,17 @@ class AppState extends ChangeNotifier {
       }
     });
     out.addAll(override);
+    if (!supportsFilmSkin && out.containsKey('film_skin')) out['film_skin'] = 0;
     return out;
   }
 
   // ---------------------------------------------------------------- init / persistence (real mode)
-  Future<void> init() async {
-    final documents = await getApplicationDocumentsDirectory();
-    _docs = Platform.isIOS ? await getApplicationSupportDirectory() : documents;
+  Future<void> init({Directory? documents}) async {
+    final documentsDir = documents ?? await getApplicationDocumentsDirectory();
+    _docs = Platform.isIOS ? await getApplicationSupportDirectory() : documentsDir;
     _cache = Platform.isIOS ? await getApplicationCacheDirectory() : await getTemporaryDirectory();
-    if (Platform.isIOS) await prepareIosOriginals(documents, _docs, _cache);
-    inbox = Directory(p.join(documents.path, Platform.isIOS ? 'Originals' : 'inbox'));
+    if (Platform.isIOS) await prepareIosOriginals(documentsDir, _docs, _cache);
+    inbox = Directory(p.join(documentsDir.path, Platform.isIOS ? 'Originals' : 'inbox'));
     previews = Directory(p.join(Platform.isIOS ? _cache.path : _docs.path, 'previews'));
     exports = Directory(p.join(_cache.path, 'exports'));
     merged = Directory(p.join(_docs.path, 'merged'));
@@ -799,7 +811,18 @@ class AppState extends ChangeNotifier {
       await d.create(recursive: true);
     }
     pickerSource = PickerIngestSource(inbox);
-    if (Platform.isIOS) {
+    final desktop = PlatformServices.current.media;
+    if (desktop is MacFiles) {
+      ftpPlatform = true;
+      ftpBackend = CameraFtpServer(desktop.inboxFolder, receipts: File(p.join(_docs.path, 'ftp-receipts.jsonl')));
+      try {
+        ftpRoot = (await desktop.inboxFolder()).path;
+      } catch (e) {
+        FtpIssue.inbox.log(e);
+        ftpError = FtpIssue.inbox.message;
+      }
+      pickBackend = (source, known) => desktop.pickItems(inbox, source, known);
+    } else if (Platform.isIOS) {
       ftpBackend = LocalFtpBackend(root: Directory(p.join(_docs.path, 'ftp_inbox')),
         addressProvider: () async => [
           for (final address in await const ChannelSonyCameraPlatform().networkAddresses())
@@ -823,6 +846,9 @@ class AppState extends ChangeNotifier {
       ftpUser: _prefs.getString('ftpUser') ?? 'dapple',
       ftpPass: _prefs.getString('ftpPass') ?? generateFtpPassword(),
       ftpPort: _prefs.getInt('ftpPort') ?? 2121,
+      ftpAutoExport: _prefs.getBool('ftpAutoExport') ?? false,
+      ftpRawOnly: _prefs.getBool('ftpRawOnly') ?? true,
+      ftpStyle: _prefs.getString('ftpStyle'),
       handedness: _prefs.getInt('handedness') ?? 0,
       haptics: _prefs.getBool('haptics') ?? true,
       handSide: _prefs.getInt('handSide') ?? 1,
@@ -837,7 +863,7 @@ class AppState extends ChangeNotifier {
     final ftp = ftpBackend;
     if (Platform.isAndroid && ftp is ChannelFtpBackend) {
       try {
-        final legacy = Directory(p.join(documents.parent.path, 'files', 'ftp_inbox'));
+        final legacy = Directory(p.join(documentsDir.parent.path, 'files', 'ftp_inbox'));
         final files = await ftp.legacyFiles();
         final protected = files.isEmpty ? const <String>{} : await originalsInTrash(_libFile);
         for (final path in files.where((f) => !protected.contains(f))) {
@@ -856,6 +882,7 @@ class AppState extends ChangeNotifier {
     await _loadDetection();
     ready = true;
     notifyListeners();
+    if (desktop is MacFiles) await desktop.listenForDrops(_onDrop);
     await refreshPermission();
     _applyWatch();
     unawaited(scan());
@@ -866,9 +893,14 @@ class AppState extends ChangeNotifier {
     unawaited(_auditMerged());
     unawaited(auditLive());
     unawaited(refreshVideos());
-    unawaited(initFtp().then((_) async {
-      if (!_disposed && (Platform.isAndroid || Platform.isIOS)) await sony.initialize();
-    }));
+    if (usesDesktopFiles) {
+      await initFtp();
+      unawaited(_pumpFtpExports());
+    } else {
+      unawaited(initFtp().then((_) async {
+        if (!_disposed && (Platform.isAndroid || Platform.isIOS)) await sony.initialize();
+      }));
+    }
     unawaited(initUsb());
     _scheduleDetect();
   }
@@ -914,7 +946,7 @@ class AppState extends ChangeNotifier {
 
     var n = 0;
     for (final ph in _photos.values) {
-      final src = find(ph.path, inbox), prev = find(ph.previewPath, previews);
+      final src = usesDesktopFiles && ph.id.startsWith('ftp:') ? ph.path : find(ph.path, inbox), prev = find(ph.previewPath, previews);
       if (src != ph.path || prev != ph.previewPath) n++;
       ph.path = src;
       ph.previewPath = prev;
@@ -988,6 +1020,15 @@ class AppState extends ChangeNotifier {
     await _prefs.setString('ftpUser', settings.ftpUser);
     await _prefs.setString('ftpPass', settings.ftpPass);
     await _prefs.setInt('ftpPort', settings.ftpPort);
+    if (usesDesktopFiles) {
+      await _prefs.setBool('ftpAutoExport', settings.ftpAutoExport);
+      await _prefs.setBool('ftpRawOnly', settings.ftpRawOnly);
+      if (settings.ftpStyle == null) {
+        await _prefs.remove('ftpStyle');
+      } else {
+        await _prefs.setString('ftpStyle', settings.ftpStyle!);
+      }
+    }
     await _prefs.setInt('handedness', settings.handedness);
     await _prefs.setBool('haptics', settings.haptics);
     await _prefs.setInt('handSide', settings.handSide);
@@ -1295,6 +1336,7 @@ class AppState extends ChangeNotifier {
   void removeUnopenable(Photo ph) {
     if (_photos.remove(ph.id) == null) return;
     _forget(ph);
+    unawaited(sessions.close(ph.id));
     changed();
     showToast('已移除「${ph.title}」');
   }
@@ -1328,6 +1370,7 @@ class AppState extends ChangeNotifier {
         if (ph == null || !candidate(ph) || sessions.current == id) continue; // changed while the batch ran / open in the editor right now
         _photos.remove(id);
         _forget(ph);
+        unawaited(sessions.close(id));
         n++;
       }
       if (n > 0) {
@@ -1371,6 +1414,19 @@ class AppState extends ChangeNotifier {
 
   /// True while picked originals are being copied into the app (large RAWs take a while); the home screen shows a status bar.
   bool importing = false;
+  bool _pendingDrop = false;
+  List<String> desktopSelection = [];
+  ValueChanged<String>? onDesktopOpenPhoto;
+
+  void _onDrop() {
+    if (importing) {
+      _pendingDrop = true;
+    } else {
+      unawaited(importFromPicker(source: 'drop').then((id) {
+        if (id != null) onDesktopOpenPhoto?.call(id);
+      }));
+    }
+  }
 
   /// Replaces the native picker (tests). Gets the source ("photos" / "files") and the ids already in the library.
   Future<List<PickedItem>> Function(String source, List<String> known)? pickBackend;
@@ -1422,6 +1478,10 @@ class AppState extends ChangeNotifier {
           only = it.file!.id;
         }
       }
+      if (usesDesktopFiles) {
+        final ids = [for (final item in items) if (item.file != null || item.dup) item.key];
+        if (ids.isNotEmpty && (ids.length != 1 || !desktopSelection.contains(ids.single))) desktopSelection = ids;
+      }
       _addIncoming(fresh);
       if (fresh.isNotEmpty && frozen) releaseNew(); // a pick is the user's own action: show it now
       final notes = <String>[
@@ -1440,6 +1500,10 @@ class AppState extends ChangeNotifier {
     } finally {
       importing = false;
       notifyListeners();
+      if (_pendingDrop) {
+        _pendingDrop = false;
+        _onDrop();
+      }
     }
   }
 
@@ -1575,6 +1639,7 @@ class AppState extends ChangeNotifier {
         final work = _develop(ph);
         _developingPhotos[ph.id] = work;
         try { await work; } finally { _developingPhotos.remove(ph.id); }
+        if (ph.ftpExport != null) unawaited(_pumpFtpExports());
         if (ph.status == PhotoStatus.done && _galleryJpegPending.contains(ph.id)) await saveCaptureJpegToGallery(ph);
       }
     } finally {
@@ -1610,6 +1675,7 @@ class AppState extends ChangeNotifier {
       final src = await resolveSource(ph);
       if (src.temp) tempPath = src.path;
       s = await DappleSession.open(src.path, full: false, longEdge: 2048);
+      if (usesDesktopFiles) ph.readExposureMetadata(await s.info());
       await _preparePhotoPreview(ph, s);
       if (ph.isMerged && await isBlankImageFile(ph.previewPath!)) {
         _removeBlankMerge(ph);
@@ -1713,7 +1779,12 @@ class AppState extends ChangeNotifier {
       if (_previewSig[ph.id] == sig && File(previewPathFor(ph)).existsSync()) return;
       final s = await sessions.get(ph);
       if (s == null) return;
-      await s.exportJpeg(wp, longEdge: 2048, quality: 88, outPath: previewPathFor(ph));
+      final preview = previewPathFor(ph);
+      await s.exportJpeg(wp, longEdge: 2048, quality: 88, outPath: preview);
+      if (ph.previewPath != preview) {
+        ph.previewPath = preview;
+        _saveSoon();
+      }
       _previewSig[ph.id] = sig;
       _dropImageCache();
       notifyListeners();
@@ -1863,17 +1934,17 @@ class AppState extends ChangeNotifier {
   /// Renders a full-quality JPEG of the still of [ph] (no clip).
   /// [stripLocation] null = the setting "导出时去除位置信息" (default on, requirements 4.11.2: GPS is stripped unless the user keeps it). The file carries
   /// Exif (camera, exposure, capture time) and an sRGB profile; GPS only when the original has a fix and the location is kept.
-  Future<String> exportStill(Photo ph, {int? longEdge, String? cropOverride, bool hdr = false, bool? stripLocation, bool wideGamut = false}) async {
+  Future<String> exportStill(Photo ph, {Directory? backgroundFolder, int? longEdge, String? cropOverride, bool hdr = false, bool? stripLocation, bool wideGamut = false}) async {
     final le = longEdge ?? settings.exportLongEdge; // 0 = original size
     final extra = <String, dynamic>{if (cropOverride != null && cropOverride != 'orig') 'crop': cropOverride};
     final params = wireParams(ph, override: extra);
     final strip = stripLocation ?? settings.stripLocation;
-    final tag = jsonEncode([params, le, settings.jpegQuality, if (hdr) 'uhdr', if (wideGamut) 'p3', 'meta1', strip]).hashCode.toRadixString(16);
-    final out = p.join(exports.path, '${p.basenameWithoutExtension(ph.name)}_dapple_$tag.jpg');
+    final tag = jsonEncode([if (usesDesktopFiles && ph.id.startsWith('ftp:')) ph.id, params, le, settings.jpegQuality, if (hdr) 'uhdr', if (wideGamut) 'p3', 'meta1', strip]).hashCode.toRadixString(16);
+    final out = p.join(backgroundFolder?.path ?? exports.path, '${p.basenameWithoutExtension(ph.name)}_dapple_$tag.jpg');
     if (await File(out).exists()) return out;
     final skin = SkinPlanes.wanted(params);
     if (skin) await AiMasks.instance.prepare().then<void>((_) {}, onError: (_) {});
-    if (le == 0 || le > 4096) await MemoryPolicy.beforeExport(ph.id); // full size: the sessions the export does not use go first (42.9)
+    if (backgroundFolder == null && (le == 0 || le > 4096)) await MemoryPolicy.beforeExport(ph.id); // full size: the sessions the export does not use go first (42.9)
     final resident = sessions.residentMerged(ph.id);
     if (resident != null && ph.path != null) {
       await resident.exportJpeg(params, longEdge: le, quality: settings.jpegQuality, hdr: hdr, skinPlanes: skin,
@@ -1882,6 +1953,8 @@ class AppState extends ChangeNotifier {
     }
     final src = await _resolveWithOriginal(ph);
     try {
+      final trace = Platform.isMacOS && Platform.environment['DAPPLE_ENGINE_LOG'] == '1';
+      final watch = trace ? (Stopwatch()..start()) : null;
       await DappleSession.exportOneShot(src.path, params,
           full: true,
           decodeLongEdge: le,
@@ -1891,6 +1964,9 @@ class AppState extends ChangeNotifier {
           skinPlanes: skin,
           exportJson: exportMetaJson(original: src.original, stripLocation: strip, wideGamut: wideGamut),
           outPath: out);
+      if (watch != null) {
+        stderr.writeln('dapple export: ${watch.elapsedMilliseconds} ms, longEdge=$le quality=${settings.jpegQuality} params=${jsonEncode(params)}');
+      }
     } finally {
       await src.cleanup();
     }
@@ -1967,12 +2043,14 @@ class AppState extends ChangeNotifier {
     } finally {
       _saving.remove(ph.id);
     }
-    if (ok) showToast('已存入相册「Dapple」');
+    if (ok) showToast(usesDesktopFiles ? 'JPEG 已导出到所选文件夹' : '已存入相册「Dapple」');
     notifyListeners();
     return ok;
   }
 
   Future<int> saveToGallery(List<Photo> list, {int? longEdge, String? cropOverride, bool hdr = false, bool? stripLocation, bool wideGamut = false}) async {
+    final media = PlatformServices.current.media;
+    if (!isDemo && media is MacFiles && !await media.prepareExport()) return 0;
     var n = 0;
     for (final ph in list) {
       try {
@@ -1981,7 +2059,12 @@ class AppState extends ChangeNotifier {
           continue;
         }
         final f = await exportJpeg(ph, longEdge: longEdge, cropOverride: cropOverride, hdr: hdr, stripLocation: stripLocation, wideGamut: wideGamut);
-        await MediaBridge.saveToGallery(f, f.endsWith('_MP.jpg') ? '${p.basenameWithoutExtension(ph.name).replaceFirst(RegExp(r'_MP$'), '')}_dapple_MP.jpg' : '${p.basenameWithoutExtension(ph.name)}_dapple.jpg');
+        final name = f.endsWith('_MP.jpg') ? '${p.basenameWithoutExtension(ph.name).replaceFirst(RegExp(r'_MP$'), '')}_dapple_MP.jpg' : '${p.basenameWithoutExtension(ph.name)}_dapple.jpg';
+        if (media is MacFiles) {
+          if (!await media.saveToLibrary(f, name)) throw FileSystemException('Export failed', name);
+        } else {
+          await MediaBridge.saveToGallery(f, name);
+        }
         ph.exported = true;
         n++;
       } catch (e) {
@@ -2678,11 +2761,22 @@ class AppState extends ChangeNotifier {
   }
 
   // ---------------------------------------------------------------- camera FTP receiver (相机无线接收)
+  String? ftpRoot;
+  final ftpTransfers = <String, FtpEvent>{};
+  bool ftpBusy = false, _ftpExporting = false;
+  List<Photo> get ftpExportJobs => _photos.values.where((ph) => ph.ftpExport != null).toList()..sort((a, b) => b.addedMs.compareTo(a.addedMs));
+
   bool ftpRunning = false;
   int ftpClients = 0;
   int ftpAuthenticated = 0;
   List<String> ftpPeers = [];
   String? ftpError;
+  void dismissFtpError() {
+    final backend = ftpBackend;
+    if (backend is CameraFtpServer) backend.clearError();
+    ftpError = null;
+    notifyListeners();
+  }
   List<FtpAddress> ftpAddresses = [];
   int ftpReceived = 0;
   final Map<String, String> _ftpArriving = {}; // file name -> placeholder photo id
@@ -2714,6 +2808,7 @@ class AppState extends ChangeNotifier {
       ftpError = st.error;
       ftpAddresses = st.addresses;
       ftpRootPath = st.root;
+      if (st.running && st.root != null) ftpRoot = st.root;
       _syncCameraSource();
       notifyListeners();
     } catch (_) {}
@@ -2726,28 +2821,36 @@ class AppState extends ChangeNotifier {
       notifyListeners();
       return;
     }
-    if (persist) await updateSettings((s) => s.ftpEnabled = on);
-    if (isDemo) {
-      ftpRunning = on;
-      _syncCameraSource();
-      notifyListeners();
-      return;
-    }
+    if (ftpBusy) return;
+    ftpBusy = true;
+    notifyListeners();
     try {
-      if (on) {
-        // Android 13+: the foreground notification needs the notification permission.
-        if (Platform.isAndroid) await Permission.notification.request();
-        await ftpBackend.start(port: settings.ftpPort, user: settings.ftpUser, pass: settings.ftpPass);
-        await Future<void>.delayed(const Duration(milliseconds: 400));
-      } else {
-        await ftpBackend.stop();
-        await Future<void>.delayed(const Duration(milliseconds: 200));
+      if (persist) await updateSettings((s) => s.ftpEnabled = on);
+      if (isDemo) {
+        ftpRunning = on;
+        _syncCameraSource();
+        notifyListeners();
+        return;
       }
-    } catch (e) {
-      ftpError = '$e';
-      showToast('无法启动相机无线接收');
+      try {
+        if (on) {
+          // Android 13+: the foreground notification needs the notification permission.
+          if (Platform.isAndroid) await Permission.notification.request();
+          await ftpBackend.start(port: settings.ftpPort, user: settings.ftpUser, pass: settings.ftpPass);
+          await Future<void>.delayed(const Duration(milliseconds: 400));
+        } else {
+          await ftpBackend.stop();
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+        }
+      } catch (e) {
+        ftpError = usesDesktopFiles ? FtpIssue.start(e).message : '$e';
+        showToast('无法启动相机无线接收');
+      }
+      await refreshFtpStatus();
+    } finally {
+      ftpBusy = false;
+      notifyListeners();
     }
-    await refreshFtpStatus();
   }
 
   /// New random password (the running server is restarted with it).
@@ -2799,17 +2902,19 @@ class AppState extends ChangeNotifier {
         break;
       case 'start':
         final name = e.name!;
+        ftpTransfers[name] = e;
         final id = 'ftp:arr:$name';
         _ftpArriving[name] = id;
         _photos[id] = Photo(
             id: id,
-            name: name,
+            name: usesDesktopFiles ? e.filename : name,
             addedMs: DateTime.now().millisecondsSinceEpoch,
             status: PhotoStatus.arriving,
             camera: cameraName.isEmpty ? null : cameraName);
         notifyListeners();
         break;
       case 'progress':
+        if (e.name != null) ftpTransfers[e.name!] = e;
         final ph = _photos[_ftpArriving[e.name] ?? ''];
         if (ph != null) {
           final expect = isJpegName(ph.name) ? 12e6 : 40e6;
@@ -2818,6 +2923,7 @@ class AppState extends ChangeNotifier {
         }
         break;
       case 'failed':
+        ftpTransfers.remove(e.name);
         final ph = _photos[_ftpArriving.remove(e.name) ?? ''];
         if (ph != null) {
           ph.status = PhotoStatus.interrupted;
@@ -2825,21 +2931,38 @@ class AppState extends ChangeNotifier {
         }
         break;
       case 'done':
+        ftpTransfers.remove(e.name);
         // A completed camera send is an explicit new import, even if the earlier local copy was deleted.
         if (e.name != null) _excludedLibraryIds.remove('ftp:${e.name}');
         final id = _ftpArriving.remove(e.sourceName ?? e.name);
         if (id != null) _photos.remove(id);
         ftpReceived++;
-        final name = e.name, path = e.path, size = e.size;
-        if (name != null && name.isNotEmpty && !p.basename(name).startsWith('.') && path != null && path.isNotEmpty && size != null && size > 0) {
-          final added = _ingestFtpFiles([IncomingFile(id: 'ftp:$name', name: name, path: path, size: size,
-            addedMs: e.modifiedMs != null && e.modifiedMs! > 0 ? e.modifiedMs! : DateTime.now().millisecondsSinceEpoch)]);
-          if (!added) changed(); // Counter/placeholder/exclusion changes still need publishing for a known file.
+        if (usesDesktopFiles && e.path != null) {
+          unawaited(_receivedDesktopFile(e.path!));
+          notifyListeners();
         } else {
-          changed();
-          unawaited(scanFtpInbox());
+          final name = e.name, path = e.path, size = e.size;
+          if (name != null && name.isNotEmpty && !p.basename(name).startsWith('.') && path != null && path.isNotEmpty && size != null && size > 0) {
+            final added = _ingestFtpFiles([IncomingFile(id: 'ftp:$name', name: name, path: path, size: size,
+              addedMs: e.modifiedMs != null && e.modifiedMs! > 0 ? e.modifiedMs! : DateTime.now().millisecondsSinceEpoch)]);
+            if (!added) changed(); // Counter/placeholder/exclusion changes still need publishing for a known file.
+          } else {
+            changed();
+            unawaited(scanFtpInbox());
+          }
         }
         break;
+    }
+  }
+
+  Future<void> _receivedDesktopFile(String path) async {
+    try {
+      final f = await CameraFtpServer.incomingPhoto(path);
+      if (f != null) ingestFtpFiles([f]);
+    } on FileSystemException catch (e) {
+      FtpIssue.inbox.log(e);
+      ftpError = FtpIssue.inbox.message;
+      notifyListeners();
     }
   }
 
@@ -2886,7 +3009,9 @@ class AppState extends ChangeNotifier {
       if (_excludedLibraryIds.contains(f.id) || _trash.containsKey(f.id)) continue;
       if (_photos.values.any((e) => e.id == f.id || (f.path != null && (e.path == f.path || e.pairedJpeg == f.path)))) continue;
       final stem = pairStem(f.name);
+      final desktopCamera = usesDesktopFiles && f.id.startsWith('ftp:');
       bool sameShot(Photo other) => _isWireless(other.id) && pairStem(other.name) == stem &&
+          (!desktopCamera || (settings.ftpRawOnly && other.id.startsWith('ftp:') && other.path != null && f.path != null)) &&
           (other.uri == null) == (f.uri == null) &&
           (other.path == null || f.path == null || p.dirname(other.path!) == p.dirname(f.path!));
       if (isJpegName(f.name)) {
@@ -2914,6 +3039,17 @@ class AppState extends ChangeNotifier {
           pairedJpeg: pair, pairedJpegUri: pairUri, previewPath: pair);
       if (frozen) _held.add(f.id);
       _photos[f.id] = _withDefaultBase(ph);
+      if (desktopCamera && settings.ftpAutoExport) {
+        if (settings.ftpRawOnly && isJpegName(f.name)) {
+          // This is the camera's ready-made preview until the RAW arrives.
+          ph.ftpExport = 'skipped';
+          ph.previewPath = ph.path;
+          ph.status = PhotoStatus.done;
+        } else {
+          if (settings.ftpStyle != null) ph.edit = ph.edit.copyWith(film: settings.ftpStyle);
+          ph.ftpExport = 'queued';
+        }
+      }
       added = true;
     }
     if (!added) return false;
@@ -2921,6 +3057,7 @@ class AppState extends ChangeNotifier {
     for (final ph in _photos.values) {
       if (ph.status == PhotoStatus.pending) _enqueue(ph.id);
     }
+    if (usesDesktopFiles) unawaited(_pumpFtpExports());
     _scheduleDetect();
     return true;
   }
@@ -3075,7 +3212,7 @@ class AppState extends ChangeNotifier {
     _watchSub?.cancel();
     _ftpSub?.cancel();
     _sony?.dispose();
-    if (Platform.isIOS) unawaited(ftpBackend.stop());
+    if (Platform.isIOS || ftpBackend is CameraFtpServer) unawaited(ftpBackend.stop());
     usb.dispose();
     _detectTimer?.cancel();
     _scanDebounce?.cancel();

@@ -5,11 +5,14 @@
 import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, TargetPlatform;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
+import 'package:flutter/services.dart';
 
+import '../../platform/mac_capture.dart';
 import '../../services/base_swatches.dart' show SwatchSource;
 import '../../editor/fold_layout.dart';
 import '../../editor/editor_motion.dart';
@@ -28,6 +31,7 @@ import '../../theme/tokens.dart';
 import '../../widgets/controls.dart';
 import '../../widgets/icons.dart';
 import '../../widgets/photo_art.dart';
+import '../../widgets/desktop_photos.dart';
 import '../publish/publish_page.dart';
 import '../photo_actions.dart';
 import 'fold_panels.dart';
@@ -130,13 +134,16 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
   int lastRev = 0;
   bool _resampling = false;
 
+  bool get _desktop => defaultTargetPlatform == TargetPlatform.macOS;
+  bool _showLibrary = true;
+
   Photo get ph => app.photoById(id)!;
 
   @override
   void initState() {
     super.initState();
     final s = app.settings;
-    final side = s.handedness == 1 ? Hand.left : (s.handedness == 2 ? Hand.right : (s.handSide == 0 ? Hand.left : Hand.right));
+    final side = _desktop || s.handedness == 1 ? Hand.left : (s.handedness == 2 ? Hand.right : (s.handSide == 0 ? Hand.left : Hand.right));
     wm = WindowManager(side: side);
     ctl = EditorController(
       app: app,
@@ -526,8 +533,15 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
   }
 
   /// Next and previous photo of [of] in the editable list (prefetch targets).
-  List<Photo> _neighborsOf(String of) {
+  List<Photo> _navigationPhotos(String photoId) {
     final list = _viewerPhotos;
+    if (!_desktop || !app.desktopSelection.contains(photoId)) return list;
+    final ids = app.desktopSelection.toSet();
+    return list.where((p) => ids.contains(p.id)).toList();
+  }
+
+  List<Photo> _neighborsOf(String of) {
+    final list = _navigationPhotos(of);
     final i = list.indexWhere((p) => p.id == of);
     if (i < 0 || list.length < 2) return const [];
     final n = list[(i + 1) % list.length], pv = list[(i - 1 + list.length) % list.length];
@@ -535,7 +549,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
   }
 
   void _go(int delta) {
-    final list = _viewerPhotos;
+    final list = _navigationPhotos(id);
     if (list.isEmpty) return;
     var i = list.indexWhere((p) => p.id == id);
     if (i < 0) i = 0;
@@ -604,7 +618,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
   Widget _artNow(Photo p, bool original) {
     if (engine.live) {
       final tex = original ? null : engine.gpuTextureId; // zero-copy texture (stage d) while it is live
-      if (tex != null) return Texture(textureId: tex, filterQuality: FilterQuality.medium);
+      if (tex != null) return macCaptureTexture(Texture(textureId: tex, filterQuality: FilterQuality.medium));
       final img = original ? (engine.original ?? engine.image) : engine.image;
       if (img != null) return RawImage(image: img, fit: BoxFit.cover);
       final pl = engine.placeholder;
@@ -655,7 +669,292 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
           },
           child: child!,
         ),
-        child: LayoutBuilder(builder: (context, cons) => _body(context, cons)),
+        child: _desktop ? _desktopEditor() : LayoutBuilder(builder: _body),
+      ),
+    );
+  }
+
+  double _thumbnailSize = .5;
+
+  Widget _desktopEditor() {
+    final c = context.c;
+    return Focus(
+      autofocus: true,
+      onKeyEvent: (_, event) {
+        final target = FocusManager.instance.primaryFocus?.context;
+        if (event is! KeyDownEvent || target?.findAncestorWidgetOfExactType<EditableText>() != null) {
+          return KeyEventResult.ignored;
+        }
+        final keys = HardwareKeyboard.instance;
+        final key = event.logicalKey;
+        if (keys.isMetaPressed && key == LogicalKeyboardKey.keyZ) {
+          if (keys.isShiftPressed) {
+            app.redo(id);
+          } else {
+            app.undo(id);
+          }
+        } else if (keys.isMetaPressed && keys.isAltPressed && key == LogicalKeyboardKey.keyR) {
+          setState(() => _showLibrary = !_showLibrary);
+        } else if (keys.isMetaPressed && key == LogicalKeyboardKey.keyE) {
+          app.saveOneToAlbum(ph);
+        } else if (!keys.isMetaPressed && key == LogicalKeyboardKey.arrowLeft) {
+          _go(-1);
+        } else if (!keys.isMetaPressed && key == LogicalKeyboardKey.arrowRight) {
+          _go(1);
+        } else if (key == LogicalKeyboardKey.backslash) {
+          ctl.toggleCompareA11y();
+        } else {
+          return KeyEventResult.ignored;
+        }
+        return KeyEventResult.handled;
+      },
+      child: LayoutBuilder(
+        builder: (context, bounds) {
+          final wide = bounds.maxWidth >= 1060;
+          final photos = _navigationPhotos(id);
+          ctl.controlsHome = true;
+          ctl.docked = true;
+          ctl.availableHeight = bounds.maxHeight;
+          ctl.hand.screenWidth = bounds.maxWidth;
+          ctl.local.headerInnerW = 320 - 2 * Sp.l;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) foldSync(ctl);
+          });
+          final stage = Expanded(
+            child: Column(
+              children: [
+                Expanded(
+                  child: Listener(
+                    onPointerSignal: (event) {
+                      if (event is PointerScrollEvent) {
+                        GestureBinding.instance.pointerSignalResolver.register(event, (_) {
+                          zoom.scaleStart(event.localPosition);
+                          zoom.scaleUpdate(event.localPosition, math.exp(-event.scrollDelta.dy / 240));
+                          zoom.scaleEnd(Offset.zero);
+                        });
+                      }
+                    },
+                    onPointerPanZoomStart: (e) => zoom.scaleStart(e.localPosition),
+                    onPointerPanZoomUpdate: (e) => zoom.scaleUpdate(e.localPosition, e.scale * math.exp(-e.pan.dy / 240)),
+                    onPointerPanZoomEnd: (_) => zoom.scaleEnd(Offset.zero),
+                    child: ColoredBox(
+                      key: const ValueKey('desktop-stage'),
+                      color: DC.darkTheme.stage,
+                      child: ListenableBuilder(
+                        listenable: engine,
+                        builder: (_, _) => engine.openFailure != null
+                            ? _openFailed(engine.openFailure!)
+                            : EditorGestureSurface(sink: ctl, child: _photoStage()),
+                      ),
+                    ),
+                  ),
+                ),
+                if (!wide && _showLibrary) SizedBox(height: 100, child: _desktopStrip(photos, false)),
+              ],
+            ),
+          );
+          return Stack(
+            children: [
+              Column(
+                children: [
+                  Material(
+                    color: c.surface,
+                    child: ListenableBuilder(
+                      listenable: Listenable.merge([app, app.editTick, ctl.compare, wm]),
+                      builder: (_, _) => SizedBox(
+                        height: 46,
+                        child: Row(
+                          children: [
+                            IconButton(
+                              tooltip: '返回照片',
+                              onPressed: () => Navigator.of(context).pop(),
+                              icon: const DIcon(DI.back, size: 19),
+                            ),
+                            Expanded(
+                              child: Text(
+                                ph.name,
+                                key: const ValueKey('desktop-filename'),
+                                overflow: TextOverflow.ellipsis,
+                                style: T.small(c.text, w: FontWeight.w600),
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: '裁切',
+                              onPressed: ctl.toggleCrop,
+                              isSelected: wm.focused?.group == EGroup.crop,
+                              icon: const DIcon(DI.crop, size: 17),
+                            ),
+                            TextButton.icon(
+                              onPressed: app.settings.autoProcess ? () => ctl.setAuto(!ph.edit.auto) : null,
+                              style: TextButton.styleFrom(foregroundColor: ph.edit.auto ? c.accent : c.text2),
+                              icon: const DIcon(DI.auto, size: 16),
+                              label: const Text('自动'),
+                            ),
+                            IconButton(
+                              tooltip: '撤销',
+                              onPressed: app.canUndo(id) ? () => app.undo(id) : null,
+                              icon: const DIcon(DI.undo, size: 17),
+                            ),
+                            IconButton(
+                              tooltip: '重做',
+                              onPressed: app.canRedo(id) ? () => app.redo(id) : null,
+                              icon: const DIcon(DI.redo, size: 17),
+                            ),
+                            IconButton(
+                              tooltip: '对比原片',
+                              isSelected: ctl.compare.value,
+                              onPressed: ctl.toggleCompareA11y,
+                              icon: const DIcon(DI.compare, size: 18),
+                            ),
+                            IconButton(key: _moreAnchorKey, tooltip: '更多', onPressed: () => _toggleMenu(const {}), icon: const DIcon(DI.more, size: 18)),
+                            const VerticalDivider(indent: 12, endIndent: 12),
+                            IconButton(
+                              tooltip: '显示或隐藏照片',
+                              isSelected: _showLibrary,
+                              onPressed: () => setState(() => _showLibrary = !_showLibrary),
+                              icon: const DIcon(DI.photos, size: 17),
+                            ),
+                            const SizedBox(width: 8),
+                            FilledButton.icon(
+                              onPressed: app.isSaving(id) ? null : () => app.saveOneToAlbum(ph),
+                              icon: const DIcon(DI.save, size: 16),
+                              label: const Text('导出 JPEG'),
+                            ),
+                            const SizedBox(width: 12),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  Divider(height: 1, color: c.sep),
+                  Expanded(
+                    child: Row(
+                      children: [
+                        SizedBox(width: 320, child: _desktopPanel()),
+                        VerticalDivider(width: 1, color: c.sep),
+                        stage,
+                        if (wide && _showLibrary) ...[
+                          VerticalDivider(width: 1, color: c.sep),
+                          SizedBox(width: (bounds.maxWidth * .185).clamp(192.0, 320.0), child: _desktopStrip(photos, true)),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              if (menuOpen) _menu(bounds.biggest, const []),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _desktopPanel() {
+    final c = context.c;
+    final mq = MediaQuery.of(context);
+    return ColoredBox(
+      color: c.surface,
+      child: MediaQuery(
+        data: mq.copyWith(textScaler: _PanelTextScaler(mq.textScaler)),
+        child: ListenableBuilder(
+          listenable: Listenable.merge([wm, ctl.edits, ctl.local, ctl.editingRow]),
+          builder: (_, _) {
+            final g = wm.focused?.group ?? EGroup.light;
+            return ListView(
+              padding: const EdgeInsets.fromLTRB(10, 14, 10, 16),
+              children: [
+                SizedBox(height: 94, child: HistogramCard(ctl: ctl)),
+                ListenableBuilder(
+                  listenable: engine,
+                  builder: (_, _) => ph.exif?.isNotEmpty == true
+                      ? Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 8),
+                          child: Text(ph.exif!, style: T.small(c.text2, tabular: true)),
+                        )
+                      : const SizedBox.shrink(),
+                ),
+                Divider(height: 20, color: c.sep),
+                FoldCatGrid(ctl: ctl),
+                Divider(height: 16, color: c.sep),
+                PanelHeaderOf(ctl: ctl, group: g, side: true, textScale: mq.textScaler.scale(13) / 13),
+                const SizedBox(height: 8),
+                SizedBox(height: 338, child: FoldWork(ctl: ctl)),
+                if (g == EGroup.local && localToolsShown(ctl)) SizedBox(height: 96, child: LocalToolStrip(ctl: ctl)),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _desktopStrip(List<Photo> photos, bool vertical) {
+    Widget tile(Photo p) => ListenableBuilder(
+      listenable: app.editTick,
+      builder: (_, _) => DesktopThumbnail(
+        photo: p,
+        selected: p.id == id,
+        onTap: () {
+          if (p.id != id) _switchTo(p);
+        },
+      ),
+    );
+    final size = ThumbnailSize(value: _thumbnailSize, onChanged: (v) => setState(() => _thumbnailSize = v));
+    if (!vertical) {
+      return Material(
+        color: context.c.surface,
+        child: Row(
+          children: [
+            Expanded(
+              child: ListView.separated(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.all(4),
+                itemCount: photos.length,
+                separatorBuilder: (_, _) => const SizedBox(width: 4),
+                itemBuilder: (_, i) => SizedBox(width: 86 + _thumbnailSize * 85, child: tile(photos[i])),
+              ),
+            ),
+            size,
+          ],
+        ),
+      );
+    }
+    return Material(
+      color: context.c.surface,
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(left: 10),
+            child: Row(
+              children: [
+                Text('照片', style: T.small(context.c.text, w: FontWeight.w600)),
+                const Spacer(),
+                size,
+              ],
+            ),
+          ),
+          const Divider(height: 1),
+          Expanded(
+            child: LayoutBuilder(
+              builder: (_, b) {
+                final count = (b.maxWidth / (86 + 120 * _thumbnailSize)).round().clamp(1, 4);
+                final width = (b.maxWidth - 12 - 4 * (count - 1)) / count;
+                return GridView.builder(
+                  padding: const EdgeInsets.all(6),
+                  itemCount: photos.length,
+                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: count,
+                    crossAxisSpacing: 4,
+                    mainAxisSpacing: 6,
+                    mainAxisExtent: width * .72 + 28,
+                  ),
+                  itemBuilder: (_, i) => tile(photos[i]),
+                );
+              },
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -1064,26 +1363,26 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
         final previous = neighbor(-1), next = neighbor(1);
         return AnimatedBuilder(animation: _t, builder: (context, _) {
         return Padding(
-          padding: _regionInset(),
+          padding: _desktop ? EdgeInsets.zero : _regionInset(),
           child: ZoomView(
           key: const ValueKey('zoom-stage'),
           controller: zoom,
           aspect: aspect,
-          frameOverride: _photoRect().size,
+          frameOverride: _desktop ? null : _photoRect().size,
           layoutMotion: _t,
           viewportKey: (p.id, engine.image, engine.placeholder, engine.gpuTextureId, original),
           previous: previous,
           next: next,
           verticalReveal: _plan.mode == FoldMode.column && !_plan.low && _plan.split == null
             ? EdgeInsets.only(top: math.max(0, _geoNow().region.top - _env!.pad.top), bottom: math.max(0, _env!.size.height - _env!.pad.bottom - _geoNow().region.bottom)) : null,
-          padding: _env?.photoPad ?? const EdgeInsets.all(12),
+          padding: _desktop ? const EdgeInsets.all(16) : _env?.photoPad ?? const EdgeInsets.all(12),
           onViewport: _onViewport,
           builder: (context, frame) {
             final showDetail = !original && engine.live && engine.detail != null && engine.detailRect != null;
             final r = engine.detailRect;
             // Morph the viewport while drawing every source at its true aspect ratio.
             final content = applyBoxFit(BoxFit.contain, Size(aspect, 1), frame).destination;
-            return FittedBox(key: const ValueKey('photo-content-contain'), fit: BoxFit.contain, child: SizedBox(width: content.width, height: content.height, child: Stack(fit: StackFit.expand, children: [
+            return KeyedSubtree(key: const ValueKey('editor-photo-frame'), child: FittedBox(key: const ValueKey('photo-content-contain'), fit: BoxFit.contain, child: SizedBox(width: content.width, height: content.height, child: Stack(fit: StackFit.expand, children: [
               Positioned.fill(child: imageLayer),
               if (showDetail)
                 Positioned(
@@ -1096,7 +1395,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
               if (showGrid) IgnorePointer(child: CustomPaint(painter: _ThirdsPainter(fine ? 6 : 3))),
               // 局部: the area's handles, painting and its red overlay, in the frame's own space (zoom / pan apply to it)
               if (localLayer != null) Positioned.fill(child: localLayer),
-            ])));
+            ]))));
           },
         ),
         );
@@ -1598,4 +1897,15 @@ class _PanelGeo {
 
   @override
   int get hashCode => Object.hash(region, panel, dock, place, open, group, collapsed, fit, surfaces?.info, surfaces?.work);
+}
+
+/// Shared mobile controls use 15–17 point body labels. Keep desktop labels compact
+/// while preserving the user's accessibility scaling.
+class _PanelTextScaler extends TextScaler {
+  const _PanelTextScaler(this.system);
+  final TextScaler system;
+  @override
+  double scale(double fontSize) => system.scale(math.min(13.0, fontSize));
+  @override
+  double get textScaleFactor => system.scale(13) / 13;
 }
