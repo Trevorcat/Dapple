@@ -346,7 +346,7 @@ class Ceramic {
     knobBottom: Color(0xFFF3F1EB),
     stage: Color(0xFFE5E5E4),
     text: Color(0xFF24221E),
-    text2: Color(0xFF6C6860),
+    text2: Color(0xFF66625A),
   );
 
   /// "Neutral black glaze": not warm; layered by depth and a thin bright edge instead of shadows.
@@ -360,7 +360,7 @@ class Ceramic {
     knobBottom: Color(0xFFD8D5CD),
     stage: Color(0xFF0D0D0D),
     text: Color(0xFFECEAE5),
-    text2: Color(0xFFA39F97),
+    text2: Color(0xFFADA9A1),
   );
 
   /// Knob shadow, light theme (MAT-03 0.3.2): no outline; a hair of shade hugging the knob, a contact shadow, a soft drop.

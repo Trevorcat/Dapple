@@ -23,8 +23,8 @@ Dapple 的转角是平滑的超椭圆，里外同心：内圆角 = 外圆角 −
 ## 1. 超椭圆
 
 - 上游原型用 CSS `corner-shape: superellipse(1.6)`。
-- Flutter（本仓库用的 SDK 3.47.8）有 `RoundedSuperellipseBorder` 与 `RSuperellipse`，文档把它描述为“iOS 风格的圆角矩形”。它与 CSS `superellipse(1.6)` 是否同一条曲线没有核对，也没有在真机上比较过。**这是一个需要上游回答的问题**：MAT-01 要的是“曲率连续”，还是“CSS 的那条具体曲线”？Dapple 先按“曲率连续”理解，用 `RoundedSuperellipseBorder`。
-- 回退：不支持或开销过高的地方（长列表里的缩略图、大面积裁剪）用普通 `RoundedRectangleBorder`，半径取同一数值。哪些地方回退，等真机测过再定；性能未测。
+- Flutter（本仓库用的 SDK 3.47.8）有 `RoundedSuperellipseBorder` 与 `RSuperellipse`，文档把它描述为“iOS 风格的圆角矩形”。它与 CSS `superellipse(1.6)` 是否同一条曲线没有核对，也没有在真机上比较过。已定：`RoundedSuperellipseBorder` 算作曲率连续，满足 MAT-01；不要求与 CSS 那条具体曲线逐点相同。
+- 回退：不支持或开销过高的地方（长列表里的缩略图、大面积裁剪）用普通 `RoundedRectangleBorder`，半径取同一数值。已定：网格缩略图为性能可以回退到普通圆角；其余用超椭圆。性能未测，以帧预算为准。
 - 照片本身（缩略图、舞台里的照片）不用超椭圆裁剪，用普通圆角或不裁，避免对照片内容多一次异形裁剪。
 
 ## 2. 圆角表（外 / 间距 / 内）
