@@ -241,7 +241,7 @@ class PhotoTile extends StatelessWidget {
     }
     if (photo.processing) return const Dot(Fx.onPhoto, size: 10, hollow: true);
     if (photo.flag) return const Dot(Fx.amber, size: 10, ring: true);
-    if (photo.edit.isAdjusted) return const Dot(Fx.adjusted, size: 10, ring: true);
+    if (photo.edit.isAdjusted) return const ChangedDot(size: 8);
     return const SizedBox.shrink();
   }
 }

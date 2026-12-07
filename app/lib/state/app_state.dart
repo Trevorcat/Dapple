@@ -56,7 +56,9 @@ part 'desktop_ftp_exports.dart';
 
 
 /// A transient message (Snackbar on Android). Single instance, newest replaces older
-/// (requirements 3.3). [actionLabel] toasts stay 8 s, plain ones 2.4 s.
+/// (requirements 3.3). [actionLabel] toasts stay 8 s, plain ones 2.4 s (ux/recovery-feedback.md C1: the code had 4000 ms for years while this
+/// comment said 8 s; the comment was right). The timer pauses while the user works in the area the action came from (see [AppState.toastHolds]).
+/// Whatever the timer does, the same step stays reachable from the top bar (edit undo) or 最近删除.
 class Toast {
   Toast(this.message, {this.actionLabel, this.onAction}) : id = _n++;
   static int _n = 0;
@@ -64,7 +66,7 @@ class Toast {
   final String message;
   final String? actionLabel;
   final FutureOr<void> Function()? onAction;
-  Duration get duration => Duration(milliseconds: actionLabel != null ? 4000 : 2400);
+  Duration get duration => Duration(milliseconds: actionLabel != null ? 8000 : 2400);
 }
 
 /// A day section of the home grid.
@@ -280,6 +282,9 @@ class AppState extends ChangeNotifier {
 
   // ---------------------------------------------------------------- toasts
   Toast? toast;
+
+  /// Pointers currently down in the area the toast's action came from ([ToastPauseRegion]); while > 0 the toast's timer is paused.
+  final ValueNotifier<int> toastHolds = ValueNotifier(0);
   void showToast(String message, {String? actionLabel, FutureOr<void> Function()? onAction}) {
     toast = Toast(message, actionLabel: actionLabel, onAction: onAction);
     notifyListeners();

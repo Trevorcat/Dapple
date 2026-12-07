@@ -1364,7 +1364,8 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
         return AnimatedBuilder(animation: _t, builder: (context, _) {
         return Padding(
           padding: _desktop ? EdgeInsets.zero : _regionInset(),
-          child: ZoomView(
+          // a finger on the photo pauses the undo toast (EDT-05: the user is still working where the action came from)
+          child: ToastPauseRegion(app: app, child: ZoomView(
           key: const ValueKey('zoom-stage'),
           controller: zoom,
           aspect: aspect,
@@ -1397,7 +1398,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
               if (localLayer != null) Positioned.fill(child: localLayer),
             ]))));
           },
-        ),
+        )),
         );
         });
       },
