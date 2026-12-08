@@ -800,7 +800,7 @@ void main() {
   });
 
   group('camera FTP settings', () {
-    testWidgets('section: switch, address, credentials, A7R V card', (tester) async {
+    testWidgets('section: switch, address, credentials, FTP setup card', (tester) async {
       final (app, _) = await _open(tester);
       app.ftpAddresses = [LocalAddress('wlan0', '192.168.1.23')];
       await tester.tap(find.byKey(const ValueKey('nav-2')));
@@ -816,7 +816,7 @@ void main() {
       expect(find.text('2121'), findsWidgets);
       expect(find.text('dapple'), findsWidgets);
       expect(find.textContaining(app.settings.ftpPass), findsWidgets);
-      expect(find.text('α7R V 的 FTP 设置'), findsOneWidget);
+      expect(find.text('相机的 FTP 设置'), findsOneWidget);
       await shot(tester, 'settings_ftp');
       await tester.tap(find.byKey(const ValueKey('sw-ftp')));
       await _settle(tester);

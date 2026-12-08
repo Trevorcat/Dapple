@@ -172,6 +172,8 @@ class FakeCameraDriver implements CameraDriver {
   final writes = <ReceiverTarget>[];
 
   @override
+  ImportGuide? importGuide;
+  @override
   List<SetupStep> get setupSteps => const [
     SetupStep('find', '找到相机'),
     SetupStep('pair', '配对'),

@@ -53,6 +53,18 @@ class SonyDriver implements CameraDriver {
   );
 
   @override
+  ImportGuide get importGuide => const ImportGuide(
+    title: 'Sony：批量补传未传照片',
+    serverMenuPath: '网络 › FTP 传输功能 › 服务器设置',
+    steps: [
+      '在相机中配置上面的 FTP 地址和账号，并将“网络 → FTP传输 → FTP传输功能 → FTP功能”设为“开”。',
+      '打开“网络 → FTP传输 → FTP传输功能 → FTP传输”。双卡时，可先在“播放 → 播放目标 → 多个媒体卡播放设置”选择插槽。',
+      '“目标组”选所需日期、文件夹或媒体；“静态影像/动态影像”选“仅静态影像”；“传输状态”选“仅未传输”，再按“确定”确认传输。菜单选项随机型和固件变化。',
+    ],
+    note: '“仅未传输”使用相机自己的传输标记，也包括传输失败的照片；它不是 Dapple 中尚未导入的照片列表。',
+  );
+
+  @override
   List<SetupStep> get setupSteps => const [
     SetupStep('find', '找到相机'),
     SetupStep('pair', '配对'),

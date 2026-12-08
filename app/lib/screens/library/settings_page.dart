@@ -141,6 +141,10 @@ class _SettingsPageState extends State<SettingsPage> {
     final addr = app.ftpAddresses;
     final main = preferredAddress(addr);
     final host = main?.ip ?? '手机 IP';
+    // The paired camera's driver names the brand and its menu path; unpaired, the copy stays generic.
+    final cam = app.cameraOrNull?.state.details;
+    final ftpSetupTitle = cam != null && cam.paired ? '${cam.brand} 的 FTP 设置' : '相机的 FTP 设置';
+    final ftpMenuPath = cam != null && cam.paired ? cam.importGuide?.serverMenuPath : null;
     final status = !app.ftpRunning
         ? (app.ftpError != null ? '无法启动 · ${app.ftpError}' : '已关闭')
         : app.ftpClients > 0
@@ -192,9 +196,9 @@ class _SettingsPageState extends State<SettingsPage> {
           padding: const EdgeInsets.all(Sp.l),
           decoration: BoxDecoration(color: c.surface, borderRadius: BorderRadius.circular(Rd.card)),
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text('α7R V 的 FTP 设置', style: T.body17(c.text, w: FontWeight.w500)),
+            Text(ftpSetupTitle, style: T.body17(c.text, w: FontWeight.w500)),
             const SizedBox(height: Sp.s),
-            Text('网络 › FTP 传输功能 › 服务器设置', style: T.smallL(c.text2)),
+            Text(ftpMenuPath ?? '相机的 FTP 传输功能 › 服务器设置', style: T.smallL(c.text2)),
             const SizedBox(height: 4),
             Text('主机名 $host　端口 ${s.ftpPort}', style: T.body(c.text, tabular: true)),
             Text('用户 ${s.ftpUser}　密码 ${s.ftpPass}', style: T.body(c.text, tabular: true)),

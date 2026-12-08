@@ -114,6 +114,11 @@ class _WirelessImportSheetState extends State<_WirelessImportSheet>
           : app.ftpAuthenticated > 0
           ? '相机已连接，等待发送'
           : '接收已开启，等待相机连接';
+      // The paired camera's driver provides its own menu steps; without one
+      // the wording stays brand-free.
+      final guide = app.cameraOrNull?.state.details.importGuide;
+      final steps = guide?.steps ??
+          const ['在相机的 FTP 传输菜单中填写上面的地址和账号，并开启 FTP 功能。', '在相机上选择要发送的照片并开始传输；菜单选项随机型和固件变化。'];
       Widget field(String label, String value, {Widget? action}) => Padding(
         padding: const EdgeInsets.symmetric(vertical: 6),
         child: Column(
@@ -157,7 +162,7 @@ class _WirelessImportSheetState extends State<_WirelessImportSheet>
               const SizedBox(height: 8),
               SecondaryButton(
                 '管理相机连接',
-                key: const ValueKey('wireless-sony-setup'),
+                key: const ValueKey('wireless-camera-setup'),
                 onPressed: () => openCameraSetup(context, app),
               ),
               const SizedBox(height: 8),
@@ -224,32 +229,21 @@ class _WirelessImportSheetState extends State<_WirelessImportSheet>
               ),
               const Divider(height: 24),
               Text(
-                'Sony：批量补传未传照片',
+                guide?.title ?? '批量补传未传照片',
                 style: T.body17(c.text, w: FontWeight.w600),
               ),
               Column(
-                key: const ValueKey('wireless-sony-steps'),
+                key: const ValueKey('wireless-camera-steps'),
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    '1. 在相机中配置上面的 FTP 地址和账号，并将“网络 → FTP传输 → FTP传输功能 → FTP功能”设为“开”。',
-                    style: T.bodyL(c.text),
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    '2. 打开“网络 → FTP传输 → FTP传输功能 → FTP传输”。双卡时，可先在“播放 → 播放目标 → 多个媒体卡播放设置”选择插槽。',
-                    style: T.bodyL(c.text),
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    '3. “目标组”选所需日期、文件夹或媒体；“静态影像/动态影像”选“仅静态影像”；“传输状态”选“仅未传输”，再按“确定”确认传输。菜单选项随机型和固件变化。',
-                    style: T.bodyL(c.text),
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    '“仅未传输”使用相机自己的传输标记，也包括传输失败的照片；它不是 Dapple 中尚未导入的照片列表。',
-                    style: T.bodyL(c.text2),
-                  ),
+                  for (var i = 0; i < steps.length; i++) ...[
+                    if (i > 0) const SizedBox(height: 8),
+                    Text('${i + 1}. ${steps[i]}', style: T.bodyL(c.text)),
+                  ],
+                  if (guide?.note != null) ...[
+                    const SizedBox(height: 8),
+                    Text(guide!.note!, style: T.bodyL(c.text2)),
+                  ],
                 ],
               ),
               const SizedBox(height: 12),

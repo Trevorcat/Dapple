@@ -1,5 +1,6 @@
 import 'package:dapple/screens/home/import_flow.dart';
 import 'package:dapple/screens/home/conn_card.dart';import 'package:dapple/camera/receiver/ftp_backend.dart';
+import 'package:dapple/camera/session/camera_session.dart';
 import 'package:dapple/state/app_state.dart';
 import 'package:dapple/theme/tokens.dart';
 import 'package:flutter/material.dart';
@@ -7,7 +8,18 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:dapple/camera/net/local_network.dart';
 
+import 'support/camera_fakes.dart';
 import 'support/harness.dart';
+
+/// A demo app whose camera session (default Sony driver) provides the guide.
+class _App extends AppState {
+  _App(this.session) : super.demo();
+  final CameraSession session;
+  @override
+  CameraSession? get cameraOrNull => session;
+}
+
+class _Platform extends TestPlatform {}
 
 void main() {
   testWidgets(
@@ -68,7 +80,7 @@ void main() {
       t,
     ) async {
       useWindow(t, variant.$1);
-      final app = AppState.demo();
+      final app = _App(buildSession(platform: _Platform()));
       await t.pumpWidget(
         MaterialApp(
           theme: buildTheme(Brightness.light),
@@ -103,7 +115,7 @@ void main() {
       await t.pumpAndSettle();
       expect(app.ftpRunning, isTrue);
       expect(app.settings.ftpEnabled, isTrue);
-      final guide = find.byKey(const ValueKey('wireless-sony-steps'));
+      final guide = find.byKey(const ValueKey('wireless-camera-steps'));
       await t.ensureVisible(guide);
       expect(find.textContaining('仅未传输'), findsWidgets);
       expect(find.textContaining('不支持远程浏览'), findsOneWidget);

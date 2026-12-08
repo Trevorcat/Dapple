@@ -164,6 +164,7 @@ class CameraSession extends ChangeNotifier {
     brand: _core.driver.displayName,
     capabilities: _core.driver.capabilities,
     setupSteps: _core.driver.setupSteps,
+    importGuide: _core.driver.importGuide,
     devices: List.unmodifiable(_setup.devices),
     slots: _setup.slotList,
     slot: _setup.slot,

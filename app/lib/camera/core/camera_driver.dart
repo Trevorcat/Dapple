@@ -87,6 +87,29 @@ class SetupStep {
   final String id, title;
 }
 
+/// How to send photos the camera already holds, from the camera's own menus.
+/// Copy only: the app never browses or pulls from the camera.
+class ImportGuide {
+  const ImportGuide({
+    required this.title,
+    required this.steps,
+    this.note,
+    this.serverMenuPath,
+  });
+
+  /// Heading of the guide (names the brand or camera line).
+  final String title;
+
+  /// Numbered steps, in order (without numbers).
+  final List<String> steps;
+
+  /// A closing remark in secondary style.
+  final String? note;
+
+  /// Where the FTP server entry lives in the camera's menus.
+  final String? serverMenuPath;
+}
+
 /// Everything brand-specific about talking to a camera. The session, the
 /// viewfinder and the screens know only this interface; each brand lives in
 /// `camera/vendors/<brand>/`.
@@ -94,6 +117,10 @@ abstract class CameraDriver {
   String get id;
   String get displayName;
   CameraCapabilities get capabilities;
+
+  /// The camera's own menu steps for sending already-shot photos (null: the
+  /// app shows generic wording).
+  ImportGuide? get importGuide;
 
   /// The steps of first-time setup, in order (find, pair, done ...).
   List<SetupStep> get setupSteps;

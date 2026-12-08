@@ -118,9 +118,14 @@ void main() {
         expect(hit, isNull, reason: '${rel(f)} names a brand: ${hit?.group(0)}');
       }
     }
-    // The camera screens and the home card. (wireless_import_sheet.dart is a
-    // hand-written Sony import guide that predates drivers; it imports no camera code.)
-    for (final f in [...dartFiles('lib/screens/camera'), File('lib/screens/home/conn_card.dart'), File('lib/screens/home/camera_flow.dart')]) {
+    // The camera screens, the home card, the wireless import sheet and the FTP settings page.
+    for (final f in [
+      ...dartFiles('lib/screens/camera'),
+      File('lib/screens/home/conn_card.dart'),
+      File('lib/screens/home/camera_flow.dart'),
+      File('lib/screens/home/wireless_import_sheet.dart'),
+      File('lib/screens/library/settings_page.dart'),
+    ]) {
       final text = f.readAsStringSync();
       final hit = word.firstMatch(text);
       expect(hit, isNull, reason: '${rel(f)} names a brand: ${hit?.group(0)}');

@@ -2,7 +2,7 @@ import '../core/camera_driver.dart';
 import '../core/capabilities.dart';
 import '../net/camera_route.dart';
 
-export '../core/camera_driver.dart' show CameraDevice, CameraSlot, SetupStep;
+export '../core/camera_driver.dart' show CameraDevice, CameraSlot, ImportGuide, SetupStep;
 export '../core/capabilities.dart';
 
 /// What the user can do about a failure.
@@ -15,6 +15,7 @@ class CameraDetails {
     this.brand = '',
     this.capabilities = const CameraCapabilities(),
     this.setupSteps = const [],
+    this.importGuide,
     this.devices = const [],
     this.slots = const [],
     this.slot,
@@ -36,6 +37,9 @@ class CameraDetails {
   final String brand;
   final CameraCapabilities capabilities;
   final List<SetupStep> setupSteps;
+
+  /// The driver's menu steps for sending photos from the camera, if it has them.
+  final ImportGuide? importGuide;
   final List<CameraDevice> devices;
   final List<CameraSlot> slots;
   final int? slot;
