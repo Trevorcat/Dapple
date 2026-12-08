@@ -6,6 +6,14 @@ import '../net/local_network.dart';
 
 /// Everything remembered about one paired camera. Secrets (Wi-Fi password,
 /// FTP profile) live in the platform keystore, never in preferences.
+///
+/// Generic meaning of the fields: [device] (which driver and which camera),
+/// [slot] (the camera's numbered server entry in use, see [CameraSlot]),
+/// [ssid]/[password] (the network the camera is told to join), [serverHost]
+/// (this phone's address on it), [cameraHost] (the camera's last verified
+/// address). [apProfile] and [ftpProfile] are opaque fingerprints of what was last
+/// written into the camera: core only compares them for equality, only the
+/// driver and the provisioning code give them meaning.
 class CameraProfile {
   const CameraProfile({
     this.device,

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:typed_data';
 
 /// Generic PTP/IP framing: packets and a bounded reader that survives any
@@ -12,6 +13,48 @@ class PtpPacket {
       ..setUint32(0, 8 + payload.length, Endian.little)
       ..setUint32(4, type, Endian.little);
     return Uint8List.fromList([...b.buffer.asUint8List(), ...payload]);
+  }
+}
+
+/// Received bytes as the chunks the socket delivered: nothing is copied on
+/// arrival (live-view frames are hundreds of KB, arriving in small pieces) and
+/// [take] copies exactly the bytes asked for, once.
+class _ChunkBuffer {
+  final Queue<Uint8List> _chunks = Queue();
+  int _offset = 0; // consumed bytes of the first chunk
+  int length = 0;
+
+  bool get isEmpty => length == 0;
+
+  void add(List<int> data) {
+    if (data.isEmpty) return;
+    _chunks.add(data is Uint8List ? data : Uint8List.fromList(data));
+    length += data.length;
+  }
+
+  Uint8List take(int n) {
+    final out = Uint8List(n);
+    var filled = 0;
+    while (filled < n) {
+      final head = _chunks.first;
+      final available = head.length - _offset;
+      final count = available < n - filled ? available : n - filled;
+      out.setRange(filled, filled + count, head, _offset);
+      filled += count;
+      _offset += count;
+      if (_offset == head.length) {
+        _chunks.removeFirst();
+        _offset = 0;
+      }
+    }
+    length -= n;
+    return out;
+  }
+
+  void clear() {
+    _chunks.clear();
+    _offset = 0;
+    length = 0;
   }
 }
 
@@ -31,7 +74,7 @@ class PtpByteReader {
           if (!closed.isCompleted) closed.complete();
           unawaited(_sub.cancel());
         } else {
-          _buffer.addAll(b);
+          _buffer.add(b);
         }
         _wake();
       },
@@ -51,7 +94,7 @@ class PtpByteReader {
   final Duration timeout;
   final int maxBytes;
   late final StreamSubscription<List<int>> _sub;
-  final List<int> _buffer = [];
+  final _buffer = _ChunkBuffer();
   Completer<void>? _waiting;
   bool ended = false;
   Object? error;
@@ -81,9 +124,7 @@ class PtpByteReader {
       _waiting = Completer<void>();
       await _waiting!.future.timeout(remaining);
     }
-    final b = Uint8List.fromList(_buffer.sublist(0, n));
-    _buffer.removeRange(0, n);
-    return b;
+    return _buffer.take(n);
   }
 
   Future<PtpPacket> packet() async {

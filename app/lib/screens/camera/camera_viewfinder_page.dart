@@ -83,10 +83,10 @@ class _CameraViewfinderPageState extends State<CameraViewfinderPage> {
     final live = s.phase == ViewfinderPhase.streaming;
     return [
       for (final item in second ? s.settings.secondLayer : s.settings.firstLayer)
-        if (caps.readable.contains(item.key))
+        if (caps.reads(item.key))
           DockEntry(
             item,
-            settable: live && item.writable && caps.settable.contains(item.key),
+            settable: live && item.writable && caps.writes(item.key),
             pending: s.settingsPending.containsKey(item.key),
           ),
     ];

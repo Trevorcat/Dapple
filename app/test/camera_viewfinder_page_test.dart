@@ -12,6 +12,7 @@ import 'support/camera_shots.dart';
 import 'support/fake_camera.dart';
 import 'support/harness.dart';
 
+final _film = SettingKey.vendor('fake.filmSimulation');
 const phone412 = Size(412, 915), phone360 = Size(360, 780), outer351 = Size(351, 805);
 const inner904 = Size(904, 832), land805 = Size(805, 351);
 
@@ -176,7 +177,7 @@ void main() {
   });
 
   testWidgets('a driver without half press, touch focus or settable values gets a plain shutter and read-only dock', (t) async {
-    final rig = await open(t, phone412, caps: () => const CameraCapabilities(
+    final rig = await open(t, phone412, caps: () => CameraCapabilities(
       readable: {SettingKey.shutter, SettingKey.iso},
       liveView: true,
     ));
@@ -282,6 +283,41 @@ void main() {
     expect(rig.link.log.where((l) => l != 'refresh'), ['half', 'cancel']);
     expect(rig.link.closed, isTrue);
     await g.up();
+  });
+
+  testWidgets('a brand-specific setting renders in the dock like any other and is writable through its key', (t) async {
+    final film = _film;
+    final settings = fakeSettings(extra: [
+      CameraSetting(
+        key: film,
+        label: '胶片模拟',
+        raw: 1,
+        value: 'Velvia',
+        options: const [SettingOption(0, 'Provia'), SettingOption(1, 'Velvia'), SettingOption(2, 'Astia')],
+        writable: true,
+      ),
+    ]);
+    final rig = await open(
+      t,
+      phone412,
+      settings: settings,
+      caps: () => CameraCapabilities(
+        readable: {SettingKey.shutter, SettingKey.aperture, SettingKey.iso},
+        settable: {SettingKey.shutter},
+        liveView: true,
+        vendorSettings: [VendorSetting(_film, '胶片模拟')],
+      ),
+    );
+    expect(rig.controller.value.settings.byKey(film)?.value, 'Velvia');
+    await t.tap(find.byKey(const ValueKey('vf-more')));
+    await t.pump(const Duration(milliseconds: 250));
+    final row = find.byKey(const ValueKey('menu-fake.filmSimulation'));
+    expect(row, findsOneWidget);
+    expect(find.descendant(of: row, matching: find.text('胶片模拟')), findsOneWidget);
+    expect(find.descendant(of: row, matching: find.text('Velvia')), findsOneWidget);
+    await t.tap(row);
+    await t.pump(const Duration(milliseconds: 250));
+    expect(find.text('Astia'), findsWidgets, reason: 'the strip offers the camera own options');
   });
 }
 

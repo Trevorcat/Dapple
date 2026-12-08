@@ -1,13 +1,47 @@
-/// The settings every camera maps its own properties onto.
-enum SettingKey {
-  shutter,
-  aperture,
-  iso,
-  exposureComp,
-  whiteBalance,
-  focusMode,
-  driveMode,
-  fileFormat,
+/// Which setting a value belongs to. The eight common settings below exist on
+/// every camera and have a fixed place in the dock; a brand adds its own
+/// without touching this file: `SettingKey.vendor('brand.filmSimulation')` (the
+/// id is namespaced by the brand). Keys compare by identity: the common ones are
+/// constants and `vendor` returns the same object for the same id.
+final class SettingKey {
+  const SettingKey._(this.id, this.rank);
+
+  static const shutter = SettingKey._('shutter', 0);
+  static const aperture = SettingKey._('aperture', 1);
+  static const iso = SettingKey._('iso', 2);
+  static const exposureComp = SettingKey._('exposureComp', 3);
+  static const whiteBalance = SettingKey._('whiteBalance', 4);
+  static const focusMode = SettingKey._('focusMode', 5);
+  static const driveMode = SettingKey._('driveMode', 6);
+  static const fileFormat = SettingKey._('fileFormat', 7);
+
+  /// The common settings, in dock order.
+  static const common = [shutter, aperture, iso, exposureComp, whiteBalance, focusMode, driveMode, fileFormat];
+
+  static const _firstVendorRank = 100;
+  static final _vendor = <String, SettingKey>{};
+
+  /// A brand's own setting (film simulation, picture profile ...). [id] must be
+  /// namespaced (`brand.name`) so two brands never collide.
+  factory SettingKey.vendor(String id) {
+    if (!id.contains('.') || id.startsWith('.') || id.endsWith('.')) {
+      throw ArgumentError.value(id, 'id', 'a vendor setting id is namespaced: brand.name');
+    }
+    return _vendor.putIfAbsent(id, () => SettingKey._(id, _firstVendorRank + _vendor.length));
+  }
+
+  final String id;
+
+  /// Order of appearance: common keys 0-7, vendor keys after them in the order they were first named.
+  final int rank;
+  bool get isCommon => rank < _firstVendorRank;
+
+  /// Common keys shown on the dock's first layer (shutter ... white balance).
+  bool get firstLayer => rank <= whiteBalance.rank;
+
+  String get name => id;
+  @override
+  String toString() => 'SettingKey($id)';
 }
 
 /// One value the camera allows for a setting; [raw] is the camera's own
@@ -85,13 +119,13 @@ class CameraSettings {
   /// Shutter, aperture, ISO, exposure compensation, white balance.
   List<CameraSetting> get firstLayer => [
     for (final s in items)
-      if (s.key.index <= SettingKey.whiteBalance.index) s,
+      if (s.key.firstLayer) s,
   ];
 
-  /// Focus mode, drive mode, file format.
+  /// Focus mode, drive mode, file format, then the brand's own settings.
   List<CameraSetting> get secondLayer => [
     for (final s in items)
-      if (s.key.index > SettingKey.whiteBalance.index) s,
+      if (!s.key.firstLayer) s,
   ];
 }
 

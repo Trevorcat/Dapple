@@ -104,6 +104,7 @@ class SonySettings {
     SettingKey.focusMode => _focus[raw] == null ? '其他' : SettingLabels.focus(_focus[raw]!),
     SettingKey.driveMode => _drive[raw] == null ? '其他' : SettingLabels.drive(_drive[raw]!),
     SettingKey.fileFormat => _file[raw] == null ? '其他' : SettingLabels.fileFormat(_file[raw]!),
+    _ => '', // not a Sony setting
   };
 
   /// Sony packs numerator and denominator into two uint16s; 0 is bulb.

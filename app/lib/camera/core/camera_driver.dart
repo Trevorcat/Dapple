@@ -12,7 +12,9 @@ class CameraDevice {
   final String driverId;
 }
 
-/// One server entry stored in the camera.
+/// One numbered server entry stored in the camera: a place where the camera
+/// keeps "push photos to this host" settings. A brand without such a list
+/// reports no slots; one with a single entry reports slot 1.
 class CameraSlot {
   const CameraSlot(this.number, this.label);
 
@@ -34,7 +36,9 @@ enum DriverPhase {
   failed,
 }
 
-/// Where the phone's receiver is, as written into the camera.
+/// Where the phone's receiver is, as written into the camera: which of its
+/// [CameraSlot]s to use and the FTP host, port and login to push to. How a
+/// brand stores that is its driver's business.
 class ReceiverTarget {
   const ReceiverTarget({
     required this.slot,

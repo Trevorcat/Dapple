@@ -21,6 +21,7 @@ CameraSettings fakeSettings({
   bool shutterWritable = true,
   String mode = 'A',
   String focus = 'AF-S',
+  List<CameraSetting> extra = const [],
 }) {
   CameraSetting s(SettingKey key, int raw, String value, List<String> names,
       {bool writable = true, String? reason}) {
@@ -47,6 +48,7 @@ CameraSettings fakeSettings({
       s(SettingKey.focusMode, 1, focus, ['MF', 'AF-S', 'AF-C']),
       s(SettingKey.driveMode, 0, '单拍', ['单拍', '连拍'], writable: false),
       s(SettingKey.fileFormat, 1, 'RAW', ['JPEG', 'RAW', 'RAW + JPEG']),
+      ...extra,
     ],
     exposureMode: mode,
     isMovie: movie,
