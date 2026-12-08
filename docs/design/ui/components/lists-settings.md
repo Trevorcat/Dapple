@@ -63,7 +63,7 @@ updated: 2026-12-07
 
 ## 实现契约
 
-**实现说明（Flutter，2026-12-08）。** 本步骤**没有**写 `CeramicCard` / `SettingsRow`：设置页与连接卡的版式不在“基础步骤”范围内，它们只通过 `DC` 换了色（卡面是陶瓷釉面中段，行分隔线是文档的 1 dp 暖灰 / 白 7 %）。`Pressable`（整行点击用 `delayInScrollable` 的自动判断，即在列表里延迟 50 ms 再压）与 `ChangedDot`、`DSwitch` 已可用，页面改版时直接拼。未验证：长列表里每行一个 `Listener` 的开销。
+**实现说明（Flutter，2026-12-08，步骤 D 更新）。** `lib/widgets/settings_row.dart` 的 `SettingsRow` 是行：整行是命中区（最小高 52），按下时行内用凹槽色淡入（圆角 20 = 卡圆角 26 − 内边距 6，同心），`MergeSemantics` 把标题、副文字与开关合成一个读屏节点；`SettingsDivider` 是 1 dp 分隔线（与行同样内缩 10）。卡由页面用 `CeramicSurface(radius: 26, padding: 6)` 拼，最宽 600 居中；分区标题在卡外。凹槽输入框是 `widgets/material/ceramic_field.dart` 的 `CeramicField`（标签在上，输入在凹槽里，错误行是 liveRegion）。设置页（`settings_page.dart`）、macOS 的接收设置、相机管理面板的行都用它们。仍未验证：长列表里每行一个 `Listener` 的开销。
 
 ## 示例与反例
 

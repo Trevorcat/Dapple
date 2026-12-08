@@ -368,13 +368,14 @@ class _PublishPageState extends State<PublishPage> {
     );
     final where = <Widget>[
       _strip_(),
+      // the failure sits right under the photos it is about, where the marked thumbnail is (not below the fold)
+      if (_failed.isNotEmpty) ...[const SizedBox(height: 12), _failureCard()],
       const SizedBox(height: Sp.xl),
       Semantics(header: true, child: Text('发到哪里', style: T.small(c.text2, w: FontWeight.w600))),
       const SizedBox(height: 8),
       _presetGrid(),
     ];
     final how = <Widget>[
-      if (_failed.isNotEmpty) ...[_failureCard(), const SizedBox(height: 12)],
       // warnings first: they are what changes the decision (over the limit, a preview-only photo), so they must not sit below the fold
       for (final w in _warnings()) ...[_WarnCard(w), const SizedBox(height: 12)],
       _infoCard(),
@@ -453,7 +454,7 @@ class _PublishPageState extends State<PublishPage> {
                 decoration: failed ? BoxDecoration(border: Border.all(color: c.danger, width: 2), borderRadius: BorderRadius.circular(Rd.thumb)) : const BoxDecoration(),
                 child: ClipRRect(borderRadius: BorderRadius.circular(Rd.thumb), child: PhotoArt(ph, cacheWidth: 400)),
               )),
-              Positioned(left: 6, top: 6, child: _disc(Text('${i + 1}', style: T.cap(c.text, w: FontWeight.w600)), d: 24)),
+              Positioned(left: 6, top: 6, child: _disc(Text('${i + 1}', textScaler: TextScaler.noScaling, style: T.cap(c.text, w: FontWeight.w600)), d: 24)),
               if (failed) Positioned(left: 6, right: 6, top: 34, child: Center(child: _disc(DIcon(DI.warn, size: 16, color: c.danger), d: 24))),
               Positioned(
                   right: -4,
@@ -486,7 +487,11 @@ class _PublishPageState extends State<PublishPage> {
       label: '平台预设',
       container: true,
       child: LayoutBuilder(builder: (context, cons) {
-        final w = TileGrid.tileWidth(cons.maxWidth, 3, max: double.infinity);
+        // two columns once the text is large (three would cut the platform names)
+        final big = MediaQuery.textScalerOf(context).scale(15) / 15 > 1.3;
+        final w = TileGrid.tileWidth(cons.maxWidth, big ? 2 : 3, max: double.infinity);
+        // the tile grows with the text size (at 200 % the two lines no longer fit in 64 dp)
+        final th = (64 * math.max(1.0, MediaQuery.textScalerOf(context).scale(15) / 15 * 0.92)).toDouble();
         // the shared tile (audit U7): text tiles; the chosen preset is the raised block
         return TileGrid(alignment: WrapAlignment.start, children: [
           for (final p in presets)
@@ -498,7 +503,7 @@ class _PublishPageState extends State<PublishPage> {
               alignStart: true,
               fill: c.surface,
               width: w,
-              height: 64,
+              height: th,
               state: p == _preset ? TileState.selected : TileState.normal,
               semantics: '${p.name}，${p.spec}',
               onTap: () => _pick(p),
@@ -579,8 +584,8 @@ class _PublishPageState extends State<PublishPage> {
         ),
         const SizedBox(height: 8),
         Wrap(spacing: 8, children: [
-          ActionChip32('重试这 ${_failed.length} 张', key: const ValueKey('failed-retry'), onPressed: () => _run(_exportFallback)),
-          if (ok > 0) ActionChip32('跳过，只发其余 $ok 张', key: const ValueKey('failed-skip'), onPressed: _skipFailed),
+          IntrinsicWidth(child: ActionChip32('重试这 ${_failed.length} 张', key: const ValueKey('failed-retry'), onPressed: () => _run(_exportFallback))),
+          if (ok > 0) IntrinsicWidth(child: ActionChip32('跳过，只发其余 $ok 张', key: const ValueKey('failed-skip'), onPressed: _skipFailed)),
         ]),
       ]),
     );
@@ -643,22 +648,26 @@ class _PublishPageState extends State<PublishPage> {
                 Text(ratioName(ratios.first), key: const ValueKey('row-ratio-value'), style: T.body17(c.text2, w: FontWeight.w400)),
               ]))
         else if (ratios.length <= 3)
-          shell(
-              'row-ratio',
-              Row(children: [
-                Expanded(child: Text('比例', style: T.body17(c.text))),
-                const SizedBox(width: Sp.m),
-                SizedBox(
-                  width: 64.0 * ratios.length + 40,
-                  child: DSegmented(
-                    key: const ValueKey('seg-ratio'),
-                    semanticsLabel: '比例',
-                    labels: [for (final r in ratios) ratioName(r)],
-                    index: math.max(0, ratios.indexOf(_ratio)),
-                    onChanged: (i) => setState(() => _ratio = ratios[i]),
-                  ),
-                ),
-              ]))
+          () {
+            final seg = DSegmented(
+              key: const ValueKey('seg-ratio'),
+              semanticsLabel: '比例',
+              labels: [for (final r in ratios) ratioName(r)],
+              index: math.max(0, ratios.indexOf(_ratio)),
+              onChanged: (i) => setState(() => _ratio = ratios[i]),
+            );
+            // large text: the segments get their own line under the label instead of being squeezed beside it
+            final stacked = MediaQuery.textScalerOf(context).scale(15) / 15 > 1.3;
+            return shell(
+                'row-ratio',
+                stacked
+                    ? Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [Text('比例', style: T.body17(c.text)), const SizedBox(height: Sp.s), seg])
+                    : Row(children: [
+                        Expanded(child: Text('比例', style: T.body17(c.text))),
+                        const SizedBox(width: Sp.m),
+                        SizedBox(width: 64.0 * ratios.length + 40, child: seg),
+                      ]));
+          }()
         else
           sheetRow('row-ratio', '比例', ratioName(_ratio), () async {
             final v = await _showRatioSheet();
