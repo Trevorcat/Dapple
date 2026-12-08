@@ -60,9 +60,10 @@ void main() {
   }
 
   tearDown(() async {
-    await link?.close();
+    final l = link;
     link = null;
-    await sim.stop();
+    await (l?.close() ?? Future<void>.value()).timeout(const Duration(seconds: 3), onTimeout: () {});
+    await sim.stop().timeout(const Duration(seconds: 3), onTimeout: () {});
   });
 
   test('connects, reads capabilities and settings from the simulated body', () async {
