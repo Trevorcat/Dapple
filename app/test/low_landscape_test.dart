@@ -7,6 +7,7 @@ import 'package:dapple/editor/fold_layout.dart';
 import 'package:dapple/editor/window_manager.dart';
 import 'package:dapple/model/params.dart';
 import 'package:dapple/screens/editor/editor_page.dart';
+import 'package:dapple/screens/editor/pad_panel.dart' show kPadLowMinH;
 import 'package:dapple/state/app_state.dart';
 import 'package:dapple/theme/tokens.dart';
 import 'package:flutter/material.dart';
@@ -123,7 +124,8 @@ void main() {
               await t.tap(k('fold-cat-light'));
               await settle(t, 6);
               if (scale == 1.0) {
-                expect(rectOf(t, 'pad-light').height, greaterThanOrEqualTo(150));
+                // step C: the pad shrinks to the height the window has (down to kPadLowMinH, 96 dp) instead of scrolling at 150
+                expect(rectOf(t, 'pad-light').height, greaterThanOrEqualTo(kPadLowMinH));
               }
               await t.ensureVisible(k('items-button'));
               await t.tap(k('items-button'));

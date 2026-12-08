@@ -1,13 +1,17 @@
-// The floating capsule of the home shell (docs/design/guidelines.md 15.6): the editor dock's own surface (the frosted [GlassCapsule], radius 30,
-// 60 dp items, a tinted pill for the selected one), centred above the bottom inset. Pages scroll underneath it and end with
-// [floatBarClearance] of space, so the last row and any bottom action clear it.
+// The floating capsule of the home shell (docs/design/ui/components/selection.md, actions.md): the editor dock's own surface (a ceramic
+// capsule, radius 30, 60 dp high). The tab bar is the dock again: the items sit in a well and one raised block slides to the current tab
+// (370 ms + 60 ms per cell, brush curve, dry-brush trail). The selection bar has no well: its items are plain and the one main action
+// (发布) is a primary glaze pill. Pages scroll underneath it and end with [floatBarClearance] of space, so the last row and any bottom
+// action clear it.
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
-import '../screens/editor/editor_overlays.dart' show GlassCapsule;
 import '../theme/tokens.dart';
 import 'icons.dart';
+import 'material/brush.dart';
+import 'material/ceramic.dart';
+import 'material/glaze.dart';
 
 /// Height of the capsule's items (the dock's), the gap between it and the bottom inset, the radius (the dock's).
 const double kFloatBarH = 60, kFloatBarGap = 12, kFloatBarRadius = kFloatBarH / 2;
@@ -15,6 +19,11 @@ const double kFloatBarH = 60, kFloatBarGap = 12, kFloatBarRadius = kFloatBarH / 
 /// The capsule's and the dock's height at text scale [ts] (the one source): 60, taller when the 12 / 16 label grows with the system
 /// text size (icon 24 + gap 2 + label + 18 of margin and air: 10 above the icon, 8 below the label at scale 1).
 double capsuleH(double ts) => ts <= 1.0 ? kFloatBarH : 36 + 16 * ts;
+
+const double _kTabPad = 4;
+
+/// The height of the tab items inside the capsule's well (the capsule's own height less its padding).
+double floatBarTabH(BuildContext context) => floatBarH(context) - 2 * _kTabPad;
 
 /// The capsule's height at the system text size.
 double floatBarH(BuildContext context) {
@@ -34,8 +43,12 @@ double floatBarClearance(BuildContext context) => floatBarBase(context) + kFloat
 
 /// The capsule: centred above the bottom inset; the empty space beside it passes touches through to the page.
 class FloatBar extends StatelessWidget {
-  const FloatBar({super.key, required this.children, this.capsuleKey});
+  const FloatBar({super.key, required this.children, this.capsuleKey, this.tabIndex, this.tabWidth = 80});
   final List<Widget> children;
+
+  /// A tab bar: the items sit in a well and the raised block stands under item [tabIndex] (the items then need [floatBarTabH]).
+  final int? tabIndex;
+  final double tabWidth;
 
   /// Key of the capsule itself (its rect is the visible bar; the widget's own box includes the inset and the gap).
   final Key? capsuleKey;
@@ -47,9 +60,25 @@ class FloatBar extends StatelessWidget {
       padding: EdgeInsets.only(bottom: bottom + kFloatBarGap, left: Sp.l, right: Sp.l),
       child: Center(
         heightFactor: 1,
-        child: GlassCapsule(
+        child: CeramicSurface(
+          key: capsuleKey,
           radius: kFloatBarRadius,
-          child: SizedBox(key: capsuleKey, height: floatBarH(context), child: Row(mainAxisSize: MainAxisSize.min, children: children)),
+          overChild: tabIndex == null,
+          padding: tabIndex == null ? null : const EdgeInsets.all(_kTabPad),
+          child: tabIndex == null
+              ? SizedBox(height: floatBarH(context), child: Row(mainAxisSize: MainAxisSize.min, children: children))
+              : SizedBox(
+                  height: floatBarTabH(context),
+                  width: tabWidth * children.length,
+                  child: CeramicWell(
+                    radius: kFloatBarRadius - _kTabPad,
+                    overChild: false,
+                    child: Stack(children: [
+                      Positioned.fill(child: BrushIndicator(key: const ValueKey('nav-indicator'), count: children.length, index: tabIndex!, radius: kFloatBarRadius - _kTabPad - 3)),
+                      Row(children: children),
+                    ]),
+                  ),
+                ),
         ),
       ),
     );
@@ -58,7 +87,7 @@ class FloatBar extends StatelessWidget {
 
 /// One item of the capsule, drawn like a dock item: a 24 dp icon over a 12 / 16 word; the selected one on a tinted pill. [onTap] null = off.
 class FloatBarItem extends StatelessWidget {
-  const FloatBarItem({super.key, required this.label, required this.icon, this.selected = false, this.onTap, this.width = 80, this.semantics, this.primary = false, this.dimmed = false});
+  const FloatBarItem({super.key, required this.label, required this.icon, this.selected = false, this.onTap, this.width = 80, this.semantics, this.primary = false, this.dimmed = false, this.tab = false});
   final String label;
   final DI icon;
   final bool selected;
@@ -72,10 +101,13 @@ class FloatBarItem extends StatelessWidget {
   /// Drawn as off but still tappable: the tap says why (合成 with fewer than two photos).
   final bool dimmed;
 
+  /// An item of the tab bar: the raised block under it is drawn by the bar, so the item only changes its ink and weight.
+  final bool tab;
+
   @override
   Widget build(BuildContext context) {
     final c = context.c;
-    final fg = primary ? c.onPrimaryContainer : (selected ? c.accent : c.text2);
+    final fg = primary ? c.glaze.action.ink : (tab ? (selected ? c.ceramic.raisedText : c.text2) : (selected ? c.text : c.text2));
     return Semantics(
       button: true,
       selected: selected,
@@ -90,17 +122,16 @@ class FloatBarItem extends StatelessWidget {
           opacity: onTap == null || dimmed ? 0.4 : 1,
           child: SizedBox(
             width: width,
-            height: floatBarH(context),
-            child: Container(
-              margin: const EdgeInsets.all(2),
-              decoration: BoxDecoration(color: primary ? c.primaryContainer : (selected ? c.accentSoft : null), borderRadius: BorderRadius.circular(kFloatBarH / 2 - 2)),
+            height: tab ? floatBarTabH(context) : floatBarH(context),
+            child: _pill(
+              c,
               // the column sits 1 dp below the centre: 10 dp above the icon, 8 below the label
-              child: Column(
+              Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  const SizedBox(height: 2),
-                  DIcon(icon, size: 24, color: fg, filled: selected || primary),
+                  SizedBox(height: tab ? 0 : 2),
+                  DIcon(icon, size: 24, color: fg, filled: (selected && !tab) || primary),
                   const SizedBox(height: 2),
                   FittedBox(fit: BoxFit.scaleDown, child: Text(label, maxLines: 1, softWrap: false, style: T.cap(fg, w: selected || primary ? FontWeight.w600 : FontWeight.w400))),
                 ],
@@ -111,4 +142,9 @@ class FloatBarItem extends StatelessWidget {
       ),
     );
   }
+
+  /// The pill the item stands on: the primary glaze for the main action, nothing otherwise.
+  Widget _pill(DC c, Widget column) => primary
+      ? Padding(padding: const EdgeInsets.all(2), child: GlazeFill(tones: c.glaze.action, radius: kFloatBarH / 2 - 2, button: true, child: column))
+      : (tab ? column : Padding(padding: const EdgeInsets.all(2), child: column)); // a tab item sits in the well, which is inset already
 }

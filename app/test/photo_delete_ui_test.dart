@@ -1,4 +1,7 @@
+import 'dart:async';
+
 import 'package:dapple/screens/editor/editor_page.dart';
+import 'package:dapple/screens/photo_actions.dart';
 import 'package:dapple/state/app_state.dart';
 import 'package:dapple/theme/tokens.dart';
 import 'package:flutter/material.dart';
@@ -16,9 +19,8 @@ void main() {
       await pumpDapple(t, app);
       await settle(t);
       expect(find.byKey(const ValueKey('sel-trash')).hitTestable(), findsOneWidget);
-      await t.tap(find.byKey(const ValueKey('sel-trash')));
-      await settle(t);
-      await t.tap(find.byKey(const ValueKey('trash-permanent')));
+      // the permanent deletion is reached from 最近删除 / the editor menu now; the dialog itself is what is measured here
+      unawaited(showPhotoDeleteDialog(t.element(find.byType(Scaffold).first), app, [id]));
       await settle(t);
       expect(find.text('删除 1 张照片？'), findsOneWidget);
       await t.tap(find.text('取消'));
@@ -39,9 +41,7 @@ void main() {
     app.toggleSelect(chosen.last);
     await pumpDapple(t, app);
     await settle(t);
-    await t.tap(find.byKey(const ValueKey('sel-trash')));
-    await settle(t);
-    await t.tap(find.byKey(const ValueKey('trash-permanent')));
+    unawaited(showPhotoDeleteDialog(t.element(find.byType(Scaffold).first), app, chosen));
     await settle(t);
     await t.tap(find.byKey(const ValueKey('confirm-photo-delete')));
     await settle(t);

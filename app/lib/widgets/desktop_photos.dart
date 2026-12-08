@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import '../models.dart';import '../camera/receiver/ftp_backend.dart';
 import '../theme/tokens.dart';
 import 'photo_art.dart';
-import 'controls.dart' show Dot;
+import 'controls.dart' show ChangedDot;
 
 /// A desktop thumbnail and its filename share one selection and hit target.
 class DesktopThumbnail extends StatelessWidget {
@@ -20,20 +20,22 @@ class DesktopThumbnail extends StatelessWidget {
     return Semantics(
       selected: selected,
       label: photo.edit.isAdjusted ? '${photo.name}，已调整' : photo.name,
-      child: InkWell(
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
         onTap: onTap,
         onDoubleTap: onOpen,
+        // the chosen thumbnail sits in a groove with a tertiary-glaze ring (on / in effect), not a blue frame
         child: Container(
           padding: const EdgeInsets.all(3),
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(4),
-            border: Border.all(color: selected ? c.accent : Colors.transparent, width: 2),
-            color: selected ? c.accentSoft : null,
+            borderRadius: BorderRadius.circular(MatRadii.chip),
+            border: Border.all(color: selected ? c.glaze.on.b : Colors.transparent, width: 2),
+            color: selected ? c.ceramic.wellTop : null,
           ),
           child: transfer != null ? _ReceivingTile(transfer!) : Column(
             children: [
               Expanded(
-                child: SizedBox.expand(child: ClipRect(child: PhotoArt(photo, cacheWidth: 400))),
+                child: SizedBox.expand(child: ClipRRect(borderRadius: BorderRadius.circular(MatRadii.thumb), child: PhotoArt(photo, cacheWidth: 400))),
               ),
               const SizedBox(height: 3),
               Row(
@@ -41,7 +43,7 @@ class DesktopThumbnail extends StatelessWidget {
                   if (photo.edit.isAdjusted)
                     Padding(
                       padding: const EdgeInsets.only(right: 4),
-                      child: Dot(c.accent, size: 6),
+                      child: ChangedDot(size: 6),
                     ),
                   Expanded(
                     child: Text(photo.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: T.small(c.text)),

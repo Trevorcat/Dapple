@@ -5,13 +5,14 @@ import '../../theme/tokens.dart';
 import '../../widgets/controls.dart';
 import '../../widgets/float_bar.dart';
 import '../../widgets/icons.dart';
+import '../../widgets/material/ceramic.dart';
+import '../../widgets/material/ceramic_dialogs.dart';
 import '../library/settings_page.dart';
 import '../library/styles_page.dart';
 import '../../services/tool_models.dart';
 import '../publish/publish_page.dart';
 import '../tools/launcher.dart';
 import 'home_page.dart';
-import 'library_controls.dart';
 import '../../services/perf_probe.dart';
 
 /// Window width at which the layout switches to rail + full-width grid (requirements 2.2).
@@ -79,9 +80,10 @@ class _NavBar extends StatelessWidget {
   Widget build(BuildContext context) {
     return FloatBar(
       capsuleKey: const ValueKey('nav-bar'),
+      tabIndex: app.tab,
       children: [
         for (var i = 0; i < _tabs.length; i++)
-          FloatBarItem(key: ValueKey('nav-$i'), label: _tabs[i].$1, icon: _tabs[i].$2, selected: app.tab == i, onTap: () => app.setTab(i)),
+          FloatBarItem(key: ValueKey('nav-$i'), tab: true, label: _tabs[i].$1, icon: _tabs[i].$2, selected: app.tab == i, onTap: () => app.setTab(i)),
       ],
     );
   }
@@ -98,15 +100,16 @@ class _NavItem extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.c;
     return Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-      Container(
+      // the current destination stands on the raised white ceramic (selection.md: where I am is a shape, not a colour)
+      SizedBox(
         width: width,
         height: 32,
-        alignment: Alignment.center,
-        decoration: BoxDecoration(color: selected ? c.secContainer : null, borderRadius: BorderRadius.circular(16)),
-        child: DIcon(icon, size: 24, color: selected ? c.onSecContainer : c.text2, filled: selected),
+        child: selected
+            ? CeramicRaised(radius: 16, child: Center(child: DIcon(icon, size: 24, color: c.ceramic.raisedText)))
+            : Center(child: DIcon(icon, size: 24, color: c.text2)),
       ),
       const SizedBox(height: 4),
-      Text(label, style: T.cap(selected ? c.onSecContainer : c.text2, w: selected ? FontWeight.w500 : FontWeight.w400)),
+      Text(label, style: T.cap(selected ? c.text : c.text2, w: selected ? FontWeight.w600 : FontWeight.w400)),
     ]);
   }
 }
@@ -167,11 +170,8 @@ class _SelectBar extends StatelessWidget {
       app.showToast('合成至少选 2 张');
       return;
     }
-    showModalBottomSheet<void>(
+    showCeramicSheet<void>(
       context: context,
-      backgroundColor: context.c.surface,
-      showDragHandle: true,
-      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(Rd.sheet))),
       builder: (ctx) => ComposeSheet(
         count: n,
         onPick: (what) {
@@ -209,7 +209,7 @@ class _SelectBar extends StatelessWidget {
         FloatBarItem(key: const ValueKey('sel-favourite'), label: unstar ? '取消收藏' : '收藏', icon: DI.heart,
           selected: unstar, width: width, onTap: on ? () => app.favouritePhotos(app.selectedPhotos) : null),
         FloatBarItem(key: const ValueKey('sel-trash'), label: on ? '删除 ${app.selectedIds.length}' : '删除', icon: DI.trash,
-          width: width, onTap: on ? () => confirmPhotoTrash(context, app, app.selectedPhotos, allowPermanent: true) : null),
+          width: width, onTap: on ? () => app.trashPhotos(app.selectedPhotos) : null), // to 最近删除 with an undo toast, no question (C2)
         FloatBarItem(key: const ValueKey('sel-publish'), label: '发布', icon: DI.publish, width: width, primary: true, onTap: on ? () => _publish(context) : null),
       ],
     );

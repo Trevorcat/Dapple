@@ -12,6 +12,8 @@ import '../../state/app_state.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/film_canister.dart';
 import '../../widgets/float_bar.dart';
+import '../../widgets/material/ceramic.dart';
+import '../../widgets/material/press.dart';
 import '../../widgets/photo_art.dart';
 import '../editor/film_map_view.dart' show FilmMapStore;
 import 'page_bar.dart';
@@ -165,10 +167,12 @@ class _StylesPageState extends State<StylesPage> {
   Widget _card({double? height}) {
     final c = context.c;
     final def = app.settings.defaultBaseId;
-    return Container(
+    // a ceramic card (radius 26); the preview inside is clipped to the card's inner shape
+    return CeramicSurface(
       key: const ValueKey('default-card'),
-      decoration: BoxDecoration(color: c.surface, borderRadius: BorderRadius.circular(Rd.card)),
-      clipBehavior: Clip.antiAlias,
+      radius: MatRadii.card,
+      child: ClipRRect(
+      borderRadius: BorderRadius.circular(MatRadii.card),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -222,6 +226,7 @@ class _StylesPageState extends State<StylesPage> {
           ),
         ],
       ),
+      ),
     );
   }
 
@@ -237,11 +242,13 @@ class _StylesPageState extends State<StylesPage> {
         checked: selected,
         label: name,
         excludeSemantics: true,
-        child: InkWell(
+        child: Pressable(
           key: ValueKey('base-${id ?? 'none'}'),
-          borderRadius: BorderRadius.circular(Rd.tile),
+          focusRadius: MatRadii.menuItem,
           onTap: () => app.setDefaultBase(id),
-          child: SizedBox(
+          builder: (context, p) => DecoratedBox(
+            decoration: BoxDecoration(color: c.ceramic.wellTop.withValues(alpha: p), borderRadius: BorderRadius.circular(MatRadii.menuItem)),
+            child: SizedBox(
             width: size + 16,
             child: Padding(
               padding: const EdgeInsets.fromLTRB(8, 10, 8, 4),
@@ -260,6 +267,7 @@ class _StylesPageState extends State<StylesPage> {
                 ],
               ),
             ),
+          ),
           ),
         ),
       ),

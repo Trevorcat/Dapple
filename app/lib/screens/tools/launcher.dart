@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../services/live_bridge.dart';
 import '../../theme/tokens.dart';
-import '../../widgets/icons.dart';
+import '../../widgets/material/ceramic_dialogs.dart';
 import '../../services/tool_models.dart';
 import '../../state/app_state.dart';
 import 'live_tool_page.dart';
@@ -41,6 +41,7 @@ void reopenToolForJob(AppState app, ToolJob job) {
   }
 }
 
+/// The sheet of 合成: which kind, one row each (ceramic sheet rows, the sheet itself comes from [showCeramicSheet]).
 class ComposeSheet extends StatelessWidget {
   const ComposeSheet({super.key, required this.count, required this.onPick});
   final int count;
@@ -49,34 +50,14 @@ class ComposeSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.c;
-    final bottom = MediaQuery.paddingOf(context).bottom;
-    Widget row(String t, String sub, String id) => InkWell(
-          onTap: () => onPick(id),
-          child: Container(
-            constraints: const BoxConstraints(minHeight: 56),
-            padding: const EdgeInsets.symmetric(horizontal: Sp.l, vertical: 8),
-            child: Row(children: [
-              Expanded(
-                child: Column(mainAxisSize: MainAxisSize.min, mainAxisAlignment: MainAxisAlignment.center, crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Text(t, style: T.body17(c.text)),
-                  Text(sub, style: T.smallL(c.text2)),
-                ]),
-              ),
-              DIcon(DI.forward, size: 18, color: c.text2),
-            ]),
-          ),
-        );
-    return SingleChildScrollView(child: Padding(
-      padding: EdgeInsets.fromLTRB(0, 0, 0, bottom + Sp.s),
-      child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Padding(
-            padding: const EdgeInsets.symmetric(horizontal: Sp.l),
-            child: Text('合成 $count 张', style: T.body17(c.text, w: FontWeight.w500))),
-        const SizedBox(height: Sp.s),
-        row('HDR 合成', '包围曝光', 'hdr'),
-        row('全景拼接', '连续拍摄', 'pano'),
-        row('景深合成', '同一场景，不同对焦位置', 'focus'),
+    return Padding(
+      padding: const EdgeInsets.only(bottom: Sp.s),
+      child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Padding(padding: const EdgeInsets.fromLTRB(Sp.l, Sp.s, Sp.l, Sp.xs), child: Text('合成 $count 张', style: T.title(c.text))),
+        CeramicSheetRow(title: 'HDR 合成', sub: '包围曝光', onTap: () => onPick('hdr')),
+        CeramicSheetRow(title: '全景拼接', sub: '连续拍摄', onTap: () => onPick('pano')),
+        CeramicSheetRow(title: '景深合成', sub: '同一场景，不同对焦位置', onTap: () => onPick('focus')),
       ]),
-    ));
+    );
   }
 }

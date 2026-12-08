@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/controls.dart';
 import '../../widgets/icons.dart';
+import '../../widgets/material/ceramic.dart';
 
 /// Full-screen tool layout (requirements 4.9.1): 取消 / title / spacer on top, scrolling body,
 /// fixed main button with a hairline above it.
@@ -34,7 +35,7 @@ class ToolScaffold extends StatelessWidget {
           padding: EdgeInsets.only(top: top, left: 4, right: 4),
           child: Row(children: Theme.of(context).platform == TargetPlatform.android
               ? [
-                  DIconButton(DI.back, label: '返回', color: c.text, onPressed: onCancel),
+                  DIconButton(DI.back, label: '返回', ceramic: true, onPressed: onCancel),
                   const SizedBox(width: 4),
                   Expanded(child: Text(title, style: T.h2(c.text))),
                 ]
@@ -45,13 +46,16 @@ class ToolScaffold extends StatelessWidget {
                 ]),
         ),
         Expanded(child: Center(child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 640), child: body))),
-        Container(
-          decoration: BoxDecoration(border: Border(top: BorderSide(color: c.sep))),
-          padding: EdgeInsets.fromLTRB(Sp.l, Sp.m, Sp.l, Sp.m + bottom),
+        // the main action on a ceramic bar floating 8 dp from the edges (the one primary glaze of the page)
+        Padding(
+          padding: EdgeInsets.fromLTRB(8, 0, 8, 8 + (bottom > 8 ? bottom - 8 : 0)),
           child: Center(
               child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 640),
-                  child: KeyedSubtree(key: const ValueKey('tool-main'), child: PrimaryButton(mainLabel, onPressed: onMain)))),
+                  child: CeramicSurface(
+                      radius: MatRadii.card,
+                      padding: const EdgeInsets.all(Sp.m),
+                      child: KeyedSubtree(key: const ValueKey('tool-main'), child: PrimaryButton(mainLabel, onPressed: onMain))))),
         ),
       ]),
     );
@@ -96,17 +100,19 @@ class _Tag extends StatelessWidget {
       );
 }
 
-/// Settings block of the tool pages: surface, radius 12, padding 16.
+/// Settings block of the tool pages: a ceramic card (radius 22), padding 16.
 class ToolBlock extends StatelessWidget {
   const ToolBlock({super.key, required this.children});
   final List<Widget> children;
 
   @override
-  Widget build(BuildContext context) => Container(
-        margin: const EdgeInsets.symmetric(horizontal: Sp.l),
-        padding: const EdgeInsets.all(Sp.l),
-        decoration: BoxDecoration(color: context.c.surface, borderRadius: BorderRadius.circular(Rd.card)),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: children),
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.symmetric(horizontal: Sp.l),
+        child: CeramicSurface(
+          radius: MatRadii.panelInner,
+          padding: const EdgeInsets.all(Sp.l),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: children),
+        ),
       );
 }
 

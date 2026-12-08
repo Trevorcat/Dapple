@@ -158,7 +158,9 @@ void main() {
     expect(calls.last.arguments['rows'], hasLength(2));
     expect(await app.trashPhotos(photos), isTrue);
     expect(app.photos, isEmpty);
-    expect(app.recentlyDeleted, isEmpty);
+    // C4: the album originals are listed in 最近删除 too (their 恢复 goes through the system)
+    expect(app.recentlyDeleted, hasLength(2));
+    expect(app.recentlyDeleted.every(app.isAlbumOriginal), isTrue);
     state = 'trashed';
     await app.reconcileGallery();
     expect(app.photos, isEmpty);
@@ -232,7 +234,7 @@ void main() {
     expect(demo.filtered, isFalse);
   });
   testWidgets(
-    'narrow phone at 1.3 can clear an empty filter and cancel or undo a confirmed deletion',
+    'narrow phone at 1.3 can clear an empty filter and undo a deletion (no confirmation, C2)',
     (t) async {
       useWindow(t, const Size(351, 805));
       t.platformDispatcher.textScaleFactorTestValue = 1.3;
@@ -249,17 +251,8 @@ void main() {
       await t.tap(find.byKey(const ValueKey('sel-trash')));
       await t.pump();
       await t.pump(const Duration(milliseconds: 430));
-      expect(find.text('删除 1 张照片？'), findsOneWidget);
-      await t.tap(find.text('取消'));
-      await t.pump();
-      await t.pump(const Duration(milliseconds: 430));
-      expect(demo.recentlyDeleted, isEmpty);
-      await t.tap(find.byKey(const ValueKey('sel-trash')));
-      await t.pump();
-      await t.pump(const Duration(milliseconds: 430));
-      await t.tap(find.byKey(const ValueKey('confirm-trash')));
-      await t.pump();
-      await t.pump(const Duration(milliseconds: 430));
+      // no question: it is already in 最近删除, with an undo on the toast
+      expect(find.byKey(const ValueKey('confirm-trash')), findsNothing);
       expect(demo.recentlyDeleted.single.id, ph.id);
       await t.tap(find.text('撤销'));
       await t.pump();

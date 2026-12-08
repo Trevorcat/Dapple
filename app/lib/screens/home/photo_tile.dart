@@ -14,10 +14,13 @@ import '../editor/editor_page.dart';
 
 /// One square grid cell with the per-photo state badges of requirements 3.1 / guidelines 10.12.
 class PhotoTile extends StatelessWidget {
-  const PhotoTile({super.key, required this.app, required this.photo, this.viewerIds});
+  const PhotoTile({super.key, required this.app, required this.photo, this.viewerIds, this.marked = false});
   final AppState app;
   final Photo photo;
   final List<String>? viewerIds;
+
+  /// The photo last looked at in the editor, marked for a moment when the grid is brought back to it (C5).
+  final bool marked;
 
   String get _tone {
     final id = photo.nearest ?? (photo.demo != null ? toneClassId(demoPhotos[photo.demo!].key, demoPhotos[photo.demo!].range) : null);
@@ -121,6 +124,9 @@ class PhotoTile extends StatelessWidget {
                     if (selectable) app.enterSelect(photo.id);
                   }),
         },
+        // a plain rounded rectangle (a thumbnail is not a ceramic shape, F1)
+        child: ClipRRect(
+        borderRadius: BorderRadius.circular(MatRadii.thumb),
         child: Stack(fit: StackFit.expand, children: [
           PhotoArt(photo, cacheWidth: 400, onMissing: () => app.previewMissing(photo)),
           if (st == PhotoStatus.arriving)
@@ -194,13 +200,24 @@ class PhotoTile extends StatelessWidget {
               ),
             ),
           if (!app.selectMode && selectable)
-            Positioned(right: 0, top: 0, child: IconButton(
-              key: ValueKey('heart-${photo.id}'), tooltip: photo.favourite ? '取消收藏' : '收藏',
-              onPressed: () => app.favouritePhotos([photo]),
-              icon: DecoratedBox(decoration: const BoxDecoration(shape: BoxShape.circle, color: Fx.overlay55),
-                child: Padding(padding: const EdgeInsets.all(4), child: DIcon(DI.heart, size: 16, filled: photo.favourite, color: Fx.onPhoto))))),
+            Positioned(right: 0, top: 0, child: Semantics(
+              button: true,
+              label: photo.favourite ? '取消收藏' : '收藏',
+              excludeSemantics: true,
+              child: GestureDetector(
+                key: ValueKey('heart-${photo.id}'),
+                behavior: HitTestBehavior.opaque,
+                onTap: () => app.favouritePhotos([photo]),
+                // the hit area is 44 dp, the mark 24: a small semi-transparent black disc on the photo (not glaze, MAT-03)
+                child: SizedBox(width: 44, height: 44, child: Align(alignment: Alignment.topRight, child: Padding(padding: const EdgeInsets.all(4),
+                  child: DecoratedBox(decoration: const BoxDecoration(shape: BoxShape.circle, color: Fx.overlay55),
+                    child: Padding(padding: const EdgeInsets.all(4), child: DIcon(DI.heart, size: 16, filled: photo.favourite, color: Fx.onPhoto)))))),
+              ))),
           if (app.selectMode && selectable) Positioned(right: 6, top: 6, child: SelectDot(number: n)),
+          if (marked)
+            Positioned.fill(child: IgnorePointer(child: DecoratedBox(key: ValueKey('marked-${photo.id}'), decoration: BoxDecoration(border: Border.all(color: Fx.onPhoto, width: 3), borderRadius: BorderRadius.circular(MatRadii.thumb))))),
         ]),
+        ),
       ),
       ),
     );

@@ -478,7 +478,8 @@ class SelectDot extends StatelessWidget {
         gradient: on ? LinearGradient(begin: const Alignment(-0.342, -0.94), end: const Alignment(0.342, 0.94), colors: c.glaze.on.stops) : null,
         border: Border.all(color: Colors.white, width: 2),
       ),
-      child: on ? Text('$number', style: TextStyle(color: c.glaze.on.ink, fontSize: size * .5, fontWeight: FontWeight.w600)) : null,
+      // the number keeps the disc's size at any text size (the selection count is read in the bar and by the screen reader)
+      child: on ? Text('$number', textScaler: TextScaler.noScaling, style: TextStyle(color: c.glaze.on.ink, fontSize: size * .5, fontWeight: FontWeight.w600)) : null,
     );
   }
 }

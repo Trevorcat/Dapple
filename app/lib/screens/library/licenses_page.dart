@@ -96,7 +96,7 @@ class _LicensesPageState extends State<LicensesPage> {
       backgroundColor: c.bg,
       body: Column(children: [
         PageBar('开源许可',
-            leading: DIconButton(DI.back, label: '返回', onPressed: () => Navigator.of(context).maybePop()),
+            leading: DIconButton(DI.back, label: '返回', ceramic: true, onPressed: () => Navigator.of(context).maybePop()),
             trailing: TextAction('完成', bold: true, size: 17, onPressed: () => Navigator.of(context).maybePop())),
         Expanded(
           child: ListView(padding: const EdgeInsets.only(bottom: 80), children: [

@@ -6,6 +6,7 @@ import '../../services/tool_models.dart';
 import '../../state/app_state.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/controls.dart';
+import '../../widgets/material/ceramic.dart';
 
 enum ToolDialogResult { done, background, cancelled, changeBase, closedFailure }
 
@@ -28,10 +29,11 @@ Future<bool> showMergeDoubt(BuildContext context, {required String message, requ
       final c = ctx.c;
       return Dialog(
         key: const ValueKey('merge-doubt'),
-        backgroundColor: c.surfaceHi,
+        backgroundColor: Colors.transparent,
+        elevation: 0,
         insetPadding: const EdgeInsets.symmetric(horizontal: 40),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(Rd.dialog)),
-        child: Padding(
+        child: CeramicSurface(
+          radius: MatRadii.dialog,
           padding: const EdgeInsets.all(24),
           child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
             Text(message, key: const ValueKey('merge-doubt-text'), style: T.h2(c.text)),
@@ -117,10 +119,11 @@ class _ToolProgressDialogState extends State<_ToolProgressDialog> {
           label: title,
           child: Dialog(
             key: const ValueKey('tool-dialog'),
-            backgroundColor: c.surfaceHi,
+            backgroundColor: Colors.transparent,
+            elevation: 0,
             insetPadding: const EdgeInsets.symmetric(horizontal: 40),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(Rd.dialog)),
-            child: Padding(
+            child: CeramicSurface(
+              radius: MatRadii.dialog,
               padding: const EdgeInsets.all(24),
               child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
                 Text(title, key: const ValueKey('tool-dialog-title'), style: T.h2(c.text)),

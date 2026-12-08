@@ -12,6 +12,7 @@ import '../../state/app_state.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/controls.dart';
 import '../../widgets/icons.dart';
+import '../../widgets/material/ceramic.dart';
 import 'progress_dialog.dart';
 import 'tool_common.dart';
 
@@ -223,9 +224,13 @@ class _LiveToolPageState extends State<LiveToolPage> {
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
-      backgroundColor: context.c.bg,
-      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(Rd.sheet))),
-      builder: (_) => _VideoList(app: app),
+      backgroundColor: Colors.transparent,
+      elevation: 0,
+      shape: const RoundedRectangleBorder(),
+      builder: (_) => Padding(
+        padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
+        child: CeramicSurface(radius: MatRadii.panel, child: ClipRRect(borderRadius: BorderRadius.circular(MatRadii.panel), child: _VideoList(app: app))),
+      ),
     );
     if (v != null) await _setVideo(v);
   }
@@ -428,15 +433,16 @@ class _VideoList extends StatelessWidget {
                 child: Align(
                     alignment: Alignment.centerLeft,
                     child: Theme.of(context).platform == TargetPlatform.android
-                        ? IconButton(tooltip: '关闭', icon: const Icon(Icons.close), color: c.text, onPressed: () => Navigator.of(context).pop())
+                        ? DIconButton(DI.close, label: '关闭', onPressed: () => Navigator.of(context).pop())
                         : TextAction('取消', size: 17, onPressed: () => Navigator.of(context).pop()))),
             Expanded(child: Text('选择视频', textAlign: TextAlign.center, style: T.body17(c.text, w: FontWeight.w600))),
             const SizedBox(width: 84),
           ])),
       // the second source: a video file from the system document picker (not only the library's videos)
       if (PlatformServices.current.video.canPickVideoFile)
-        InkWell(
+        GestureDetector(
           key: const ValueKey('video-from-file'),
+          behavior: HitTestBehavior.opaque,
           onTap: () async {
             final v = await PlatformServices.current.video.pickVideoFile();
             if (v != null && context.mounted) Navigator.of(context).pop(v);
@@ -459,8 +465,9 @@ class _VideoList extends StatelessWidget {
                 itemCount: list.length,
                 itemBuilder: (_, i) {
                   final v = list[i];
-                  return InkWell(
+                  return GestureDetector(
                     key: ValueKey('video-${v.id}'),
+                    behavior: HitTestBehavior.opaque,
                     onTap: () => Navigator.of(context).pop(v),
                     child: Container(
                       constraints: const BoxConstraints(minHeight: 64),

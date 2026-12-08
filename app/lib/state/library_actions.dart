@@ -13,6 +13,10 @@ enum LibraryFilter {
 
   const LibraryFilter(this.label);
   final String label;
+
+  /// The filters that have a chip of their own on the row (C6: 全部、收藏、已编辑、RAW and the camera chip make the five); the others
+  /// live in the "更多筛选" sheet and show on the row only while they are on.
+  bool get resident => this == favourite || this == edited || this == raw;
   static final _jpeg = RegExp(r'\.(jpe?g|heic|heif)$', caseSensitive: false);
   bool matches(Photo ph) => switch (this) {
     favourite => ph.favourite,
@@ -97,11 +101,17 @@ extension LibraryActions on AppState {
     changed(save: false);
   }
 
+  /// Everything deleted through Dapple, newest first: the copies Dapple holds (restored here, kept 30 days) and, since C4, the
+  /// system-album originals too ([isAlbumOriginal]: restored through the system, which keeps them by its own rules).
   List<Photo> get recentlyDeleted => [
     for (final t
         in _trash.values.toList()..sort((a, b) => b.time.compareTo(a.time)))
-      if (t.photo.uri == null) t.photo,
+      t.photo,
   ];
+
+  /// A deleted photo that is an original in the system album (it sits in the system's own "最近删除"; restoring goes through a system
+  /// confirmation, permanent deletion is left to the system).
+  bool isAlbumOriginal(Photo ph) => ph.uri != null;
   Future<bool> favouritePhotos(List<Photo> selection) async {
     final rows = selection
         .where((ph) => identical(ph, _photos[ph.id]))
@@ -292,6 +302,8 @@ extension LibraryActions on AppState {
       if (gallery.isNotEmpty &&
           !isDemo &&
           await MediaBridge.libraryRequest('trash', gallery, false) != 'ok') {
+        // the system did not restore them (declined, or this system cannot restore from here): say where they can be restored
+        showToast('没有恢复，请在系统相册的「最近删除」里恢复');
         return;
       }
       for (final t in records) {

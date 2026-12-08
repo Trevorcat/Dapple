@@ -178,7 +178,7 @@ class _CodecDiagnosticsPageState extends State<CodecDiagnosticsPage> {
       backgroundColor: c.bg,
       body: Column(children: [
         PageBar('编解码器',
-            leading: DIconButton(DI.back, label: '返回', onPressed: () => Navigator.of(context).maybePop()),
+            leading: DIconButton(DI.back, label: '返回', ceramic: true, onPressed: () => Navigator.of(context).maybePop()),
             trailing: TextAction('复制', size: 17, onPressed: () => Clipboard.setData(ClipboardData(text: _text())))),
         Expanded(
           child: ListView(padding: const EdgeInsets.all(Sp.l), children: [

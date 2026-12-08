@@ -111,7 +111,7 @@ class _UsbPickerPageState extends State<UsbPickerPage> {
           final gone = usb.phase != UsbPhase.ready;
           return Column(children: [
             // the cable diagnostics are a support tool, not part of picking photos: they live behind 设置 › 版本 (audit F23)
-            PageBar('卡里的照片', leading: DIconButton(DI.back, label: '返回', onPressed: () => Navigator.of(context).maybePop())),
+            PageBar('卡里的照片', leading: DIconButton(DI.back, label: '返回', ceramic: true, onPressed: () => Navigator.of(context).maybePop())),
             if (gone)
               Padding(
                 padding: const EdgeInsets.fromLTRB(Sp.l, 0, Sp.l, Sp.s),

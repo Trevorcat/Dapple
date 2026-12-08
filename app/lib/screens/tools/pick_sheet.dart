@@ -5,6 +5,8 @@ import '../../services/tool_models.dart';
 import '../../state/app_state.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/controls.dart';
+import '../../widgets/icons.dart';
+import '../../widgets/material/ceramic.dart';
 import '../../widgets/photo_art.dart';
 
 /// "从全部照片中选…": large bottom sheet over the processed photos and sequence frames (requirements 4.9.2).
@@ -14,10 +16,15 @@ Future<bool> showSourcePicker(BuildContext context, AppState app, MergeDraft dra
     context: context,
     isScrollControlled: true,
     useSafeArea: true,
-    backgroundColor: context.c.bg,
+    backgroundColor: Colors.transparent,
+    elevation: 0,
     showDragHandle: false,
-    shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(Rd.sheet))),
-    builder: (ctx) => _PickSheet(app: app, draft: draft),
+    shape: const RoundedRectangleBorder(),
+    // a large ceramic sheet floating 8 dp from the edges (panels.md); the photos are clipped to its shape
+    builder: (ctx) => Padding(
+      padding: EdgeInsets.fromLTRB(8, 0, 8, 8 + MediaQuery.paddingOf(ctx).bottom * 0),
+      child: CeramicSurface(radius: MatRadii.panel, child: ClipRRect(borderRadius: BorderRadius.circular(MatRadii.panel), child: _PickSheet(app: app, draft: draft))),
+    ),
   );
   return r ?? false;
 }
@@ -90,7 +97,7 @@ class _PickSheetState extends State<_PickSheet> {
                   child: KeyedSubtree(
                       key: const ValueKey('pick-cancel'),
                       child: Theme.of(context).platform == TargetPlatform.android
-                          ? IconButton(tooltip: '取消', icon: const Icon(Icons.close), color: c.text, onPressed: () => Navigator.of(context).pop(false))
+                          ? DIconButton(DI.close, label: '取消', onPressed: () => Navigator.of(context).pop(false))
                           : TextAction('取消', size: 17, onPressed: () => Navigator.of(context).pop(false))))),
           Expanded(
               child: Text('已选 ${_sel.length} 张',

@@ -203,6 +203,9 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
     ctl.dragging.removeListener(_onDragging);
     final p = app.photoById(id);
     if (p != null && !app.isDeletingPhoto(p.id)) Future.microtask(() => app.commitEdit(p));
+    // back on the grid, the photo last looked at is brought into view (C5); after the frame, the route is still being removed
+    final shown = id;
+    Future.microtask(() => app.requestReveal(shown));
     zoom.dispose();
     _t.dispose();
     _geoRev.dispose();

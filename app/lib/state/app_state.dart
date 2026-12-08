@@ -512,6 +512,12 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  // ---------------------------------------------------------------- return to position (C5)
+  /// The photo last shown in the editor: when the editor closes the grid scrolls it into view (if it is not) and marks it for a moment.
+  /// The value changes on every request (a counter beside the id) so asking for the same photo twice still notifies.
+  final ValueNotifier<(String, int)?> revealPhoto = ValueNotifier(null);
+  void requestReveal(String id) => revealPhoto.value = (id, (revealPhoto.value?.$2 ?? 0) + 1);
+
   // ---------------------------------------------------------------- selection
   bool selectMode = false;
   final List<String> _selected = [];

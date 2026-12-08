@@ -120,3 +120,7 @@ updated: 2026-12-07
 | 日期 | 变更 |
 |---|---|
 | 2026-12-07 | 新建，重写旧指南 §10.7、10.8、10.10、15.2.3、15.2.8。 |
+
+## 步骤 C 补充（2026-12-08）
+
+共用的悬浮底部面板与对话框在 `widgets/material/ceramic_dialogs.dart`（`showCeramicSheet`、`showCeramicDialog`、`StagePageBar`）。编辑页陶瓷的内阴影和高光默认画在子内容之下（`overChild`），坞的胶囊为避免盖住红点关闭它。分面板的摆杆最小高度是 `kPadLowMinH` = 96 dp。

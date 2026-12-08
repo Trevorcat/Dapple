@@ -5,7 +5,7 @@ import '../../models.dart';
 import '../../state/app_state.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/desktop_photos.dart';
-import '../../widgets/icons.dart';
+import '../../widgets/controls.dart';
 import '../editor/editor_page.dart';
 import '../library/desktop_ftp.dart';
 
@@ -69,12 +69,9 @@ class _DesktopLibraryState extends State<DesktopLibrary> {
                 const SizedBox(width: 8),
                 Text('${rows.length}', style: T.small(c.text2)),
                 const Spacer(),
-                TextButton.icon(
-                  onPressed: () => pick('files'),
-                  icon: const DIcon(DI.plus, size: 16),
-                  label: const Text('打开照片'),
-                ),
-                TextButton.icon(onPressed: () => pick('folder'), icon: const DIcon(DI.folder, size: 17), label: const Text('打开文件夹')),
+                ActionChip32('打开照片', onPressed: () => pick('files')),
+                const SizedBox(width: 4),
+                ActionChip32('打开文件夹', onPressed: () => pick('folder')),
               ],
             ),
           ),
@@ -88,11 +85,15 @@ class _DesktopLibraryState extends State<DesktopLibrary> {
                     constraints: const BoxConstraints(maxWidth: 340),
                     child: TextField(
                       style: T.small(c.text),
-                      decoration: const InputDecoration(
+                      // a groove (well colour), no outline
+                      decoration: InputDecoration(
                         isDense: true,
+                        filled: true,
+                        fillColor: c.ceramic.wellTop,
                         hintText: '搜索文件名',
-                        prefixIcon: Icon(Icons.search, size: 17),
-                        border: OutlineInputBorder(),
+                        hintStyle: T.small(c.text2),
+                        prefixIcon: const Icon(Icons.search, size: 17),
+                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(MatRadii.chip), borderSide: BorderSide.none),
                       ),
                       onChanged: (s) => setState(() => _query = s.trim()),
                       onSubmitted: (_) {

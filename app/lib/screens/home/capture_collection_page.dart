@@ -3,6 +3,10 @@ import '../../services/detection.dart';
 import '../../services/tool_models.dart';
 import '../../state/app_state.dart';
 import '../../theme/tokens.dart';
+import '../../widgets/controls.dart';
+import '../../widgets/material/ceramic.dart';
+import '../../widgets/material/ceramic_dialogs.dart';
+import '../../widgets/material/paper.dart';
 import '../../widgets/photo_art.dart';
 import '../tools/launcher.dart';
 import 'photo_tile.dart';
@@ -17,18 +21,21 @@ class CollectionCover extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final photo = app.photoById(group.photoIds.first)!;
-    return Semantics(label: '${group.title}，打开集合', button: true, child: InkWell(
+    return Semantics(label: '${group.title}，打开集合', button: true, child: GestureDetector(
       key: ValueKey('collection-cover-${group.key}'),
+      behavior: HitTestBehavior.opaque,
       onTap: () => openCaptureCollection(context, app, group),
       onLongPress: () { app.enterSelect(); app.selectAll(group.photoIds.map(app.photoById).nonNulls.toList()); },
-      child: Stack(fit: StackFit.expand, children: [
+      child: ClipRRect(borderRadius: BorderRadius.circular(MatRadii.thumb), child: Stack(fit: StackFit.expand, children: [
         PhotoArt(photo, cacheWidth: 400),
-        Positioned(left: 4, right: 4, bottom: 4, child: Container(
+        // what the group is: a line of information on the photo, so paper (no controls on it)
+        Positioned(left: 4, right: 4, bottom: 4, child: PaperSurface(
+          radius: MatRadii.paperToast,
+          texture: false,
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-          decoration: BoxDecoration(color: context.c.surface, borderRadius: BorderRadius.circular(8)),
-          child: Text('${group.collectionLabel} · ${group.countLabel}', maxLines: 2, overflow: TextOverflow.ellipsis, style: T.small(context.c.text)),
+          child: Text('${group.collectionLabel} · ${group.countLabel}', maxLines: 2, overflow: TextOverflow.ellipsis, style: T.small(context.c.paperText)),
         )),
-      ]),
+      ])),
     ));
   }
 }
@@ -45,36 +52,39 @@ class CaptureCollectionPage extends StatelessWidget {
     final ids = photos.map((p) => p.id).toList();
     return Scaffold(
       backgroundColor: context.c.bg,
-      appBar: AppBar(title: Text('${current.collectionLabel} · ${current.countLabel}')),
-      body: GridView.builder(
+      body: Column(children: [
+        StagePageBar('${current.collectionLabel} · ${current.countLabel}'),
+        Expanded(child: GridView.builder(
         padding: const EdgeInsets.all(16),
         gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(maxCrossAxisExtent: 180, crossAxisSpacing: 4, mainAxisSpacing: 4),
         itemCount: photos.length,
         itemBuilder: (context, i) => PhotoTile(app: app, photo: photos[i], viewerIds: ids),
-      ),
-      bottomNavigationBar: SafeArea(child: Padding(padding: const EdgeInsets.all(8), child: Wrap(
+      )),
+      ]),
+      // the actions of the group on a ceramic bar, inset from the screen edges
+      bottomNavigationBar: SafeArea(child: Padding(padding: const EdgeInsets.fromLTRB(8, 0, 8, 8), child: CeramicSurface(radius: MatRadii.card, padding: const EdgeInsets.all(Sp.xs), child: Wrap(
         alignment: WrapAlignment.spaceEvenly,
         children: [
-          if (current.isFocus) TextButton(key: const ValueKey('collection-focus'), onPressed: photos.length < 2 || !app.engine.available ? null : () {
+          if (current.isFocus) TextAction('景深合成', key: const ValueKey('collection-focus'), onPressed: photos.length < 2 || !app.engine.available ? null : () {
             openMergeTool(context, app, app.draftForGroup(current));
-          }, child: const Text('景深合成')),
-          TextButton(key: const ValueKey('collection-select'), onPressed: photos.isEmpty ? null : () {
+          }),
+          TextAction('选择整组', key: const ValueKey('collection-select'), onPressed: photos.isEmpty ? null : () {
             app.enterSelect(); app.selectAll(photos); Navigator.of(context).pop();
-          }, child: const Text('选择整组')),
-          TextButton(key: const ValueKey('collection-compose'), onPressed: photos.length < 2 || !app.engine.available ? null : () {
-            showModalBottomSheet<void>(context: context, showDragHandle: true, isScrollControlled: true,
+          }),
+          TextAction('整组合成…', key: const ValueKey('collection-compose'), onPressed: photos.length < 2 || !app.engine.available ? null : () {
+            showCeramicSheet<void>(context: context,
               builder: (sheet) => ComposeSheet(count: photos.length, onPick: (kind) {
                 Navigator.of(sheet).pop();
                 final tool = kind == 'hdr' ? ToolKind.hdr : kind == 'focus' ? ToolKind.focus : ToolKind.pano;
                 openMergeTool(context, app, app.draftForPhotos(tool, photos));
               }));
-          }, child: const Text('整组合成…')),
-          TextButton(key: const ValueKey('collection-ungroup'), onPressed: () async {
+          }),
+          TextAction('取消集合', key: const ValueKey('collection-ungroup'), onPressed: () async {
             await app.ungroupCollection(group);
             if (context.mounted) Navigator.of(context).pop();
-          }, child: const Text('取消集合')),
+          }),
         ],
-      ))),
+      )))),
     );
   });
 }

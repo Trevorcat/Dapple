@@ -8,6 +8,7 @@ import '../../camera/session/camera_session.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/controls.dart';
 import '../../widgets/icons.dart';
+import '../../widgets/material/ceramic.dart';
 import 'usb_picker_page.dart';
 import 'wireless_import_sheet.dart';
 import 'camera_flow.dart';
@@ -89,14 +90,14 @@ class ConnCard extends StatelessWidget {
         app.connTitle,
         if (app.connLine.isNotEmpty) app.connLine,
       ].join('，'),
-      child: Container(
+      // a ceramic card (re-skin only; what the card does is unchanged)
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: Sp.l),
+        child: CeramicSurface(
         key: const ValueKey('conn-card'),
-        margin: const EdgeInsets.symmetric(horizontal: Sp.l),
-        decoration: BoxDecoration(
-          color: c.surface,
-          borderRadius: BorderRadius.circular(Rd.card),
-        ),
-        clipBehavior: Clip.antiAlias,
+        radius: MatRadii.panelInner,
+        child: ClipRRect(
+        borderRadius: BorderRadius.circular(MatRadii.panelInner),
         // the whole card does what its action chip does (the chip alone is a small target)
         child: Material(
           color: Colors.transparent,
@@ -154,6 +155,8 @@ class ConnCard extends StatelessWidget {
             ),
           ),
         ),
+        ),
+        ),
       ),
     );
   }
@@ -198,13 +201,14 @@ class ConnCard extends StatelessWidget {
     return Semantics(
       container: true,
       label: '$title，$status',
-      child: Container(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: Sp.l),
+        child: CeramicSurface(
         key: const ValueKey('conn-card'),
-        margin: const EdgeInsets.symmetric(horizontal: Sp.l),
-        constraints: const BoxConstraints(minHeight: 64),
-        decoration: BoxDecoration(color: c.surface, borderRadius: BorderRadius.circular(Rd.card)),
-        clipBehavior: Clip.antiAlias,
+        radius: MatRadii.panelInner,
         padding: const EdgeInsets.fromLTRB(Sp.l, Sp.s, Sp.s, Sp.s),
+        child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 64),
         child: Row(
           children: [
             Padding(
@@ -245,6 +249,8 @@ class ConnCard extends StatelessWidget {
               ),
             ],
           ],
+        ),
+        ),
         ),
       ),
     );
