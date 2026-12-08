@@ -79,7 +79,6 @@ void main() {
   late FtpIngestCoordinator ingest;
   late _Host library;
   final events = <FtpEvent>[];
-  ViewfinderController? controller;
   // Everything a test opened, closed in reverse by tearDown: each step bounded and run once, so one
   // slow or failed close can neither hang the file nor leak into the next test.
   final cleanups = <Future<void> Function()>[];
@@ -117,7 +116,7 @@ void main() {
 
   Future<ViewfinderController> viewfinder({ReconnectPolicy? reconnect}) async {
     final driver = SonyDriver(_NoGatt());
-    final c = controller = ViewfinderController(
+    final c = ViewfinderController(
       ViewfinderDeps(
         openNetwork: (direct, cancelled) async => ViewfinderNetwork(
           sourceAddress: '127.0.0.1',
@@ -138,7 +137,6 @@ void main() {
   }
 
   tearDown(() async {
-    controller = null;
     final run = cleanups.reversed.toList();
     cleanups.clear();
     for (final close in run) {
