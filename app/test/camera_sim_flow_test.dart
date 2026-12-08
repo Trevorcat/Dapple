@@ -1,8 +1,3 @@
-// Excluded from the default run (dart_test.yaml tag camera_sim_flow): under the full parallel suite
-// some cases hang; run alone with: flutter test test/camera_sim_flow_test.dart --run-skipped -t camera_sim_flow
-@Tags(['camera_sim_flow'])
-library;
-
 // End to end: simulated body -> real Sony driver -> viewfinder controller, and the
 // simulated body's FTP push -> real receiver -> library ingest (tool/camera_sim).
 import 'dart:async';
@@ -65,7 +60,7 @@ class _Host implements FtpIngestHost {
 var _next = 0;
 String _host = '127.0.2.1';
 
-Future<void> _until(bool Function() ok, {int seconds = 8, String what = 'condition'}) async {
+Future<void> _until(bool Function() ok, {int seconds = 15, String what = 'condition'}) async {
   final end = DateTime.now().add(Duration(seconds: seconds));
   while (!ok()) {
     if (DateTime.now().isAfter(end)) fail('timed out waiting for $what');
@@ -85,11 +80,16 @@ void main() {
   late _Host library;
   final events = <FtpEvent>[];
   ViewfinderController? controller;
+  // Everything a test opened, closed in reverse by tearDown: each step bounded and run once, so one
+  // slow or failed close can neither hang the file nor leak into the next test.
+  final cleanups = <Future<void> Function()>[];
 
   Future<void> boot({SimShotFormat format = SimShotFormat.rawJpeg, int rawBytes = 200 * 1024, Duration? receiverTimeout}) async {
     _host = '127.0.2.${++_next}';
     inbox = await Directory.systemTemp.createTemp('camera-sim-inbox');
+    cleanups.add(() async => inbox.deleteSync(recursive: true));
     backend = LocalFtpBackend(root: inbox, timeout: receiverTimeout ?? const Duration(seconds: 30));
+    cleanups.add(() => backend.stop());
     await backend.start(port: 0, user: 'camera', pass: 'dapple-test');
     final port = (await backend.status()).port;
     receiver = PhotoReceiver(
@@ -98,17 +98,21 @@ void main() {
       network: LocalNetwork(const DartNetworkPlatform()),
     );
     library = _Host();
+    cleanups.add(() async => receiver.dispose());
     ingest = FtpIngestCoordinator(host: library, receiver: receiver)..attach(onError: (e) => fail('receiver: $e'));
-    receiver.events.listen(events.add);
+    cleanups.add(() async => ingest.close());
+    final sub = receiver.events.listen(events.add);
+    cleanups.add(sub.cancel);
     sim = CameraSim(SimOptions(
       bind: InternetAddress(_host),
       httpPort: 0,
-      fps: 30,
+      fps: 10,
       rawBytes: rawBytes,
       shotFormat: format,
       ftp: FtpTarget('127.0.0.1', port, 'camera', 'dapple-test'),
     ));
-    await sim.start();
+    cleanups.add(() => sim.stop());
+    await sim.start().timeout(const Duration(seconds: 5));
   }
 
   Future<ViewfinderController> viewfinder({ReconnectPolicy? reconnect}) async {
@@ -127,20 +131,24 @@ void main() {
       reconnect: reconnect ?? const ReconnectPolicy(delays: [Duration(milliseconds: 100), Duration(milliseconds: 100)]),
       pollEvery: const Duration(milliseconds: 500),
     );
-    await c.start().timeout(const Duration(seconds: 8));
+    cleanups.add(() async => c.dispose());
+    await c.start().timeout(const Duration(seconds: 15));
     await _until(() => c.value.phase == ViewfinderPhase.streaming, what: 'streaming');
     return c;
   }
 
   tearDown(() async {
-    controller?.dispose();
     controller = null;
-    await sim.stop().timeout(const Duration(seconds: 3), onTimeout: () {});
-    ingest.close();
-    receiver.dispose();
-    await backend.stop().timeout(const Duration(seconds: 3), onTimeout: () {});
+    final run = cleanups.reversed.toList();
+    cleanups.clear();
+    for (final close in run) {
+      try {
+        await close().timeout(const Duration(seconds: 3));
+      } catch (_) {
+        // best effort: a close that fails or stalls must not take the next test down
+      }
+    }
     events.clear();
-    await inbox.delete(recursive: true).catchError((Object _) => inbox);
   });
 
   test('shutter -> FTP arrival -> library import (RAW+JPEG is one photo)', () async {
@@ -225,7 +233,7 @@ void main() {
     await boot();
     final c = await viewfinder();
     sim.faults.busyProps.add(SimCode.iso);
-    await c.setSetting(SettingKey.iso, 800).timeout(const Duration(seconds: 8));
+    await c.setSetting(SettingKey.iso, 800).timeout(const Duration(seconds: 15));
     await _until(() => c.value.message != null, what: 'the message');
     expect(c.value.phase, ViewfinderPhase.streaming);
     expect(sim.state.prop(SimCode.iso)!.value, 400);

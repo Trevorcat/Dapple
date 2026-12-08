@@ -97,7 +97,7 @@ class SimHttpServer {
     _open.add(response);
     streamsOpened++;
     var n = 0;
-    final clock = Stopwatch()..start();
+    final period = Duration(microseconds: 1000000 ~/ fps);
     try {
       while (true) {
         if (_dropRequested) {
@@ -111,8 +111,9 @@ class SimHttpServer {
         await response.flush();
         framesSent++;
         n++;
-        final wait = Duration(microseconds: n * 1000000 ~/ fps) - clock.elapsed;
-        if (wait > Duration.zero) await Future<void>.delayed(wait);
+        // One period per frame, never a catch-up burst: a starved isolate must not be answered by
+        // back-to-back frames (they starve it further) and every frame must yield to the event loop.
+        await Future<void>.delayed(period);
       }
       await response.close();
     } catch (_) {

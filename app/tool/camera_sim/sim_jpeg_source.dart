@@ -12,7 +12,7 @@ abstract class SimFrameSource {
 class SimJpeg2 {
   static final _cache = <int, Uint8List>{};
   static Uint8List cached(int n) {
-    if (_cache.length > 120) _cache.clear();
-    return _cache[n] ??= SimJpeg.testFrame(n);
+    // Few distinct pictures: the pure-Dart encoder is slow, so each is encoded once and replayed.
+    return _cache[n % 60] ??= SimJpeg.testFrame(n % 60);
   }
 }
