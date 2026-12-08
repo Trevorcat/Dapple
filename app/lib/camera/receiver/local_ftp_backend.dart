@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;import './ftp_backend.dart';
 import '../net/local_network.dart';
 import '../../services/ingest.dart';
 import '../net/trace.dart';
+import 'ftp_protocol.dart';
 
 /// Foreground-only FTP receiver. Partial uploads are never visible to ingest.
 class LocalFtpBackend implements FtpBackend {
@@ -193,9 +194,8 @@ class _Client {
   }
 
   Future<void> command(String line) async {
-    final pos = line.indexOf(' ');
-    final cmd = (pos < 0 ? line : line.substring(0, pos)).toUpperCase(),
-        arg = pos < 0 ? '' : line.substring(pos + 1);
+    final parsed = FtpCommand.parse(line);
+    final cmd = parsed.verb, arg = parsed.arg;
     if (cmd == 'QUIT') {
       reply('221 Goodbye');
       await socket.flush();
@@ -276,13 +276,7 @@ class _Client {
           accepted.complete(s);
         });
         final port = _passive!.port;
-        if (cmd == 'EPSV') {
-          reply('229 Entering Extended Passive Mode (|||$port|)');
-        } else {
-          reply(
-            '227 Entering Passive Mode (${socket.address.address.replaceAll('.', ',')},${port >> 8},${port & 255})',
-          );
-        }
+        reply(ftpPassiveReply(extended: cmd == 'EPSV', address: socket.address.address, port: port));
       case 'STOR':
         if (arg.isEmpty ||
             arg == '.' ||

@@ -10,6 +10,7 @@ import '../net/local_network.dart';
 import '../net/network_platform.dart';
 import '../../services/ingest.dart';
 import '../net/trace.dart';
+import 'ftp_protocol.dart';
 
 /// Foreground camera receiver for iOS. Each data connection is passive and tied to its control peer.
 class ForegroundFtp implements FtpBackend {
@@ -176,10 +177,8 @@ class _Session {
           }
           final command = utf8.decode(line, allowMalformed: true).trimRight();
           line = [];
-          final split = command.indexOf(' ');
-          final verb = (split < 0 ? command : command.substring(0, split))
-              .toUpperCase();
-          final arg = split < 0 ? '' : command.substring(split + 1).trimLeft();
+          final parsed = FtpCommand.parse(command, trimArg: true);
+          final verb = parsed.verb, arg = parsed.arg;
           switch (verb) {
             case 'QUIT':
               _reply('221 Bye');
@@ -227,12 +226,8 @@ class _Session {
 
   // Reject hidden names and symlinks, including links in ancestor directories supplied through Files.
   String _path(String arg) {
-    if (arg.contains(RegExp(r'[\x00-\x1f\\]'))) throw const FormatException();
-    final virtual = p.posix.normalize(p.posix.join(_cwd, arg));
-    final parts = p.posix.split(virtual).where((s) => s != '/');
     var local = root.path;
-    for (final part in parts) {
-      if (part.startsWith('.')) throw const FormatException();
+    for (final part in ftpPathSegments(_cwd, arg)) {
       local = p.join(local, part);
       if (FileSystemEntity.typeSync(local, followLinks: false) ==
           FileSystemEntityType.link) {
@@ -266,11 +261,7 @@ class _Session {
       },
     );
     final port = listener.port;
-    _reply(
-      extended
-          ? '229 Entering Extended Passive Mode (|||$port|)'
-          : '227 Entering Passive Mode (${control.address.address.replaceAll('.', ',')},${port ~/ 256},${port % 256})',
-    );
+    _reply(ftpPassiveReply(extended: extended, address: control.address.address, port: port));
   }
 
   Future<void> _command(String verb, String arg) async {

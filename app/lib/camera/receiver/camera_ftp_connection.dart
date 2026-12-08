@@ -104,17 +104,9 @@ class _CameraConnection {
   }
 
   Future<String> path(String arg) async {
-    if (arg.contains(RegExp(r'[\x00-\x1f\\]'))) throw const FormatException();
-    final parts = <String>[];
-    for (final part in (arg.startsWith('/') ? arg : '$cwd/$arg').split('/')) {
-      if (part.isEmpty || part == '.') continue;
-      if (part == '..') {
-        if (parts.isNotEmpty) parts.removeLast();
-        continue;
-      }
-      if (part.startsWith('.')) throw const FormatException();
-      parts.add(part);
-      if (await FileSystemEntity.type(p.joinAll([root.path, ...parts]), followLinks: false) == FileSystemEntityType.link) {
+    final parts = ftpPathSegments(cwd, arg);
+    for (var i = 1; i <= parts.length; i++) {
+      if (await FileSystemEntity.type(p.joinAll([root.path, ...parts.take(i)]), followLinks: false) == FileSystemEntityType.link) {
         throw const FormatException();
       }
     }
@@ -155,11 +147,7 @@ class _CameraConnection {
       },
     );
     final port = listener.port;
-    reply(
-      extended
-          ? '229 Entering Extended Passive Mode (|||$port|)'
-          : '227 Entering Passive Mode (${control.address.address.replaceAll('.', ',')},${port ~/ 256},${port % 256})',
-    );
+    reply(ftpPassiveReply(extended: extended, address: control.address.address, port: port));
   }
 
   Future<void> transfer(Future<void> Function(Socket s) action) async {
@@ -247,9 +235,8 @@ class _CameraConnection {
   }
 
   Future<void> handle(String command) async {
-    final space = command.indexOf(' ');
-    final cmd = (space < 0 ? command : command.substring(0, space)).toUpperCase();
-    final arg = space < 0 ? '' : command.substring(space + 1);
+    final parsed = FtpCommand.parse(command);
+    final cmd = parsed.verb, arg = parsed.arg;
     switch (cmd) {
       case 'QUIT':
         reply('221 Goodbye');

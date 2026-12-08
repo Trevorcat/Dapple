@@ -14,6 +14,7 @@ import '../net/network_platform.dart';
 import 'ftp_issue.dart';
 import '../../services/ingest.dart';
 import '../net/trace.dart';
+import 'ftp_protocol.dart';
 
 part 'camera_ftp_connection.dart';
 
