@@ -10,6 +10,7 @@
 import 'dart:io';
 
 import '../services/capture.dart';import '../camera/receiver/ftp_backend.dart';
+import '../camera/net/local_network.dart';
 import '../services/ingest.dart';
 import '../services/live_bridge.dart';
 import '../services/share_service.dart';
@@ -59,6 +60,19 @@ abstract class VideoPlatform {
   Future<Map<String, dynamic>> capabilities();
 }
 
+/// A camera receiver the platform builds once the app's folders are known
+/// (replacing the default [PlatformServices.wirelessTransfer]).
+class WirelessSetup {
+  const WirelessSetup(this.backend, {this.rootFolder, this.enablesReceiver = false});
+  final FtpBackend backend;
+
+  /// Where received files land when that is the platform's choice (null: the app inbox).
+  final Future<String?> Function()? rootFolder;
+
+  /// The receiver is available on this platform only through this backend.
+  final bool enablesReceiver;
+}
+
 /// Everything the platform side provides, one object per process.
 abstract class PlatformServices {
   /// Replaceable in tests.
@@ -70,6 +84,10 @@ abstract class PlatformServices {
   FtpBackend get wirelessTransfer; // camera -> phone transfer server (Android: FTP service)
   VideoPlatform get video;
   ShareService get share;
+
+  /// The receiver this platform wants for the app's [documents] folder, or null
+  /// to keep [wirelessTransfer] (Android: its foreground service).
+  WirelessSetup? wirelessReceiver({required Directory documents, required LocalNetwork network});
 
   /// True when `dapple/view` (a GPU texture the engine draws into) exists; otherwise the readback path is used.
   bool get gpuView;
@@ -92,6 +110,8 @@ class AndroidPlatformServices implements PlatformServices {
   final CaptureBackend capture = ChannelCaptureBackend();
   @override
   final FtpBackend wirelessTransfer = ChannelFtpBackend();
+  @override
+  WirelessSetup? wirelessReceiver({required Directory documents, required LocalNetwork network}) => null;
   @override
   final VideoPlatform video = _AndroidVideo();
   @override
@@ -147,6 +167,8 @@ class NullServices implements PlatformServices {
   final CaptureBackend capture = NullCaptureBackend();
   @override
   final FtpBackend wirelessTransfer = NullFtpBackend();
+  @override
+  WirelessSetup? wirelessReceiver({required Directory documents, required LocalNetwork network}) => null;
   @override
   final VideoPlatform video = NullVideoPlatform();
   @override

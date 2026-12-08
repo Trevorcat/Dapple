@@ -9,7 +9,9 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../services/capture.dart';import '../camera/receiver/ftp_backend.dart';
+import '../camera/net/local_network.dart';
 import '../camera/receiver/foreground_ftp.dart';
+import '../camera/receiver/local_ftp_backend.dart';
 import '../services/ingest.dart';
 import '../services/live_bridge.dart';
 import '../services/media_permission.dart';
@@ -27,6 +29,9 @@ class IosPlatformServices implements PlatformServices {
   @override
   final FtpBackend wirelessTransfer = ForegroundFtp(() async =>
       Directory(p.join((await getApplicationDocumentsDirectory()).path, 'Originals')).create(recursive: true));
+  @override
+  WirelessSetup wirelessReceiver({required Directory documents, required LocalNetwork network}) =>
+      WirelessSetup(LocalFtpBackend(root: Directory(p.join(documents.path, 'ftp_inbox')), network: network));
   @override
   final VideoPlatform video = _IosVideo();
   @override

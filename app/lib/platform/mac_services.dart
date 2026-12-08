@@ -2,6 +2,10 @@ import 'dart:io';
 
 import 'package:flutter/services.dart';
 
+import 'package:path/path.dart' as p;
+
+import '../camera/net/local_network.dart';
+import '../camera/receiver/camera_ftp_server.dart';
 import '../services/ingest.dart';
 import 'platform_services.dart';
 
@@ -13,6 +17,12 @@ class MacPlatformServices extends NullServices {
   MacFiles get media => _files;
   @override
   bool get gpuView => true;
+  @override
+  WirelessSetup wirelessReceiver({required Directory documents, required LocalNetwork network}) => WirelessSetup(
+    CameraFtpServer(_files.inboxFolder, receipts: File(p.join(documents.path, 'ftp-receipts.jsonl'))),
+    rootFolder: () async => (await _files.inboxFolder()).path,
+    enablesReceiver: true,
+  );
 }
 
 /// AppKit stages Powerbox and Finder selections into the same persistent inbox.

@@ -29,13 +29,10 @@ import '../services/detection.dart';
 import '../platform/usb_camera.dart';
 import '../services/ftp_ingest.dart';
 import '../camera/receiver/ftp_backend.dart';
-import '../camera/receiver/local_ftp_backend.dart';
 import '../camera/receiver/receiver.dart';
 import '../camera/net/local_network.dart';
 import '../camera/net/network_platform.dart';
 import '../camera/session/camera_session.dart';
-import '../camera/receiver/camera_ftp_server.dart';
-import '../camera/receiver/ftp_issue.dart';
 import '../services/usb_ingest.dart';
 import '../services/ingest.dart';
 import '../services/ingest_log.dart';
@@ -53,6 +50,7 @@ import '../services/memory_policy.dart';
 import '../services/tool_models.dart';
 part 'library_actions.dart';
 part 'desktop_ftp_exports.dart';
+part 'ftp_host.dart';
 
 
 /// A transient message (Snackbar on Android). Single instance, newest replaces older
@@ -163,10 +161,11 @@ class AppState extends ChangeNotifier {
   )..addListener(_onReceiverChanged);
   FtpBackend get ftpBackend => receiver.backend;
   set ftpBackend(FtpBackend value) => receiver.backend = value;
+  bool _ownsReceiverBackend = false; // a Dart-side server the platform layer built: stopped with the app
   @visibleForTesting
   bool ftpPlatform = Platform.isAndroid || Platform.isIOS;
-  late final FtpIngestSource ftpSource = FtpIngestSource(ftpBackend, events: receiver.events);
-  StreamSubscription<FtpEvent>? _ftpSub;
+  /// Receiving side of the library: transfer events, inbox reconciliation, RAW + JPEG pairing.
+  late final FtpIngestCoordinator ftpIngest = FtpIngestCoordinator(host: _FtpHost(this), receiver: receiver);
   CameraSession? _camera;
   /// Existing camera state for status widgets; reading it has no native effects.
   CameraSession? get cameraOrNull => _camera;
@@ -742,20 +741,21 @@ class AppState extends ChangeNotifier {
     }
     pickerSource = PickerIngestSource(inbox);
     final desktop = PlatformServices.current.media;
-    if (desktop is MacFiles) {
-      ftpPlatform = true;
-      ftpBackend = CameraFtpServer(desktop.inboxFolder, receipts: File(p.join(_docs.path, 'ftp-receipts.jsonl')));
+    // The platform layer picks the receiver backend (macOS Dart server, iOS foreground server, Android service).
+    final wireless = PlatformServices.current.wirelessReceiver(documents: _docs, network: localNetwork);
+    if (wireless != null) {
+      _ownsReceiverBackend = true;
+      if (wireless.enablesReceiver) ftpPlatform = true;
+      ftpBackend = wireless.backend;
       try {
-        ftpRoot = (await desktop.inboxFolder()).path;
+        final root = await wireless.rootFolder?.call();
+        if (root != null) ftpRoot = root;
       } catch (e) {
         FtpIssue.inbox.log(e);
         ftpError = FtpIssue.inbox.message;
       }
-      pickBackend = (source, known) => desktop.pickItems(inbox, source, known);
-    } else if (Platform.isIOS) {
-      ftpBackend = LocalFtpBackend(root: Directory(p.join(_docs.path, 'ftp_inbox')),
-        network: localNetwork);
     }
+    if (desktop is MacFiles) pickBackend = (source, known) => desktop.pickItems(inbox, source, known);
     _prefs = await SharedPreferences.getInstance();
     padHintSeen = _prefs.getBool('padHintSeen') ?? false;
     settings = AppSettings(
@@ -2687,7 +2687,7 @@ class AppState extends ChangeNotifier {
 
   // ---------------------------------------------------------------- camera FTP receiver (相机无线接收)
   String? ftpRoot;
-  final ftpTransfers = <String, FtpEvent>{};
+  Map<String, FtpEvent> get ftpTransfers => ftpIngest.transfers;
   bool _ftpExporting = false;
   bool get ftpBusy => receiver.state.busy;
   List<Photo> get ftpExportJobs => _photos.values.where((ph) => ph.ftpExport != null).toList()..sort((a, b) => b.addedMs.compareTo(a.addedMs));
@@ -2711,10 +2711,8 @@ class AppState extends ChangeNotifier {
   @visibleForTesting
   set ftpAddresses(List<LocalAddress> v) => receiver.patch(addresses: v);
   void dismissFtpError() => receiver.clearError();
-  int ftpReceived = 0;
-  final Map<String, String> _ftpArriving = {}; // file name -> placeholder photo id
-  Future<void>? _ftpReconciliation;
-  bool _ftpReconcileAgain = false, _ftpClosed = false;
+  int get ftpReceived => ftpIngest.received;
+  set ftpReceived(int v) => ftpIngest.received = v;
 
   String? get ftpAddressText {
     final a = preferredAddress(ftpAddresses);
@@ -2723,9 +2721,7 @@ class AppState extends ChangeNotifier {
 
   Future<void> initFtp() async {
     if (isDemo || !ftpPlatform) return;
-    // The receiver is the one subscriber of the backend; ingest listens to what it publishes.
-    receiver.attach(onError: (Object e) => ingestLog('FTP event stream failed: $e'));
-    _ftpSub ??= receiver.events.listen(_onFtpEvent);
+    ftpIngest.attach(onError: (Object e) => ingestLog('FTP event stream failed: $e'));
     await refreshFtpStatus();
     if (settings.ftpEnabled && !ftpRunning) await setFtpEnabled(true, persist: false);
     await scanFtpInbox();
@@ -2759,186 +2755,17 @@ class AppState extends ChangeNotifier {
     if (cameraSource && cameraName.isEmpty) cameraName = '相机';
   }
 
-  void _onFtpEvent(FtpEvent e) {
-    if (_ftpClosed) return;
-    switch (e.type) {
-      // Receiver state events: the receiver folds them in (see _onReceiverChanged).
-      case 'state':
-      case 'clients':
-      case 'authenticated':
-      case 'clientDisconnected':
-      case 'addresses':
-        break;
-      case 'start':
-        final name = e.name!;
-        ftpTransfers[name] = e;
-        final id = 'ftp:arr:$name';
-        _ftpArriving[name] = id;
-        _photos[id] = Photo(
-            id: id,
-            name: usesDesktopFiles ? e.filename : name,
-            addedMs: DateTime.now().millisecondsSinceEpoch,
-            status: PhotoStatus.arriving,
-            camera: cameraName.isEmpty ? null : cameraName);
-        notifyListeners();
-        break;
-      case 'progress':
-        if (e.name != null) ftpTransfers[e.name!] = e;
-        final ph = _photos[_ftpArriving[e.name] ?? ''];
-        if (ph != null) {
-          final expect = isJpegName(ph.name) ? 12e6 : 40e6;
-          ph.progress = ((e.bytes ?? 0) / expect).clamp(0.02, 0.95).toDouble();
-          notifyListeners();
-        }
-        break;
-      case 'failed':
-        ftpTransfers.remove(e.name);
-        final ph = _photos[_ftpArriving.remove(e.name) ?? ''];
-        if (ph != null) {
-          ph.status = PhotoStatus.interrupted;
-          changed();
-        }
-        break;
-      case 'done':
-        ftpTransfers.remove(e.name);
-        // A completed camera send is an explicit new import, even if the earlier local copy was deleted.
-        if (e.name != null) _excludedLibraryIds.remove('ftp:${e.name}');
-        final id = _ftpArriving.remove(e.sourceName ?? e.name);
-        if (id != null) _photos.remove(id);
-        ftpReceived++;
-        if (usesDesktopFiles && e.path != null) {
-          unawaited(_receivedDesktopFile(e.path!));
-          notifyListeners();
-        } else {
-          final name = e.name, path = e.path, size = e.size;
-          if (name != null && name.isNotEmpty && !p.basename(name).startsWith('.') && path != null && path.isNotEmpty && size != null && size > 0) {
-            final added = _ingestFtpFiles([IncomingFile(id: 'ftp:$name', name: name, path: path, size: size,
-              addedMs: e.modifiedMs != null && e.modifiedMs! > 0 ? e.modifiedMs! : DateTime.now().millisecondsSinceEpoch)]);
-            if (!added) changed(); // Counter/placeholder/exclusion changes still need publishing for a known file.
-          } else {
-            changed();
-            unawaited(scanFtpInbox());
-          }
-        }
-        break;
-    }
-  }
-
-  Future<void> _receivedDesktopFile(String path) async {
-    try {
-      final f = await CameraFtpServer.incomingPhoto(path);
-      if (f != null) ingestFtpFiles([f]);
-    } on FileSystemException catch (e) {
-      FtpIssue.inbox.log(e);
-      ftpError = FtpIssue.inbox.message;
-      notifyListeners();
-    }
-  }
-
   @visibleForTesting
-  void simulateFtpEventForTest(FtpEvent event) {
-    receiver.applyEvent(event);
-    _onFtpEvent(event);
-  }
+  void simulateFtpEventForTest(FtpEvent event) => ftpIngest.simulate(event);
 
   /// Adds everything the service finished receiving that the library does not know yet.
-  Future<void> scanFtpInbox() {
-    if (isDemo || !ftpPlatform || _ftpClosed) return Future.value();
-    _ftpReconcileAgain = true;
-    final running = _ftpReconciliation;
-    if (running != null) return running;
-    final completed = Completer<void>();
-    _ftpReconciliation = completed.future;
-    unawaited(() async {
-      try {
-        do {
-          _ftpReconcileAgain = false;
-          try {
-            final files = await ftpSource.completedFiles();
-            if (_ftpClosed) break;
-            ingestFtpFiles(files);
-          } catch (e) {
-            ingestLog('FTP inbox reconciliation failed: $e');
-          }
-        } while (_ftpReconcileAgain && !_ftpClosed);
-      } finally {
-        _ftpReconciliation = null;
-        completed.complete();
-      }
-    }());
-    return completed.future;
-  }
+  Future<void> scanFtpInbox() => ftpIngest.scanInbox();
 
-  /// RAW+JPEG pairing: a RAW and a JPEG with the same name are one photo (the RAW; the JPEG is kept as
-  /// its in-camera look and instant thumbnail). Works whichever of the two arrives first.
-  void ingestFtpFiles(List<IncomingFile> files) {
-    _ingestFtpFiles(files);
-  }
-
-  bool _ingestFtpFiles(List<IncomingFile> files) {
-    var added = false;
-    for (final f in files) {
-      if (_excludedLibraryIds.contains(f.id) || _trash.containsKey(f.id)) continue;
-      if (_photos.values.any((e) => e.id == f.id || (f.path != null && (e.path == f.path || e.pairedJpeg == f.path)))) continue;
-      final stem = pairStem(f.name);
-      final desktopCamera = usesDesktopFiles && f.id.startsWith('ftp:');
-      bool sameShot(Photo other) => _isWireless(other.id) && pairStem(other.name) == stem &&
-          (!desktopCamera || (settings.ftpRawOnly && other.id.startsWith('ftp:') && other.path != null && f.path != null)) &&
-          (other.uri == null) == (f.uri == null) &&
-          (other.path == null || f.path == null || p.dirname(other.path!) == p.dirname(f.path!));
-      if (isJpegName(f.name)) {
-        final raw = _photos.values.where((e) => sameShot(e) && isRawName(e.name) && e.pairedJpeg == null);
-        if (raw.isNotEmpty) {
-          final r = raw.first;
-          r.pairedJpeg = f.path;
-          r.pairedJpegUri = f.uri;
-          if (r.status != PhotoStatus.done) r.previewPath = f.path;
-          added = true;
-          continue;
-        }
-      }
-      String? pair;
-      String? pairUri;
-      if (isRawName(f.name)) {
-        final jpg = _photos.values.where((e) => sameShot(e) && isJpegName(e.name)).take(1).toList();
-        for (final j in jpg) {
-          pair = j.path;
-          pairUri = j.uri;
-          _photos.remove(j.id);
-        }
-      }
-      final ph = Photo(id: f.id, name: f.name, addedMs: f.addedMs, path: f.path, uri: f.uri,
-          pairedJpeg: pair, pairedJpegUri: pairUri, previewPath: pair);
-      if (frozen) _held.add(f.id);
-      _photos[f.id] = _withDefaultBase(ph);
-      if (desktopCamera && settings.ftpAutoExport) {
-        if (settings.ftpRawOnly && isJpegName(f.name)) {
-          // This is the camera's ready-made preview until the RAW arrives.
-          ph.ftpExport = 'skipped';
-          ph.previewPath = ph.path;
-          ph.status = PhotoStatus.done;
-        } else {
-          if (settings.ftpStyle != null) ph.edit = ph.edit.copyWith(film: settings.ftpStyle);
-          ph.ftpExport = 'queued';
-        }
-      }
-      added = true;
-    }
-    if (!added) return false;
-    changed();
-    for (final ph in _photos.values) {
-      if (ph.status == PhotoStatus.pending) _enqueue(ph.id);
-    }
-    if (usesDesktopFiles) unawaited(_pumpFtpExports());
-    _scheduleDetect();
-    return true;
-  }
+  /// RAW+JPEG pairing: see [FtpIngestCoordinator.ingest].
+  void ingestFtpFiles(List<IncomingFile> files) => ftpIngest.ingest(files);
 
   // ---------------------------------------------------------------- camera on the USB cable (有线导入)
   bool get usbCardActive => usb.cardActive;
-
-  /// Photos that came from the camera (FTP or the USB cable) are paired RAW + JPEG the same way.
-  static bool _isWireless(String id) => id.startsWith('ftp:') || id.startsWith('usb:');
 
   Future<void> initUsb({String? inboxPath}) async {
     if (!usbBackend.available) return;
@@ -3080,13 +2907,12 @@ class AppState extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _detectPending = false;
-    _ftpClosed = true;
+    ftpIngest.close();
     _watchSub?.cancel();
-    _ftpSub?.cancel();
     _camera?.dispose();
     receiver.dispose();
     unawaited(localNetwork.dispose());
-    if (Platform.isIOS || ftpBackend is CameraFtpServer) unawaited(ftpBackend.stop());
+    if (_ownsReceiverBackend) unawaited(ftpBackend.stop());
     usb.dispose();
     _detectTimer?.cancel();
     _scanDebounce?.cancel();

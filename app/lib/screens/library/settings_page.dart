@@ -2,7 +2,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 
-import '../../camera/net/local_network.dart';
+import '../../camera/session/camera_state.dart';
 import '../../editor/panel_layout.dart';
 
 import '../../model/catalog.dart';

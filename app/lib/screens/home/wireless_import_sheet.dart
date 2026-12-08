@@ -3,7 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import '../../camera/net/local_network.dart';
+import '../../camera/session/camera_state.dart';
 import '../../models.dart';
 import '../../state/app_state.dart';
 import '../../theme/tokens.dart';

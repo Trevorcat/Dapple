@@ -1,5 +1,5 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';import '../../camera/receiver/ftp_backend.dart';
+import 'package:flutter/services.dart';import '../../camera/session/camera_state.dart';
 import '../../state/app_state.dart';
 
 Future<void> editFtpPassword(BuildContext context, AppState app) async {

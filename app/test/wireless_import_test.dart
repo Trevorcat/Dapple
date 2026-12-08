@@ -1,12 +1,11 @@
 import 'package:dapple/screens/home/import_flow.dart';
-import 'package:dapple/screens/home/conn_card.dart';import 'package:dapple/camera/receiver/ftp_backend.dart';
+import 'package:dapple/screens/home/conn_card.dart';
 import 'package:dapple/camera/session/camera_session.dart';
 import 'package:dapple/state/app_state.dart';
 import 'package:dapple/theme/tokens.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:dapple/camera/net/local_network.dart';
 
 import 'support/camera_fakes.dart';
 import 'support/harness.dart';

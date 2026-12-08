@@ -5,7 +5,7 @@ import 'package:dapple/camera/vendors/sony/sony_description.dart';
 import 'package:dapple/camera/net/local_network.dart';
 import 'package:dapple/camera/net/cancellation.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'support/camera_fakes.dart';import 'package:dapple/camera/receiver/ftp_backend.dart';
+import 'support/camera_fakes.dart';
 import 'package:dapple/camera/net/camera_route.dart';
 import 'package:dapple/camera/net/ssdp.dart';
 
