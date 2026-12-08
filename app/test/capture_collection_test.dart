@@ -230,6 +230,8 @@ void main() {
     final g = DetectedGroup(kind: 'burst', confidence: .95, photoIds: members.map((p) => p.id).toList(), evSteps: [0, 0, 0], startMs: 1);
     app.detected = [g];
     await pumpDapple(t, app);
+    // at 1.8x the taller group header pushes the cover below the first screen of the lazy list: scroll to it
+    await t.scrollUntilVisible(find.byType(CollectionCover), 200, scrollable: find.descendant(of: find.byKey(const ValueKey('home-scroll')), matching: find.byType(Scrollable)).first);
     expect(find.byType(CollectionCover), findsOneWidget);
     expect(t.widgetList<PhotoTile>(find.byType(PhotoTile)).where((p) => g.photoIds.contains(p.photo.id)), isEmpty);
     await t.ensureVisible(find.byKey(ValueKey('collection-cover-${g.key}')));
