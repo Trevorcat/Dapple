@@ -106,7 +106,7 @@ class ViewfinderLink {
         check();
         await wait(_core.waitForIdle(scope));
         check();
-        await ensurePaired();
+        if (_core.debugCameraIp == null) await ensurePaired();
         final route = await wait(_core.resolveNetwork());
         check();
         _core.recordRoute(route);

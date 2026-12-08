@@ -34,6 +34,10 @@ class LinkCore {
   final VoidCallback notify;
   String? manualHost;
 
+  /// Debug builds only (see CameraSession.debugConnectToIp): a camera on the LAN at this
+  /// address is used as is, with no Bluetooth identity check and no pairing.
+  String? debugCameraIp;
+
   /// Persists the whole link (set by the session, which knows every part).
   Future<void> Function() save = () async {};
 
@@ -138,13 +142,13 @@ class LinkCore {
     _routeCancel = cancellation;
     late final Future<CameraRoute> resolving;
     resolving = (() async {
-      final uuid = await driver.networkIdentity();
+      final uuid = debugCameraIp != null ? null : await driver.networkIdentity();
       check(s);
-      await driver.prepareNetworkControl();
+      if (debugCameraIp == null) await driver.prepareNetworkControl();
       check(s);
       final found = await resolver.resolve(
         expectedUdn: uuid,
-        manualHost: manualHost,
+        manualHost: debugCameraIp ?? manualHost,
         checkValid: checkValid,
         cancellation: cancellation,
       );

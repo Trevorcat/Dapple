@@ -204,6 +204,18 @@ class CameraSession extends ChangeNotifier {
   void setNetwork({String? ssid, String? password}) =>
       _setup.setNetwork(name: ssid, secret: password);
   void setUsePhoneHotspot(bool on) => _setup.setPhoneHotspot(on);
+  /// Debug builds only: use the camera (or the simulator, docs/camera/simulator.md) at [host]
+  /// on the same LAN. The live view then needs neither Bluetooth pairing nor discovery; the
+  /// route is checked as for a manual address (description on port 64321, same /24 as this
+  /// device). null goes back to the paired camera. Never reachable from release builds.
+  void debugConnectToIp(String? host) {
+    if (!kDebugMode) throw StateError('debugConnectToIp is for debug builds');
+    _core.debugCameraIp = host == null || host.isEmpty ? null : host;
+    _core.route = null;
+    _core.cancelRoute();
+    _changed();
+  }
+
   void setDirectViewfinder(bool on) {
     _directViewfinder = on;
     _changed();
