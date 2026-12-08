@@ -303,9 +303,14 @@ class _PublishPageState extends State<PublishPage> {
       final ph = todo[i];
       try {
         if (fallback) {
-          await app.saveToGallery([ph],
+          // saveToGallery reports how many actually reached the album; 0 is a failure of this photo, not a success
+          final saved = await app.saveToGallery([ph],
               longEdge: _size, cropOverride: _ratio, hdr: _hdr && _hdrAvailable, stripLocation: _strip, wideGamut: _p3 && _p3Available);
-          _exported[ph.id] = '';
+          if (saved == 0) {
+            _failed[ph.id] = galleryNotSaved;
+          } else {
+            _exported[ph.id] = '';
+          }
         } else {
           _exported[ph.id] = await app.exportJpeg(ph,
               longEdge: _size, cropOverride: _ratio, hdr: _hdr && _hdrAvailable, stripLocation: _strip, wideGamut: _p3 && _p3Available);

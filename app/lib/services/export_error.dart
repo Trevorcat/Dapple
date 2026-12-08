@@ -20,6 +20,9 @@ class ExportFailure {
   final String detail;
 }
 
+/// The album refused or silently dropped the photo (the save reported 0 photos written).
+const galleryNotSaved = ExportFailure(ExportFailureKind.other, '没能存入相册', '再试一次；仍然失败就移除这张后继续', 'saveToGallery saved 0');
+
 ExportFailure classifyExportError(Object e) {
   final raw = e.toString();
   final text = raw.toLowerCase();

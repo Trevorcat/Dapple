@@ -95,6 +95,7 @@ class _WideApp extends AppState {
 class _SpyApp extends AppState {
   _SpyApp() : super.demo();
   final calls = <({String kind, bool strip})>[];
+  final galleryFailures = <String>{};
   @override
   Future<String> exportJpeg(Photo ph, {int? longEdge, String? cropOverride, bool hdr = false, bool? stripLocation, bool wideGamut = false}) async {
     calls.add((kind: 'export', strip: stripLocation ?? settings.stripLocation));
@@ -104,7 +105,7 @@ class _SpyApp extends AppState {
   @override
   Future<int> saveToGallery(List<Photo> list, {int? longEdge, String? cropOverride, bool hdr = false, bool? stripLocation, bool wideGamut = false}) async {
     calls.add((kind: 'gallery', strip: stripLocation ?? settings.stripLocation));
-    return list.length;
+    return list.where((photo) => !galleryFailures.contains(photo.id)).length;
   }
 }
 
@@ -418,6 +419,26 @@ void main() {
   });
 
   group('partial failure (publish.md, C14)', () {
+    for (final saved in [0, 1]) {
+      testWidgets('gallery fallback with $saved of 2 saved: unsaved photos are failures in the page', (tester) async {
+        final app = _SpyApp();
+        final ids = idsOf(app, 2);
+        app.galleryFailures.addAll(ids.skip(saved));
+        await open(tester, app, ids);
+        await tester.tap(find.byKey(const ValueKey('preset-xhs')));
+        await tester.pump();
+        await tester.tap(find.byKey(const ValueKey('publish-share')));
+        await step(tester);
+        await tester.tap(find.byKey(const ValueKey('handoff-gallery')));
+        await step(tester);
+        expect(find.byKey(const ValueKey('done-title')), findsNothing);
+        expect(find.byKey(const ValueKey('publish-failed')), findsOneWidget);
+        expect(find.textContaining('没能存入相册'), findsWidgets);
+        expect(find.byKey(const ValueKey('failed-skip')), saved > 0 ? findsOneWidget : findsNothing);
+        await tester.pump(const Duration(seconds: 9));
+      });
+    }
+
     testWidgets('a failed photo is named in the page; retry redoes only it; the others are kept', (tester) async {
       final app = _FlakyApp({1});
       final ids = idsOf(app, 3);
