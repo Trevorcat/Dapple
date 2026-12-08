@@ -92,7 +92,6 @@ class _DesktopLibraryState extends State<DesktopLibrary> {
                         fillColor: c.ceramic.wellTop,
                         hintText: '搜索文件名',
                         hintStyle: T.small(c.text2),
-                        prefixIcon: const Icon(Icons.search, size: 17),
                         border: OutlineInputBorder(borderRadius: BorderRadius.circular(MatRadii.chip), borderSide: BorderSide.none),
                       ),
                       onChanged: (s) => setState(() => _query = s.trim()),
@@ -104,18 +103,17 @@ class _DesktopLibraryState extends State<DesktopLibrary> {
                   ),
                 ),
                 const Spacer(),
-                DropdownButton<_Order>(
-                  value: _order,
-                  style: T.small(c.text),
-                  underline: const SizedBox.shrink(),
-                  items: const [
-                    DropdownMenuItem(value: _Order.date, child: Text('拍摄日期')),
-                    DropdownMenuItem(value: _Order.name, child: Text('文件名')),
-                  ],
-                  onChanged: (v) {
-                    if (v != null) setState(() => _order = v);
-                  },
+                SizedBox(
+                  width: 168,
+                  child: DSegmented(
+                    key: const ValueKey('library-order'),
+                    semanticsLabel: '排序',
+                    labels: const ['拍摄日期', '文件名'],
+                    index: _order.index,
+                    onChanged: (i) => setState(() => _order = _Order.values[i]),
+                  ),
                 ),
+                const SizedBox(width: 8),
                 ThumbnailSize(value: _size, onChanged: (v) => setState(() => _size = v)),
               ],
             ),

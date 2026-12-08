@@ -129,7 +129,7 @@ class _DockItem extends StatelessWidget {
                     child: Text(
                       s.value.isEmpty ? '--' : s.value,
                       maxLines: 1,
-                      style: T.body(c.text, w: on ? FontWeight.w700 : FontWeight.w500, tabular: true),
+                      style: T.body(c.text, w: on ? FontWeight.w600 : FontWeight.w500, tabular: true),
                     ),
                   ),
                   Text(
@@ -242,7 +242,7 @@ class _ValueStripState extends State<ValueStrip> {
                     child: Text(
                       s.options[i].text,
                       maxLines: 1,
-                      style: T.body(i == _page ? c.text : c.text2, w: i == _page ? FontWeight.w700 : FontWeight.w500, tabular: true),
+                      style: T.body(i == _page ? c.text : c.text2, w: i == _page ? FontWeight.w600 : FontWeight.w500, tabular: true),
                     ),
                   ),
                 ),

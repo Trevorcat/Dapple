@@ -760,73 +760,47 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
             children: [
               Column(
                 children: [
-                  Material(
-                    color: c.surface,
+                  // the macOS toolbar: the stage colour with ceramic round buttons (same buttons as the phone's top bar), the one primary action in glaze
+                  ColoredBox(
+                    color: c.bg,
                     child: ListenableBuilder(
                       listenable: Listenable.merge([app, app.editTick, ctl.compare, wm]),
-                      builder: (_, _) => SizedBox(
-                        height: 46,
-                        child: Row(
-                          children: [
-                            IconButton(
-                              tooltip: '返回照片',
-                              onPressed: () => Navigator.of(context).pop(),
-                              icon: const DIcon(DI.back, size: 19),
-                            ),
-                            Expanded(
-                              child: Text(
-                                ph.name,
-                                key: const ValueKey('desktop-filename'),
-                                overflow: TextOverflow.ellipsis,
-                                style: T.small(c.text, w: FontWeight.w600),
+                      builder: (_, _) {
+                        Widget tb(String tip, DI icon, VoidCallback? onTap, {bool? pressed, Key? key}) =>
+                            Tooltip(message: tip, child: DIconButton(icon, key: key, label: tip, ceramic: true, size: 20, pressed: pressed, onPressed: onTap));
+                        return SizedBox(
+                          height: 56,
+                          child: Row(
+                            children: [
+                              const SizedBox(width: 6),
+                              tb('返回照片', DI.back, () => Navigator.of(context).pop()),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  ph.name,
+                                  key: const ValueKey('desktop-filename'),
+                                  overflow: TextOverflow.ellipsis,
+                                  style: T.small(c.text, w: FontWeight.w600),
+                                ),
                               ),
-                            ),
-                            IconButton(
-                              tooltip: '裁切',
-                              onPressed: ctl.toggleCrop,
-                              isSelected: wm.focused?.group == EGroup.crop,
-                              icon: const DIcon(DI.crop, size: 17),
-                            ),
-                            TextButton.icon(
-                              onPressed: app.settings.autoProcess ? () => ctl.setAuto(!ph.edit.auto) : null,
-                              style: TextButton.styleFrom(foregroundColor: ph.edit.auto ? c.accent : c.text2),
-                              icon: const DIcon(DI.auto, size: 16),
-                              label: const Text('自动'),
-                            ),
-                            IconButton(
-                              tooltip: '撤销',
-                              onPressed: app.canUndo(id) ? () => app.undo(id) : null,
-                              icon: const DIcon(DI.undo, size: 17),
-                            ),
-                            IconButton(
-                              tooltip: '重做',
-                              onPressed: app.canRedo(id) ? () => app.redo(id) : null,
-                              icon: const DIcon(DI.redo, size: 17),
-                            ),
-                            IconButton(
-                              tooltip: '对比原片',
-                              isSelected: ctl.compare.value,
-                              onPressed: ctl.toggleCompareA11y,
-                              icon: const DIcon(DI.compare, size: 18),
-                            ),
-                            IconButton(key: _moreAnchorKey, tooltip: '更多', onPressed: () => _toggleMenu(const {}), icon: const DIcon(DI.more, size: 18)),
-                            const VerticalDivider(indent: 12, endIndent: 12),
-                            IconButton(
-                              tooltip: '显示或隐藏照片',
-                              isSelected: _showLibrary,
-                              onPressed: () => setState(() => _showLibrary = !_showLibrary),
-                              icon: const DIcon(DI.photos, size: 17),
-                            ),
-                            const SizedBox(width: 8),
-                            FilledButton.icon(
-                              onPressed: app.isSaving(id) ? null : () => app.saveOneToAlbum(ph),
-                              icon: const DIcon(DI.save, size: 16),
-                              label: const Text('导出 JPEG'),
-                            ),
-                            const SizedBox(width: 12),
-                          ],
-                        ),
-                      ),
+                              tb('裁切', DI.crop, ctl.toggleCrop, pressed: wm.focused?.group == EGroup.crop),
+                              FilterChip32('自动', selected: ph.edit.auto, onTap: app.settings.autoProcess ? () => ctl.setAuto(!ph.edit.auto) : null),
+                              tb('撤销', DI.undo, app.canUndo(id) ? () => app.undo(id) : null),
+                              tb('重做', DI.redo, app.canRedo(id) ? () => app.redo(id) : null),
+                              tb('对比原片', DI.compare, ctl.toggleCompareA11y, pressed: ctl.compare.value),
+                              KeyedSubtree(key: _moreAnchorKey, child: tb('更多', DI.more, () => _toggleMenu(const {}))),
+                              const SizedBox(width: 6),
+                              tb('显示或隐藏照片', DI.photos, () => setState(() => _showLibrary = !_showLibrary), pressed: _showLibrary),
+                              const SizedBox(width: 8),
+                              SizedBox(
+                                width: 148,
+                                child: PrimaryButton('导出 JPEG', height: 40, onPressed: app.isSaving(id) ? null : () => app.saveOneToAlbum(ph)),
+                              ),
+                              const SizedBox(width: 12),
+                            ],
+                          ),
+                        );
+                      },
                     ),
                   ),
                   Divider(height: 1, color: c.sep),

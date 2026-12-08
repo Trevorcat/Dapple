@@ -72,7 +72,7 @@ class _ReceivingTile extends StatelessWidget {
         child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
           SizedBox.square(
             dimension: 26,
-            child: CircularProgressIndicator(value: transfer.fraction, strokeWidth: 3, backgroundColor: c.track, semanticsLabel: '正在接收'),
+            child: CircularProgressIndicator(value: transfer.fraction, strokeWidth: 3, color: c.accent, backgroundColor: c.track, semanticsLabel: '正在接收'),
           ),
           const SizedBox(height: 6),
           Text(transfer.filename, maxLines: 1, overflow: TextOverflow.ellipsis, style: T.small(c.text)),
@@ -83,16 +83,31 @@ class _ReceivingTile extends StatelessWidget {
   }
 }
 
+/// The desktop library's thumbnail-size slider: a small control, so it is the platform slider dressed in the material's colours (a well
+/// track, the tertiary glaze for the filled part, a white ceramic knob) rather than the labelled row of [DSlider].
 class ThumbnailSize extends StatelessWidget {
   const ThumbnailSize({super.key, required this.value, required this.onChanged});
   final double value;
   final ValueChanged<double> onChanged;
   @override
-  Widget build(BuildContext context) => Tooltip(
-    message: '缩略图大小',
-    child: SizedBox(
-      width: 104,
-      child: Slider(value: value, onChanged: onChanged, semanticFormatterCallback: (v) => '${(v * 100).round()}%'),
-    ),
-  );
+  Widget build(BuildContext context) {
+    final c = context.c;
+    return Tooltip(
+      message: '缩略图大小',
+      child: SizedBox(
+        width: 104,
+        child: SliderTheme(
+          data: SliderTheme.of(context).copyWith(
+            trackHeight: 8,
+            activeTrackColor: c.glaze.on.stops[1],
+            inactiveTrackColor: c.ceramic.wellTop,
+            thumbColor: c.ceramic.raisedTop,
+            overlayColor: c.glaze.on.stops[1].withValues(alpha: .15),
+            thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 11, elevation: 2, pressedElevation: 2),
+          ),
+          child: Slider(value: value, onChanged: onChanged, semanticFormatterCallback: (v) => '${(v * 100).round()}%'),
+        ),
+      ),
+    );
+  }
 }

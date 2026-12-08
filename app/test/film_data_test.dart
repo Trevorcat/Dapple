@@ -167,6 +167,8 @@ void main() {
       ));
       await settle(t, 2);
       await t.scrollUntilVisible(find.byKey(const ValueKey('licenses')), 300, scrollable: find.byType(Scrollable).first);
+      await t.drag(find.byType(Scrollable).first, const Offset(0, -500)); // the settings cards are taller now; scrollUntilVisible stops at the cache extent
+      await t.pump(const Duration(milliseconds: 100));
       await t.tap(find.byKey(const ValueKey('licenses')));
       await settle(t, 5);
       expect(find.byType(LicensesPage), findsOneWidget);

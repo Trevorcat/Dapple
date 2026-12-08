@@ -7,44 +7,9 @@ import '../../state/app_state.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/controls.dart';
 import '../../widgets/icons.dart';
+import '../../widgets/material/ceramic_dialogs.dart';
+import '../../widgets/material/glaze.dart';
 import '../../widgets/photo_art.dart';
-
-/// Medium dialog button (48 high, radius 24): secondary chip on the left, primary on the right.
-class DialogButton extends StatelessWidget {
-  const DialogButton(this.label, {super.key, this.onPressed, this.primary = false, this.danger = false});
-  final String label;
-  final VoidCallback? onPressed;
-  final bool primary, danger;
-
-  @override
-  Widget build(BuildContext context) {
-    final c = context.c;
-    final bg = danger ? c.danger : (primary ? c.accentBtn : c.chip);
-    final fg = (danger || primary) ? Colors.white : c.text;
-    return Semantics(
-      button: true,
-      enabled: onPressed != null,
-      label: label,
-      excludeSemantics: true,
-      child: Opacity(
-        opacity: onPressed == null ? 0.4 : 1,
-        child: Material(
-          color: bg,
-          borderRadius: BorderRadius.circular(Rd.ctaMd),
-          child: InkWell(
-            borderRadius: BorderRadius.circular(Rd.ctaMd),
-            onTap: onPressed,
-            child: Container(
-              height: 48,
-              alignment: Alignment.center,
-              child: Text(label, style: T.body(fg, w: FontWeight.w500)),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
 
 Future<void> showSyncDialog(BuildContext context, AppState app, Photo src) {
   final n = DateTime.fromMillisecondsSinceEpoch(src.addedMs);
@@ -52,15 +17,10 @@ Future<void> showSyncDialog(BuildContext context, AppState app, Photo src) {
     for (final p in app.editable)
       if (p.id != src.id && p.status == PhotoStatus.done && _sameDay(DateTime.fromMillisecondsSinceEpoch(p.addedMs), n)) p
   ];
-  // Material modal bottom sheet (drag handle + close icon), not an iOS-style cancel/confirm dialog.
-  return showModalBottomSheet<void>(
+  // a ceramic sheet floating 8 dp from the edges (panels.md); the close button is a ceramic disc
+  return showCeramicSheet<void>(
     context: context,
-    isScrollControlled: true,
-    showDragHandle: true,
-    backgroundColor: context.c.surface,
-    barrierColor: context.c.scrim,
-    constraints: const BoxConstraints(maxWidth: 560),
-    shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(Rd.sheet))),
+    barrier: context.c.scrim,
     builder: (_) => _SyncDialog(app: app, src: src, targets: targets),
   );
 }
@@ -84,28 +44,22 @@ class _SyncDialogState extends State<_SyncDialog> {
   Widget build(BuildContext context) {
     final c = context.c;
     final n = picked.length;
-    final bottom = MediaQuery.paddingOf(context).bottom;
     return Semantics(
       explicitChildNodes: true,
       scopesRoute: true,
       namesRoute: true,
       label: '同步设置',
-      child: SingleChildScrollView(
-          padding: EdgeInsets.fromLTRB(24, 0, 24, 16 + bottom),
+      child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
           child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
             Row(children: [
-              Transform.translate(
-                  offset: const Offset(-12, 0),
-                  child: DIconButton(DI.close,
-                      key: const ValueKey('sync-cancel'), label: '关闭', onPressed: () => Navigator.pop(context))),
+              DIconButton(DI.close, key: const ValueKey('sync-cancel'), label: '关闭', ceramic: true, onPressed: () => Navigator.pop(context)),
+              const SizedBox(width: 8),
               Expanded(
-                child: Transform.translate(
-                  offset: const Offset(-12, 0),
-                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                    Text('同步设置', style: T.h2(c.text)),
-                    Text(n == 0 ? '没有选中的照片' : '同步到 $n 张', key: const ValueKey('sync-subtitle'), style: T.small(c.text2)),
-                  ]),
-                ),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text('同步设置', style: T.h2(c.text)),
+                  Text(n == 0 ? '没有选中的照片' : '同步到 $n 张', key: const ValueKey('sync-subtitle'), style: T.small(c.text2)),
+                ]),
               ),
             ]),
             const SizedBox(height: 16),
@@ -134,10 +88,10 @@ class _SyncDialogState extends State<_SyncDialog> {
                                 Positioned(
                                     right: 2,
                                     top: 2,
-                                    child: Container(
-                                        width: 14,
-                                        height: 14,
-                                        decoration: BoxDecoration(color: c.accentBtn, shape: BoxShape.circle, border: Border.all(color: Colors.white, width: 1.5)))),
+                                    child: SizedBox(
+                                        width: 16,
+                                        height: 16,
+                                        child: GlazeFill(tones: c.glaze.on, radius: 8, smooth: false, thin: true, child: Center(child: DIcon(DI.check, size: 10, color: c.glaze.on.ink, stroke: 3))))),
                             ]),
                           ),
                         ),
@@ -167,9 +121,8 @@ class _SyncDialogState extends State<_SyncDialog> {
                 ),
               ),
             const SizedBox(height: 16),
-            DialogButton('同步',
+            PrimaryButton('同步',
                 key: const ValueKey('sync-confirm'),
-                primary: true,
                 onPressed: n == 0
                     ? null
                     : () {
