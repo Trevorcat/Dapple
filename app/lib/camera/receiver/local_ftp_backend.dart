@@ -6,6 +6,7 @@ import 'dart:math';
 import 'package:path/path.dart' as p;import './ftp_backend.dart';
 import '../net/local_network.dart';
 import '../../services/ingest.dart';
+import '../net/trace.dart';
 
 /// Foreground-only FTP receiver. Partial uploads are never visible to ingest.
 class LocalFtpBackend implements FtpBackend {
@@ -44,13 +45,13 @@ class LocalFtpBackend implements FtpBackend {
       if (client._closed) throw StateError('Receiver stopped');
       return partial.rename(target);
     });
-    _publishBarrier = result.then<void>((_) {}, onError: (Object _) {});
+    _publishBarrier = result.then<void>((_) {}, onError: (Object e, StackTrace st) => traceSwallowed('local_ftp_backend#3', e, st));
     return result;
   }
 
   Future<void> _serialize(Future<void> Function() action) {
     final next = _lifecycle.then((_) => action());
-    _lifecycle = next.then<void>((_) {}, onError: (Object _) {});
+    _lifecycle = next.then<void>((_) {}, onError: (Object e, StackTrace st) => traceSwallowed('local_ftp_backend#4', e, st));
     return next;
   }
 
@@ -183,7 +184,8 @@ class _Client {
           }
         }
       }
-    } catch (_) {
+    } catch (e, st) {
+    traceSwallowed('local_ftp_backend#1', e, st);
     } finally {
       await close();
       if (!finished.isCompleted) finished.complete();
@@ -254,7 +256,7 @@ class _Client {
       case 'PASV':
         await _resetPassive();
         _accepted = Completer<Socket>();
-        unawaited(_accepted!.future.then<void>((_) {}, onError: (Object _) {}));
+        unawaited(_accepted!.future.then<void>((_) {}, onError: (Object e, StackTrace st) => traceSwallowed('local_ftp_backend#5', e, st)));
         final accepted = _accepted!;
         final passive = await ServerSocket.bind(socket.address, 0);
         if (_closed) {
@@ -338,7 +340,8 @@ class _Client {
             ),
           );
           reply('226 Transfer complete');
-        } catch (_) {
+        } catch (e, st) {
+          traceSwallowed('local_ftp_backend#2', e, st);
           reply('426 Transfer aborted');
           owner._emit(
             FtpEvent(

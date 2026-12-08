@@ -75,12 +75,12 @@ class CameraSession extends ChangeNotifier {
     _core.onReceiver();
   }
 
-  /// Production wiring: native Bluetooth/secret/network channels and the
+  /// Production wiring: native Bluetooth/secret channels, the app's one network [platform] and the
   /// [receiver] the app already owns.
   factory CameraSession.production({
     required PhotoReceiver receiver,
     bool Function()? receiverEnabled,
-    NetworkPlatform platform = const ChannelNetworkPlatform(),
+    required NetworkPlatform platform,
   }) {
     final profiles = PairedCameraStore(const ChannelSecretStore(), legacy: legacyProfiles);
     final registry = defaultCameraRegistry();
@@ -352,10 +352,27 @@ class CameraSession extends ChangeNotifier {
     unawaited(_addressSub.cancel());
     unawaited(_lostSub.cancel());
     unawaited(_leaseSub.cancel());
-    unawaited(_link.releaseAll().catchError((Object _) {}));
-    unawaited(_core.registry.dispose().catchError((Object _) {}));
-    unawaited(_core.leases.releaseHotspot().catchError((Object _) {}));
+    unawaited(_teardown());
     super.dispose();
+  }
+}
+
+/// Everything that must be given back when the session goes away, each step on
+/// its own so one failure does not skip the rest.
+extension on CameraSession {
+  Future<void> _teardown() async {
+    Future<void> step(String name, Future<void> Function() f) async {
+      try {
+        await f();
+      } catch (e, st) {
+        traceSwallowed('CameraSession.dispose $name', e, st);
+      }
+    }
+
+    await step('viewfinder', _link.releaseAll);
+    await step('hotspot', _core.leases.releaseHotspot);
+    await step('drivers', _core.registry.dispose);
+    await step('leases', _core.leases.dispose);
   }
 }
 

@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'channel_call.dart';
 import 'network_platform.dart';
+import 'trace.dart';
 
 class LeaseFailure implements Exception {
   const LeaseFailure(this.message);
@@ -30,10 +32,17 @@ class Lease {
 /// At most one camera-network lease has an owner; releases are serialized so a
 /// new join never races the previous release.
 class WifiLeases {
-  WifiLeases(this.platform) {
+  WifiLeases(
+    this.platform, {
+    this.joinTimeout = const Duration(seconds: 50),
+    this.releaseTimeout = ChannelDeadlines.quick,
+  }) {
     _sub = platform.lost.listen(_onLost);
   }
   final NetworkPlatform platform;
+
+  /// How long a join may take / how long a release may block the next join.
+  final Duration joinTimeout, releaseTimeout;
   late final StreamSubscription<NetworkLost> _sub;
   final _changes = StreamController<void>.broadcast();
   final _activeLost = StreamController<void>.broadcast();
@@ -72,7 +81,7 @@ class WifiLeases {
     String? bssid,
   }) => platform
       .joinCameraWifi(ssid: ssid, password: password, bssid: bssid)
-      .timeout(const Duration(seconds: 50));
+      .timeout(joinTimeout);
 
   /// Validates a platform join and makes it the owner's active lease.
   Lease adopt(Object owner, WifiJoin joined) {
@@ -108,13 +117,19 @@ class WifiLeases {
     _owner = null;
     _leaseId = null;
     _lost = null;
+    // A release that fails or hangs is logged and the chain goes on: the
+    // next join must never wait for ever behind a stuck native release, and a
+    // failing release must not hide the failure of whatever led to it.
     final releasing = _release
-        .then((_) => platform.releaseCameraWifi(leaseId: leaseId))
+        .then((_) => platform.releaseCameraWifi(leaseId: leaseId).timeout(releaseTimeout))
+        .catchError((Object e, StackTrace st) {
+          traceSwallowed('WifiLeases.release', e, st);
+        })
         .whenComplete(() {
           _pending--;
           if (!_changes.isClosed) _changes.add(null);
         });
-    _release = releasing.catchError((Object _) {});
+    _release = releasing;
     await releasing;
   }
 
@@ -122,6 +137,7 @@ class WifiLeases {
   Future<void> releaseHotspot() => platform.releaseHotspot();
 
   Future<void> dispose() async {
+    _owner = null;
     await _sub.cancel();
     await _changes.close();
     await _activeLost.close();

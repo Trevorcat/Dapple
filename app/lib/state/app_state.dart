@@ -143,9 +143,10 @@ class AppState extends ChangeNotifier {
   /// False where the platform has no video layer (iOS today): the 视频 → 动态照片 entry is not offered. Demo / tests: true.
   late bool videoLayer = isDemo ? true : PlatformServices.current.video.available;
   /// The camera link: the only camera-network object the app state holds.
-  late final LocalNetwork localNetwork = LocalNetwork(
-    Platform.isAndroid || Platform.isIOS ? const ChannelNetworkPlatform() : const DartNetworkPlatform(),
-  );
+  /// The one native network channel: the receiver's addresses and the camera session's leases share it.
+  final NetworkPlatform networkPlatform =
+      Platform.isAndroid || Platform.isIOS ? const ChannelNetworkPlatform() : const DartNetworkPlatform();
+  late final LocalNetwork localNetwork = LocalNetwork(networkPlatform);
   late final PhotoReceiver receiver = PhotoReceiver(
     backend: PlatformServices.current.wirelessTransfer,
     network: localNetwork,
@@ -171,6 +172,7 @@ class AppState extends ChangeNotifier {
   CameraSession? get cameraOrNull => _camera;
   CameraSession get camera => _camera ??= CameraSession.production(
     receiver: receiver,
+    platform: networkPlatform,
     receiverEnabled: () => settings.ftpEnabled,
   );
 
@@ -3083,6 +3085,7 @@ class AppState extends ChangeNotifier {
     _ftpSub?.cancel();
     _camera?.dispose();
     receiver.dispose();
+    unawaited(localNetwork.dispose());
     if (Platform.isIOS || ftpBackend is CameraFtpServer) unawaited(ftpBackend.stop());
     usb.dispose();
     _detectTimer?.cancel();

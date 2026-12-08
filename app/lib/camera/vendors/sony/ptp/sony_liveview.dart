@@ -12,6 +12,7 @@ import 'ptp_transport.dart';
 import 'sony_control.dart';
 import 'sony_frame_metadata.dart';
 import 'sony_properties.dart';
+import '../../../net/trace.dart';
 
 export 'liveview_stream.dart';
 export 'ptp_decode.dart';
@@ -232,7 +233,8 @@ class SonyLiveView {
               unawaited(stop());
             },
           );
-    } catch (_) {
+    } catch (e, st) {
+      traceSwallowed('sony_liveview#1', e, st);
       if (generation == _generation) await stop();
       rethrow;
     } finally {
@@ -265,7 +267,7 @@ class SonyLiveView {
     // The HTTP transport is already closed. An async generator can still be
     // waiting for its pending request future; do not hold Stop behind that.
     final cancelled = framesSub?.cancel();
-    if (cancelled != null) unawaited(cancelled.catchError((Object _) {}));
+    if (cancelled != null) unawaited(cancelled.catchError((Object e, StackTrace st) => traceSwallowed('sony_liveview#2', e, st)));
     await session?.close();
     await route?.close();
   }

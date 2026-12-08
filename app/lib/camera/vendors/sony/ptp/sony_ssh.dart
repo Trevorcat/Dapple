@@ -7,6 +7,7 @@ import 'package:dartssh2/dartssh2.dart';
 
 import '../ble/sony_gatt.dart';
 import 'sony_liveview.dart';
+import '../../../net/trace.dart';
 
 /// Ephemeral credentials obtained over the already paired BLE connection.
 /// Deliberately has no value-bearing diagnostic representation or persistence.
@@ -130,7 +131,8 @@ class _DartSshClient implements SonySshClient {
     client.socket.destroy();
     try {
       await closing;
-    } catch (_) {
+    } catch (e, st) {
+      traceSwallowed('sony_ssh#1', e, st);
       /* Transport is already destroyed. */
     }
   }
@@ -154,7 +156,8 @@ Future<SonySshClient> _connect(
         authTimeout: timeout,
       ),
     );
-  } catch (_) {
+  } catch (e, st) {
+    traceSwallowed('sony_ssh#2', e, st);
     socket.destroy();
     rethrow;
   }
@@ -258,7 +261,8 @@ Future<SonyTransportRoute> openSonySecureRoute(
       forwardedPorts: Map.unmodifiable(ports),
       close: owner.close,
     );
-  } catch (_) {
+  } catch (e, st) {
+    traceSwallowed('sony_ssh#3', e, st);
     await owner.close();
     rethrow;
   }
@@ -310,7 +314,8 @@ class _SonySshRouteOwner {
         socket.cast<List<int>>().pipe(forwarding.sink),
         forwarding.stream.cast<List<int>>().pipe(socket),
       ], eagerError: true);
-    } catch (_) {
+    } catch (e, st) {
+      traceSwallowed('sony_ssh#4', e, st);
       if (!closed) await close();
     } finally {
       sockets.remove(socket);

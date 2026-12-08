@@ -4,6 +4,7 @@ import 'dart:ui' as ui;
 import '../core/camera_link.dart';
 import '../net/cancellation.dart';
 import '../session/viewfinder_link.dart';
+import '../net/trace.dart';
 
 /// One run of the live view: its camera link, its network lease, and the queue
 /// that keeps camera commands strictly in order.
@@ -45,7 +46,7 @@ class ViewfinderAttempt {
       unawaited(enqueue(() async {
         try {
           await l.release(fire: false);
-        } catch (_) {}
+        } catch (e, st) { traceSwallowed('viewfinder_attempt#1', e, st); }
       }));
     }
   }
@@ -60,18 +61,19 @@ class ViewfinderAttempt {
     pending = null;
     final cancelFrames = frames?.cancel();
     final cancelLost = networkLost?.cancel();
-    await _tail.catchError((Object _) {});
+    await _tail.catchError((Object e, StackTrace st) => traceSwallowed('viewfinder_attempt#4', e, st));
     if (!cancelled.isCompleted) cancelled.complete();
     try {
       await link?.close();
-    } catch (_) {
+    } catch (e, st) {
+      traceSwallowed('viewfinder_attempt#3', e, st);
       /* transport teardown is best effort */
     }
-    if (cancelFrames != null) unawaited(cancelFrames.catchError((Object _) {}));
-    if (cancelLost != null) unawaited(cancelLost.catchError((Object _) {}));
+    if (cancelFrames != null) unawaited(cancelFrames.catchError((Object e, StackTrace st) => traceSwallowed('viewfinder_attempt#5', e, st)));
+    if (cancelLost != null) unawaited(cancelLost.catchError((Object e, StackTrace st) => traceSwallowed('viewfinder_attempt#6', e, st)));
     try {
       await network?.close();
-    } catch (_) {}
+    } catch (e, st) { traceSwallowed('viewfinder_attempt#2', e, st); }
   }
 }
 

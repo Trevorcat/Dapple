@@ -161,7 +161,7 @@ mixin SonyBleAccessPoint {
             _cameraApAbort = null;
             try {
               await platform.notify(uuid, false).timeout(timeout);
-            } catch (_) {}
+            } catch (e, st) { traceSwallowed('sony_ble_access_point#1', e, st); }
           }
         }).whenComplete(() {
           if (identical(_cameraApPreparing, preparing)) {

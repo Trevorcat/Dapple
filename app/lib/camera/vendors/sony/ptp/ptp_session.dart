@@ -9,6 +9,7 @@ import 'ptp_decode.dart';
 import 'ptp_transport.dart';
 import 'sony_control.dart';
 import 'sony_properties.dart';
+import '../../../net/trace.dart';
 
 part 'ptp_session_control.dart';
 
@@ -144,7 +145,8 @@ class SonyPtpSession {
           if (!_closing) unawaited(close());
         }),
       );
-    } catch (_) {
+    } catch (e, st) {
+      traceSwallowed('ptp_session#1', e, st);
       await close();
       rethrow;
     }
@@ -284,7 +286,8 @@ class SonyPtpSession {
           throw const FormatException('Invalid PTP event');
         }
       }
-    } catch (_) {
+    } catch (e, st) {
+      traceSwallowed('ptp_session#2', e, st);
       if (!_closing) await close();
     }
   }

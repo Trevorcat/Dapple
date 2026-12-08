@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/services.dart';
 
+import 'channel_call.dart';
 import 'local_network.dart';
 
 /// Credentials and address of the phone's own hotspot.
@@ -53,7 +54,12 @@ class ChannelNetworkPlatform implements NetworkPlatform {
   @override
   Future<List<LocalAddress>> addresses() async => [
     for (final a
-        in (await _channel.invokeListMethod<dynamic>('addresses') ?? const []))
+        in (await channelCall(
+              'net.addresses',
+              ChannelDeadlines.quick,
+              () => _channel.invokeListMethod<dynamic>('addresses'),
+            ) ??
+            const []))
       LocalAddress(
         (a as Map)['iface'] as String,
         a['ip'] as String,
@@ -64,7 +70,12 @@ class ChannelNetworkPlatform implements NetworkPlatform {
   @override
   Future<HotspotInfo> createHotspot() async {
     final m =
-        await _channel.invokeMapMethod<String, dynamic>('createHotspot') ?? {};
+        await channelCall(
+          'net.createHotspot',
+          ChannelDeadlines.hotspot,
+          () => _channel.invokeMapMethod<String, dynamic>('createHotspot'),
+        ) ??
+        {};
     return HotspotInfo(
       m['ssid'] as String? ?? '',
       m['password'] as String? ?? '',
@@ -74,7 +85,11 @@ class ChannelNetworkPlatform implements NetworkPlatform {
 
   @override
   Future<void> releaseHotspot() async {
-    await _channel.invokeMethod<dynamic>('releaseHotspot');
+    await channelCall(
+      'net.releaseHotspot',
+      ChannelDeadlines.quick,
+      () => _channel.invokeMethod<dynamic>('releaseHotspot'),
+    );
   }
 
   @override
@@ -84,11 +99,15 @@ class ChannelNetworkPlatform implements NetworkPlatform {
     String? bssid,
   }) async {
     final m =
-        await _channel.invokeMapMethod<String, dynamic>('joinCameraWifi', {
-          'ssid': ssid,
-          'password': password,
-          'bssid': ?bssid,
-        }) ??
+        await channelCall(
+          'net.joinCameraWifi',
+          ChannelDeadlines.join,
+          () => _channel.invokeMapMethod<String, dynamic>('joinCameraWifi', {
+            'ssid': ssid,
+            'password': password,
+            'bssid': ?bssid,
+          }),
+        ) ??
         {};
     return WifiJoin(
       leaseId: m['leaseId'] as String?,
@@ -100,9 +119,11 @@ class ChannelNetworkPlatform implements NetworkPlatform {
 
   @override
   Future<void> releaseCameraWifi({String? leaseId}) async {
-    await _channel.invokeMethod<dynamic>('releaseCameraWifi', {
-      'leaseId': ?leaseId,
-    });
+    await channelCall(
+      'net.releaseCameraWifi',
+      ChannelDeadlines.quick,
+      () => _channel.invokeMethod<dynamic>('releaseCameraWifi', {'leaseId': ?leaseId}),
+    );
   }
 }
 

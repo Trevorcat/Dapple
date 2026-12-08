@@ -20,7 +20,7 @@ class ReceiveControl {
   final bool Function()? enabledOverride;
 
   bool _enabled = false;
-  bool autoReconnect = false;
+  bool autoReconnect = false, _autoReconnectBeforePause = false;
 
   /// The live view took the camera's Wi-Fi; receive stays off until restored.
   bool pausedForViewfinder = false;
@@ -120,10 +120,21 @@ class ReceiveControl {
 
   /// The live view needs the camera's Wi-Fi: stop receiving until restored.
   Future<void> pauseForViewfinder() async {
+    if (!pausedForViewfinder) _autoReconnectBeforePause = autoReconnect;
     pausedForViewfinder = true;
     autoReconnect = false;
     await _core.receiver.pause();
     _core.forgetLogins();
+  }
+
+  /// The live view could not start: undo [pauseForViewfinder] and reconnect.
+  Future<void> resumeAfterFailedViewfinder() async {
+    if (!pausedForViewfinder || _core.disposed) return;
+    pausedForViewfinder = false;
+    autoReconnect = _autoReconnectBeforePause;
+    _lastReconnect = null;
+    await _core.save();
+    await resume(viewing: false);
   }
 
   void reset() {

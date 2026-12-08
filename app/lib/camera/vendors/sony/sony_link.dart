@@ -11,6 +11,7 @@ import 'ptp/sony_frame_metadata.dart';
 import 'ptp/sony_liveview.dart';
 import 'sony_settings.dart';
 import 'sony_shutter.dart';
+import '../../net/trace.dart';
 
 /// The camera's touch space is 640 x 480 whatever the picture's shape: a
 /// normalised image point maps straight onto it.
@@ -158,10 +159,11 @@ class SonyCameraLink implements CameraLink {
 
   @override
   Future<void> close() async {
-    await _sub?.cancel().catchError((Object _) {});
+    await _sub?.cancel().catchError((Object e, StackTrace st) => traceSwallowed('sony_link#2', e, st));
     try {
       await _view.dispose();
-    } catch (_) {
+    } catch (e, st) {
+      traceSwallowed('sony_link#1', e, st);
       /* transport teardown is best effort */
     }
     await _frames.close();

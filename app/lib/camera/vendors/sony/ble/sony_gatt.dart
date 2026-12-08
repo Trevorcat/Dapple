@@ -1,5 +1,7 @@
 import 'package:flutter/services.dart';
 
+import '../../../net/channel_call.dart';
+
 class SonyDevice {
   const SonyDevice(this.id, this.name);
   final String id, name;
@@ -28,46 +30,73 @@ class ChannelSonyGatt implements SonyGatt {
   Stream<Map<dynamic, dynamic>> get events => _eventStream;
   @override
   Future<List<SonyDevice>> scan() async => [
-    for (final e in await _channel.invokeListMethod<dynamic>('scan', sonyScanFilter) ?? [])
+    for (final e in await channelCall(
+          'ble.scan',
+          ChannelDeadlines.scan,
+          () => _channel.invokeListMethod<dynamic>('scan', sonyScanFilter),
+        ) ??
+        [])
       SonyDevice(e['id'] as String, e['name'] as String? ?? 'Sony'),
   ];
   @override
   Future<int> connect(String id) async {
-    final m = await _channel.invokeMapMethod<String, dynamic>('connect', {
-      'id': id,
-    });
+    final m = await channelCall(
+      'ble.connect',
+      ChannelDeadlines.connect,
+      () => _channel.invokeMapMethod<String, dynamic>('connect', {'id': id}),
+    );
     return (m?['maxWriteLength'] as num?)?.toInt() ?? 20;
   }
 
   @override
   Future<List<String>> characteristics() async =>
-      (await _channel.invokeListMethod<String>('characteristics')) ?? [];
+      (await channelCall<List<String>?>(
+        'ble.characteristics',
+        ChannelDeadlines.gatt,
+        () => _channel.invokeListMethod<String>('characteristics'),
+      )) ??
+      [];
   @override
   Future<Uint8List> read(String uuid) async =>
-      await _channel.invokeMethod<Uint8List>('read', {'uuid': uuid}) ??
+      await channelCall<Uint8List?>(
+        'ble.read',
+        ChannelDeadlines.gatt,
+        () => _channel.invokeMethod<Uint8List>('read', {'uuid': uuid}),
+      ) ??
       Uint8List(0);
   @override
   Future<void> write(String uuid, Uint8List value) async {
-    await _channel.invokeMethod<dynamic>('write', {
-      'uuid': uuid,
-      'value': value,
-    });
+    await channelCall(
+      'ble.write',
+      ChannelDeadlines.gatt,
+      () => _channel.invokeMethod<dynamic>('write', {'uuid': uuid, 'value': value}),
+    );
   }
 
   @override
   Future<void> notify(String uuid, bool enabled) async {
-    await _channel.invokeMethod<dynamic>('notify', {
-      'uuid': uuid,
-      'enabled': enabled,
-    });
+    await channelCall(
+      'ble.notify',
+      ChannelDeadlines.gatt,
+      () => _channel.invokeMethod<dynamic>('notify', {'uuid': uuid, 'enabled': enabled}),
+    );
   }
 
   @override
   Future<bool> beginPairing() async =>
-      await _channel.invokeMethod<bool>('beginPairing') ?? false;
+      await channelCall<bool?>(
+        'ble.beginPairing',
+        ChannelDeadlines.connect,
+        () => _channel.invokeMethod<bool>('beginPairing'),
+      ) ??
+      false;
   @override
   Future<void> disconnect() async {
-    await _channel.invokeMethod<dynamic>('disconnect');
+    await channelCall(
+      'ble.disconnect',
+      ChannelDeadlines.quick,
+      () => _channel.invokeMethod<dynamic>('disconnect'),
+    );
   }
 
 }

@@ -9,6 +9,7 @@ import 'ftp_backend.dart';
 import '../net/local_network.dart';
 import '../net/network_platform.dart';
 import '../../services/ingest.dart';
+import '../net/trace.dart';
 
 /// Foreground camera receiver for iOS. Each data connection is passive and tied to its control peer.
 class ForegroundFtp implements FtpBackend {
@@ -209,7 +210,8 @@ class _Session {
               }
               try {
                 await _command(verb, arg);
-              } catch (_) {
+              } catch (e, st) {
+                traceSwallowed('foreground_ftp#1', e, st);
                 _closeData();
                 _reply('550 Request failed');
               }
@@ -397,7 +399,8 @@ class _Session {
       }
       part.renameSync(target);
       emit(FtpEvent('done', name: name, bytes: bytes, path: target));
-    } catch (_) {
+    } catch (e, st) {
+      traceSwallowed('foreground_ftp#2', e, st);
       emit(FtpEvent('failed', name: name));
       rethrow;
     } finally {

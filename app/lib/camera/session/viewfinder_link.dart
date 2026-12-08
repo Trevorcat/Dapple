@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'camera_failure.dart';
+import '../net/trace.dart';
 import 'link_core.dart';
 import 'receive_control.dart';
 import 'setup_flow.dart';
@@ -60,11 +61,15 @@ class ViewfinderLink {
     // Each open is its own operation; a newer open supersedes an older one.
     final owner = Object(), scope = _core.scope;
     _latest = owner;
-    var wasCancelled = false, returned = false;
+    var wasCancelled = false, returned = false, paused = false;
     unawaited(
       cancelled.then((_) {
         wasCancelled = true;
-        if (!returned) unawaited(_release(owner).catchError((Object _) {}));
+        if (!returned) {
+          unawaited(_release(owner).catchError((Object e, StackTrace st) {
+            traceSwallowed('ViewfinderLink.cancel release', e, st);
+          }));
+        }
       }),
     );
     void check() {
@@ -122,6 +127,7 @@ class ViewfinderLink {
       final earlier = _preparationDone;
       if (earlier != null) await wait(earlier);
       await ensurePaired();
+      paused = true;
       await wait(_receive.pauseForViewfinder());
       check();
       await wait(_core.leases.releaseHotspot());
@@ -131,7 +137,7 @@ class ViewfinderLink {
       check();
       _core.notify();
       final preparation = _core.driver.cameraAccessPoint(cancelled: cancelled);
-      _preparationDone = preparation.then<void>((_) {}, onError: (Object _) {});
+      _preparationDone = preparation.then<void>((_) {}, onError: (Object e, StackTrace st) => traceSwallowed('viewfinder_link#1', e, st));
       final ap = await wait(preparation);
       check();
       final joined = await wait(
@@ -148,7 +154,18 @@ class ViewfinderLink {
         release: () => _release(owner),
       );
     } catch (failure) {
-      await _release(owner);
+      // A release problem must never replace the failure that got us here.
+      try {
+        await _release(owner);
+      } catch (e, st) {
+        traceSwallowed('ViewfinderLink.open release', e, st);
+      }
+      // Photo receiving was stopped for a live view that never came: bring it back.
+      if (paused && identical(owner, _latest)) {
+        unawaited(_receive.resumeAfterFailedViewfinder().catchError((Object e, StackTrace st) {
+          traceSwallowed('ViewfinderLink.resume receiver', e, st);
+        }));
+      }
       throw safeFailure(failure, direct ? 'camera_wifi' : 'network');
     }
   }

@@ -5,10 +5,12 @@ import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 
 import '../../services/ingest.dart';
+import '../net/channel_call.dart';
 import '../net/local_network.dart';
 
 const MethodChannel _ftp = MethodChannel('dapple/ftp');
 const EventChannel _ftpEvents = EventChannel('dapple/ftp_events');
+const _slow = Duration(seconds: 30); // service start/stop and inbox listing
 
 class FtpStatus {
   FtpStatus({
@@ -105,21 +107,25 @@ class ChannelFtpBackend implements FtpBackend {
     required String user,
     required String pass,
   }) async {
-    await _ftp.invokeMethod<bool>('start', {
-      'port': port,
-      'user': user,
-      'pass': pass,
-    });
+    await channelCall(
+      'ftp.start',
+      _slow,
+      () => _ftp.invokeMethod<bool>('start', {'port': port, 'user': user, 'pass': pass}),
+    );
   }
 
   @override
   Future<void> stop() async {
-    await _ftp.invokeMethod<bool>('stop');
+    await channelCall('ftp.stop', _slow, () => _ftp.invokeMethod<bool>('stop'));
   }
 
   @override
   Future<FtpStatus> status() async {
-    final m = await _ftp.invokeMapMethod<String, dynamic>('status');
+    final m = await channelCall(
+      'ftp.status',
+      ChannelDeadlines.quick,
+      () => _ftp.invokeMapMethod<String, dynamic>('status'),
+    );
     if (m == null) return FtpStatus();
     return FtpStatus(
       running: m['running'] == true,
@@ -142,7 +148,7 @@ class ChannelFtpBackend implements FtpBackend {
 
   @override
   Future<List<IncomingFile>> listInbox() async {
-    final rows = await _ftp.invokeListMethod<Map>('listInbox');
+    final rows = await channelCall('ftp.listInbox', _slow, () => _ftp.invokeListMethod<Map>('listInbox'));
     return [
       for (final r in rows ?? const <Map>[])
         IncomingFile(
@@ -161,9 +167,15 @@ class ChannelFtpBackend implements FtpBackend {
   @override
   Stream<FtpEvent> get events => _events;
 
-  Future<List<String>> legacyFiles() async => await _ftp.invokeListMethod<String>('legacyFiles') ?? [];
+  Future<List<String>> legacyFiles() async =>
+      await channelCall<List<String>?>('ftp.legacyFiles', _slow, () => _ftp.invokeListMethod<String>('legacyFiles')) ?? [];
   Future<List<Map>> migrateLegacy(List<String> paths) async =>
-      await _ftp.invokeListMethod<Map>('migrateLegacy', {'paths': paths}) ?? [];
+      await channelCall<List<Map>?>(
+        'ftp.migrateLegacy',
+        _slow,
+        () => _ftp.invokeListMethod<Map>('migrateLegacy', {'paths': paths}),
+      ) ??
+      [];
 }
 
 /// Camera credentials: a short password without look-alike characters.

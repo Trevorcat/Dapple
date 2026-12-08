@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart' show debugPrint, kDebugMode;
 import 'sony_ble_types.dart';
 import 'sony_gatt.dart';
 import '../ptp/sony_protocol.dart';
+import '../../../net/trace.dart';
 export 'sony_gatt.dart';
 
 export 'sony_ble_types.dart';
@@ -186,7 +187,8 @@ class SonyBle with SonyBleAccessPoint {
           _cleaningFailedConnect = true;
           try {
             await _disconnectNative();
-          } catch (_) {
+          } catch (e, st) {
+            traceSwallowed('sony_ble#2', e, st);
             /* Preserve the original pairing error. */
           } finally {
             _cleaningFailedConnect = false;
@@ -235,7 +237,7 @@ class SonyBle with SonyBleAccessPoint {
     _pending[uuid] = c;
     // Attach the error handler before native calls can disconnect.
     final response = c.future.timeout(timeout);
-    unawaited(response.then<void>((_) {}, onError: (Object _) {}));
+    unawaited(response.then<void>((_) {}, onError: (Object e, StackTrace st) => traceSwallowed('sony_ble#3', e, st)));
     try {
       await _step(platform.notify(uuid, true), g);
       await send();
@@ -244,7 +246,7 @@ class SonyBle with SonyBleAccessPoint {
       _pending.remove(uuid);
       try {
         await platform.notify(uuid, false).timeout(timeout);
-      } catch (_) {}
+      } catch (e, st) { traceSwallowed('sony_ble#1', e, st); }
     }
   }
 

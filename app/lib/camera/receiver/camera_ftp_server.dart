@@ -13,6 +13,7 @@ import '../net/local_network.dart';
 import '../net/network_platform.dart';
 import 'ftp_issue.dart';
 import '../../services/ingest.dart';
+import '../net/trace.dart';
 
 part 'camera_ftp_connection.dart';
 
@@ -119,7 +120,7 @@ class CameraFtpServer implements FtpBackend {
       await receipts.parent.create(recursive: true);
       await receipts.writeAsString('${jsonEncode(full)}\n', mode: FileMode.append, flush: true);
     });
-    _journal = write.catchError((Object _) {});
+    _journal = write.catchError((Object e, StackTrace st) => traceSwallowed('camera_ftp_server#1', e, st));
     return write;
   }
 
