@@ -342,10 +342,15 @@ class _GroupHeader extends StatelessWidget {
     final all = sel.isNotEmpty && sel.every((p) => app.isSelected(p.id));
     return Padding(
       padding: EdgeInsets.fromLTRB(Sp.l, app.selectMode ? Sp.m : Sp.xl, Sp.l, app.selectMode ? 0 : Sp.s),
-      child: SizedBox(
-        height: app.selectMode ? 48 : 28,
-        // the count takes at most 60% of the row: the large system text size ellipsizes it instead of overflowing
-        child: LayoutBuilder(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(minHeight: app.selectMode ? 48 : 28),
+        // the count takes at most 60% of the row; at large text the title and the count take a line each (nothing is clipped)
+        child: MediaQuery.textScalerOf(context).scale(1) > 1.3 && !app.selectMode
+            ? Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(group.title, style: T.body17(c.text, w: FontWeight.w500)),
+                Text(group.countText, style: T.small(c.text2, tabular: true)),
+              ])
+            : LayoutBuilder(
           builder: (context, box) => Row(children: [
             Expanded(child: Text(group.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: T.body17(c.text, w: FontWeight.w500))),
             if (app.selectMode)

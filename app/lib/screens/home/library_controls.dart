@@ -59,6 +59,9 @@ class LibraryFilters extends StatelessWidget {
     // "更多筛选" is pinned at the right end: on a narrow window the chips scroll, the way to the sheet never does
     return Row(children: [
       Expanded(
+        child: ShaderMask(
+        blendMode: BlendMode.dstIn,
+        shaderCallback: (r) => const LinearGradient(colors: [Colors.black, Colors.black, Colors.transparent], stops: [0, .94, 1]).createShader(r),
         child: SingleChildScrollView(
       key: const ValueKey('filter-row'),
       scrollDirection: Axis.horizontal,
@@ -75,7 +78,10 @@ class LibraryFilters extends StatelessWidget {
         ],
       ),
         ),
+        ),
       ),
+      // the scrolling chips fade out under the pinned button, with a gap of its own
+      const SizedBox(width: Sp.s),
       Padding(
         padding: const EdgeInsets.only(right: Sp.l),
         // at large text the word shrinks to 更多 (the screen reader still says 更多筛选), so the chips keep room to scroll in

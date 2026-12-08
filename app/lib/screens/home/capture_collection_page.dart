@@ -33,7 +33,11 @@ class CollectionCover extends StatelessWidget {
           radius: MatRadii.paperToast,
           texture: false,
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-          child: Text('${group.collectionLabel} · ${group.countLabel}', maxLines: 2, overflow: TextOverflow.ellipsis, style: T.small(context.c.paperText)),
+          // the name may ellipsize; the count is a unit on its own line, never split between the number and 张
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(group.collectionLabel, maxLines: 1, overflow: TextOverflow.ellipsis, style: T.small(context.c.paperText)),
+            Text(group.countLabel.replaceAll(' ', ' '), maxLines: 1, overflow: TextOverflow.ellipsis, style: T.small(context.c.paperText)),
+          ]),
         )),
       ])),
     ));
