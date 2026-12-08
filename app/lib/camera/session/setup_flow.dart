@@ -3,10 +3,10 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 
 import 'camera_failure.dart';
-import 'camera_state.dart';
 import 'ftp_provisioning.dart';
 import '../net/camera_route.dart';
 import '../net/cancellation.dart';
+import '../net/trace.dart';
 import '../receiver/receiver.dart';
 import '../core/camera_driver.dart';
 import 'link_core.dart';
@@ -98,19 +98,42 @@ class SetupFlow {
   }
 
   Future<void> scan() => _core.run((scope) async {
-    final found = <CameraDevice>[];
-    for (final d in _core.registry.drivers) {
-      found.addAll(await d.scan());
-    }
+    // Every driver scans at once and on its own: one failing brand does not
+    // hide another's cameras. Only when all of them fail is the scan an error.
+    final outcomes = await Future.wait([
+      for (final d in _core.registry.drivers) _scanDriver(d),
+    ]);
     _core.check(scope);
+    final found = [for (final o in outcomes) ...o.found];
+    final failures = [for (final o in outcomes) if (o.error != null) o.error!];
+    if (failures.length == outcomes.length) throw failures.first;
     devices
       ..clear()
       ..addAll(found);
     _core.notify();
   });
 
+  Future<({List<CameraDevice> found, Object? error})> _scanDriver(CameraDriver d) async {
+    try {
+      final found = await d.scan();
+      return (
+        found: [
+          for (final x in found)
+            x.driverId.isEmpty ? CameraDevice(x.id, x.name, driverId: d.id) : x,
+        ],
+        error: null,
+      );
+    } catch (e, st) {
+      traceSwallowed('SetupFlow.scan(${d.id})', e, st);
+      return (found: const <CameraDevice>[], error: e);
+    }
+  }
+
   Future<void> connect(CameraDevice device, {bool restore = false}) =>
       _core.run((scope) async {
+        if (_core.registry.forDevice(device) == null) {
+          throw CameraPreparationFailure('这台相机的品牌当前版本不支持。');
+        }
         clearApproval();
         if (_core.device?.id != device.id) {
           slot = null;

@@ -63,12 +63,17 @@ class LinkEndpoint {
     this.cameraHost,
     this.sourceAddress,
     this.descriptionUrl,
+    this.driverId,
     required this.locate,
     required this.cancelled,
     required this.cancellation,
   });
   final String? cameraHost, sourceAddress;
   final Uri? descriptionUrl;
+
+  /// The driver that recognised the camera on the network (null: use the
+  /// paired camera's driver, e.g. after joining its own access point).
+  final String? driverId;
 
   /// Finds the camera by discovery when [descriptionUrl] is not known.
   final Future<Uri> Function(String? host, String? source, Cancellation c) locate;

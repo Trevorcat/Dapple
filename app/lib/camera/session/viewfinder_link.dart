@@ -12,10 +12,11 @@ class ViewfinderNetwork {
     required this.sourceAddress,
     this.cameraHost,
     this.descriptionUrl,
+    this.driverId,
     required this.release,
     this.networkLost = const Stream<void>.empty(),
   });
-  final String? sourceAddress, cameraHost;
+  final String? sourceAddress, cameraHost, driverId;
   final Uri? descriptionUrl;
   final Stream<void> networkLost;
   final Future<void> Function() release;
@@ -109,6 +110,7 @@ class ViewfinderLink {
           sourceAddress: route.localAddress,
           cameraHost: route.cameraHost,
           descriptionUrl: route.descriptionUrl,
+          driverId: route.driverId,
           release: () => _release(owner),
         );
       }

@@ -113,7 +113,7 @@ class ViewfinderController extends ChangeNotifier
         cameraHost: network.cameraHost,
         sourceAddress: network.sourceAddress,
         descriptionUrl: network.descriptionUrl,
-        locate: _deps.locate,
+        driverId: network.driverId, locate: _deps.locate,
         cancelled: cancelled.future,
         cancellation: attempt.cancellation,
       ));

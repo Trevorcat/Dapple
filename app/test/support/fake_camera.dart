@@ -158,6 +158,13 @@ class FakeCameraDriver implements CameraDriver {
   final _changes = StreamController<void>.broadcast();
   bool isPaired = false;
 
+  /// Failure injection: scanning / disposing throws; [marker] is what this
+  /// brand's description check looks for in the UPnP xml (null: accepts all).
+  Object? scanError, disposeError;
+  String? marker;
+  bool disposed = false;
+  final openedWith = <LinkEndpoint>[];
+
   /// When set, pairing waits for it (the "confirm on the camera" step).
   Completer<void>? pairGate;
   DriverPhase _phase = DriverPhase.disconnected;
@@ -171,7 +178,9 @@ class FakeCameraDriver implements CameraDriver {
     SetupStep('done', '完成'),
   ];
   @override
-  DescriptionCheck get descriptionCheck => (base, xml) {};
+  DescriptionCheck get descriptionCheck => (base, xml) {
+    if (marker != null && !xml.contains(marker!)) throw FormatException('not a $displayName');
+  };
   @override
   Stream<void> get changes => _changes.stream;
   @override
@@ -179,7 +188,10 @@ class FakeCameraDriver implements CameraDriver {
   @override
   bool get paired => isPaired;
   @override
-  Future<List<CameraDevice>> scan() async => [CameraDevice('fake-1', 'FX-100', driverId: id)];
+  Future<List<CameraDevice>> scan() async {
+    if (scanError != null) throw scanError!;
+    return [CameraDevice(id == 'fake' ? 'fake-1' : '$id-1', 'FX-100', driverId: id)];
+  }
   @override
   Future<void> pair(CameraDevice device, {required bool previouslyPaired}) async {
     if (pairGate != null) {
@@ -200,7 +212,11 @@ class FakeCameraDriver implements CameraDriver {
   }
 
   @override
-  Future<void> dispose() => _changes.close();
+  Future<void> dispose() async {
+    disposed = true;
+    await _changes.close();
+    if (disposeError != null) throw disposeError!;
+  }
   @override
   Future<String?> networkIdentity() async => null;
   @override
@@ -214,6 +230,7 @@ class FakeCameraDriver implements CameraDriver {
       const CameraAccessPoint(ssid: 'FX-AP', password: 'secret');
   @override
   Future<CameraLink> openLink(LinkEndpoint endpoint) async {
+    openedWith.add(endpoint);
     final link = FakeLink();
     links.add(link);
     return link;

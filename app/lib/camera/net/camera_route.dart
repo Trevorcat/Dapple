@@ -19,10 +19,14 @@ class CameraRoute {
     required this.descriptionUrl,
     required this.source,
     this.udn,
+    this.driverId,
   });
   final String cameraHost, localAddress;
   final Uri descriptionUrl;
   final String? udn;
+
+  /// The driver whose description check accepted this camera (null: not asked).
+  final String? driverId;
   final RouteSource source;
 }
 
@@ -72,7 +76,9 @@ class RouteResolver {
     RoutePorts? ports,
     Future<String> Function(Uri url)? httpGet,
     DescriptionCheck? validate,
-  }) : ports = ports ?? MemoryRoutePorts(),
+    DescriptionIdentify? identify,
+  }) : identify = identify ?? discovery.identify,
+       ports = ports ?? MemoryRoutePorts(),
        validate = validate ?? discovery.validate {
     this.httpGet =
         httpGet ??
@@ -83,6 +89,7 @@ class RouteResolver {
   final SsdpDiscovery discovery;
   final RoutePorts ports;
   final DescriptionCheck validate;
+  final DescriptionIdentify? identify;
   late final Future<String> Function(Uri url) httpGet;
 
   /// Addresses this device currently holds, in preference order. Used by the
@@ -109,6 +116,7 @@ class RouteResolver {
       localAddress: local,
       descriptionUrl: route.descriptionUrl,
       udn: route.udn,
+      driverId: route.driverId,
       source: route.source,
     );
   }
@@ -157,6 +165,7 @@ class RouteResolver {
         throw const FormatException('Discovery description limit');
       }
       validate(url, xml);
+      final driverId = identify?.call(url, xml);
       final udn = UpnpXml.tag(xml, 'UDN');
       if (expectedUdn != null &&
           udn?.toLowerCase() != expectedUdn.toLowerCase()) {
@@ -169,6 +178,7 @@ class RouteResolver {
         localAddress: local,
         descriptionUrl: url,
         udn: udn,
+        driverId: driverId,
         source: source,
       );
     }
@@ -238,6 +248,7 @@ class RouteResolver {
         localAddress: local,
         descriptionUrl: result.descriptionUrl,
         udn: result.udn,
+        driverId: result.driverId,
         source: RouteSource.ssdp,
       );
     } catch (error) {

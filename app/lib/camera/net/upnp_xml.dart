@@ -83,6 +83,9 @@ class UpnpXml {
 /// Checks a fetched description before a route is accepted; throws on reject.
 typedef DescriptionCheck = void Function(Uri base, String xml);
 
+/// Names the driver that recognises a description (its id); throws when none does.
+typedef DescriptionIdentify = String? Function(Uri base, String xml);
+
 void acceptAnyDescription(Uri base, String xml) {
   UpnpXml.document(xml);
 }

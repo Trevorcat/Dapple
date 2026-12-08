@@ -40,8 +40,15 @@ class LinkCore {
   bool disposed = false;
   CameraDevice? device;
 
-  /// The driver of the chosen camera (the first one before a choice).
-  CameraDriver get driver => registry.forDevice(device);
+  /// The driver of the chosen camera. Before any choice the first driver
+  /// stands in (copy and capabilities only). A chosen camera whose driver is
+  /// unknown never gets here: [CameraSession] refuses it when loading a
+  /// profile and [SetupFlow.connect] when pairing.
+  CameraDriver get driver {
+    final d = device;
+    if (d == null) return registry.drivers.first;
+    return registry.forDevice(d) ?? (throw StateError('未知的相机品牌 ${d.driverId}'));
+  }
   CameraRoute? route;
   String cameraHost = '', serverHost = '';
 

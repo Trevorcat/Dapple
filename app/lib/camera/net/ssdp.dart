@@ -40,10 +40,13 @@ class _NativeSsdpSocket implements SsdpSocket {
 
 class SsdpResult {
   const SsdpResult({required this.cameraHost, required this.localAddress,
-    required this.descriptionUrl, this.udn});
+    required this.descriptionUrl, this.udn, this.driverId});
   final String cameraHost, localAddress;
   final Uri descriptionUrl;
   final String? udn;
+
+  /// The driver that recognised the description (null when none was asked).
+  final String? driverId;
 }
 
 /// Each socket proves its own source address; no wildcard bind or interface swap.
@@ -57,6 +60,7 @@ class SsdpDiscovery {
     this.allowLoopback = false,
     this.network,
     DescriptionCheck? validate,
+    this.identify,
     NetworkTrace? trace,
     Future<void> Function(Duration)? delay,
   }) : socketFactory = socketFactory ?? _NativeSsdpSocket.bind,
@@ -73,6 +77,9 @@ class SsdpDiscovery {
   final SsdpSocketFactory socketFactory;
   final Future<String> Function(Uri)? httpGet;
   final DescriptionCheck validate;
+
+  /// Which driver recognises a description; its id travels with the result.
+  final DescriptionIdentify? identify;
   final LocalNetwork? network;
   final NetworkTrace trace;
   final Future<void> Function(Duration) delay;
@@ -164,6 +171,7 @@ class SsdpDiscovery {
         }
         stage = 'description_parse';
         validate(uri, xml);
+        final driverId = identify?.call(uri, xml);
         final udn = UpnpXml.tag(xml, 'UDN');
         if (expectedUdn != null && udn?.toLowerCase() != expectedUdn.toLowerCase()) {
           throw const FormatException('UDN mismatch');
@@ -179,7 +187,7 @@ class SsdpDiscovery {
         log(stage, 'result=accepted');
         if (active && !found.isCompleted) {
           found.complete(SsdpResult(cameraHost: uri.host, localAddress: local,
-              descriptionUrl: uri, udn: udn));
+              descriptionUrl: uri, udn: udn, driverId: driverId));
         }
       } catch (error) {
         lastStage = stage;

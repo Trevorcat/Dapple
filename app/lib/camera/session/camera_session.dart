@@ -90,11 +90,13 @@ class CameraSession extends ChangeNotifier {
       discovery: SsdpDiscovery(
         network: receiver.network,
         validate: registry.checkDescription,
+        identify: registry.identify,
         trace: (stage, [detail = '']) =>
             debugPrint('CameraDiscovery stage=$stage${detail.isEmpty ? '' : ' $detail'}'),
       ),
       ports: ports,
       validate: registry.checkDescription,
+      identify: registry.identify,
     );
     return ports.session = CameraSession(
       registry: registry,
@@ -212,7 +214,9 @@ class CameraSession extends ChangeNotifier {
     ViewfinderDeps(
       openNetwork: (direct, cancelled) =>
           _link.open(direct: direct, cancelled: cancelled),
-      openLink: (endpoint) => _core.driver.openLink(endpoint),
+      // The driver that recognised the camera on the network opens the link.
+      openLink: (endpoint) =>
+          (_core.registry.byId(endpoint.driverId ?? '') ?? _core.driver).openLink(endpoint),
       locate: (host, source, cancellation) =>
           _core.resolver.discovery.locate(
             cameraHost: host == null || host.isEmpty ? null : host,
@@ -234,7 +238,12 @@ class CameraSession extends ChangeNotifier {
   Future<void> _load() async {
     try {
       final p = await _core.profiles.load();
-      if (p != null) {
+      final unknown = p?.device != null && _core.registry.forDevice(p!.device) == null;
+      if (unknown) {
+        // Paired with a brand this build does not know: keep the stored entry
+        // untouched, show it as not connected.
+        _core.error = '已保存的相机品牌当前版本不支持';
+      } else if (p != null) {
         _core.device = p.device ?? _core.device;
         _setup
           ..slot = p.slot
