@@ -10,6 +10,7 @@ import 'package:flutter/material.dart';
 import '../../editor/haptics.dart';
 import '../../model/pad_model.dart';
 import '../../theme/tokens.dart';
+import '../../widgets/material/ceramic.dart';
 import '../../widgets/icons.dart';
 import 'editor_controller.dart';
 import 'pad_gestures.dart';
@@ -222,8 +223,8 @@ class _RadarViewState extends State<RadarView> {
                 child: Container(
                   key: ValueKey('spoke-${widget.items[i].id}'),
                   padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
-                  decoration: BoxDecoration(color: i == widget.selected ? c.accentSoft : null, borderRadius: BorderRadius.circular(10)),
-                  child: Text(widget.items[i].label, softWrap: false, style: T.cap(i == widget.selected ? c.accent : c.text2, w: i == widget.selected ? FontWeight.w600 : FontWeight.w400)),
+                  decoration: BoxDecoration(color: i == widget.selected ? c.ceramic.raisedBottom : null, borderRadius: BorderRadius.circular(10)),
+                  child: Text(widget.items[i].label, softWrap: false, style: T.cap(i == widget.selected ? c.ceramic.raisedText : c.text2, w: i == widget.selected ? FontWeight.w600 : FontWeight.w400)),
                 ),
               ),
             ),
@@ -421,9 +422,10 @@ class _TapeRulerState extends State<TapeRuler> {
       child: Container(
         key: const ValueKey('tape-ruler'),
         height: 64,
-        decoration: BoxDecoration(color: c.bg, borderRadius: BorderRadius.circular(14)),
+        decoration: BoxDecoration(borderRadius: BorderRadius.circular(18)),
         clipBehavior: Clip.antiAlias,
         child: Stack(children: [
+          const Positioned.fill(child: CeramicWell(radius: 18)),
           Positioned.fill(
             child: ClaimSurface(
               onDown: _down,
@@ -432,7 +434,7 @@ class _TapeRulerState extends State<TapeRuler> {
               child: RepaintBoundary(
                 child: CustomPaint(
                   key: const ValueKey('tape'),
-                  painter: TapePainter(_v, widget.min, widget.max, widget.auto, c.text2, c.text, c.accent),
+                  painter: TapePainter(_v, widget.min, widget.max, widget.auto, c.text2, c.text, c.glaze.on.b),
                 ),
               ),
             ),

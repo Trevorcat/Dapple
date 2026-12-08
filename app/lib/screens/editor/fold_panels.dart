@@ -15,7 +15,7 @@ import '../../model/params.dart';
 import '../../theme/tokens.dart';
 import 'editor_controller.dart';
 import 'local_panel.dart' show LocalHeader, LocalToolStrip, localToolsShown, toolStripH;
-import 'pad_dock.dart' show DockItem, padDockH, padDockOrder;
+import 'pad_dock.dart' show DockItem, padDockH, DockRow;
 import 'pad_panel.dart';
 
 /// A fold layout always has a category open (the first one when nothing is).
@@ -191,9 +191,7 @@ class FoldCatGrid extends StatelessWidget {
       listenable: Listenable.merge([ctl.wm, ctl.app.editTick, ctl.local]),
       builder: (context, _) => SizedBox(
         height: dh,
-        child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-          for (final g in padDockOrder) Expanded(child: KeyedSubtree(key: ValueKey('fold-cat-${g.name}'), child: DockItem(ctl: ctl, group: g, holdToAdjust: false))),
-        ]),
+        child: DockRow(ctl: ctl, itemKey: (g) => ValueKey('fold-cat-${g.name}'), holdToAdjust: false),
       ),
     );
   }

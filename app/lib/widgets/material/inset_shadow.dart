@@ -1,6 +1,8 @@
 // Inner shadows (CSS `inset`): Flutter's BoxShadow has none, so the groove of a well, the pressed state and the glaze's inner edges
 // are drawn here (docs/design/ui/material.md "实现说明（Flutter）"). Method: clip to the shape, then fill "a big rectangle minus the
 // shape moved by (dx, dy)" with a blur, so only the part that falls inside the shape shows.
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 /// One inner shadow. [dx], [dy] move the light edge, [blur] is the CSS blur radius (sigma = blur / 2). [ring] > 0 makes it a
@@ -64,7 +66,8 @@ class InsetShadowPainter extends CustomPainter {
     final rect = Offset.zero & size;
     final path = shape.getOuterPath(rect);
     if (glint > 0) {
-      final g = Rect.fromLTRB(size.width * 0.12, 2, size.width * 0.70, 2 + size.height * 0.36);
+      // 36 % of the height, but never a big blob on a panel: at most 24 dp (a button is below that, so it is unchanged)
+      final g = Rect.fromLTRB(size.width * 0.12, 2, size.width * 0.70, 2 + math.min(size.height * 0.36, 24.0));
       final p = Paint()
         ..shader = LinearGradient(
           begin: Alignment.topCenter,

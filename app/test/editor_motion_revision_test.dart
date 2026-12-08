@@ -11,13 +11,13 @@ import 'editor_layout_refinement_test.dart' show openLayout, key;
 
 void main() {
   testWidgets(
-    '360 dp retains undo and moves redo into more without shrinking touch targets',
+    'the 351 dp outer screen retains undo and moves redo into more without shrinking touch targets',
     (t) async {
-      await openLayout(t, const Size(360, 780));
+      await openLayout(t, const Size(351, 805));
       expect(key('toolbar-undo'), findsOneWidget);
       expect(key('toolbar-redo'), findsNothing);
       expect(t.getRect(key('toolbar-undo')).width, greaterThanOrEqualTo(48));
-      expect(t.getRect(key('toolbar-more')).right, closeTo(344, .01));
+      expect(t.getRect(key('toolbar-more')).right, closeTo(343, .01));
       await t.tap(key('toolbar-more'));
       await t.pump();
       expect(key('menu-redo'), findsOneWidget);
@@ -85,8 +85,9 @@ void main() {
           hand: hand == Hand.left ? 1 : 2,
         );
         final bar = t.getRect(find.byType(EditorTopBar));
-        expect(bar.left, closeTo(16, .1));
-        expect(bar.right, closeTo(692 - 16, .1));
+        // floating layers stand 8 dp in from the screen edge (panels.md; owner decision change 8)
+        expect(bar.left, closeTo(8, .1));
+        expect(bar.right, closeTo(692 - 8, .1));
         expect(t.getRect(key('toolbar-more')).right, closeTo(bar.right, .1));
         final column = t.widget<DecoratedBox>(key('shared-fold-surface'));
         expect(

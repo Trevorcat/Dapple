@@ -24,8 +24,11 @@ class CeramicSheet extends StatelessWidget {
 /// A menu row: 44 high, radius 16 (concentric inside a menu of radius 22 and padding 6); pressing sinks it into the menu
 /// (motion.md 1: a cell in a well sinks 1 dp, 97 %).
 class CeramicMenuItem extends StatelessWidget {
-  const CeramicMenuItem({super.key, required this.label, this.onTap, this.danger = false, this.leading});
+  const CeramicMenuItem({super.key, required this.label, this.onTap, this.danger = false, this.leading, this.sub});
   final String label;
+
+  /// A second line under the label, small, in the secondary ink (the scope of an action).
+  final String? sub;
   final VoidCallback? onTap;
 
   /// Destructive items go last and are danger-coloured text (no icon colour change, no fill).
@@ -37,7 +40,7 @@ class CeramicMenuItem extends StatelessWidget {
     final c = context.c;
     return Semantics(
       button: true,
-      label: label,
+      label: sub == null ? label : '$label，$sub',
       enabled: onTap != null,
       excludeSemantics: true,
       child: Pressable(
@@ -55,7 +58,15 @@ class CeramicMenuItem extends StatelessWidget {
                 padding: const EdgeInsets.symmetric(horizontal: 14),
                 child: Row(children: [
                   if (leading != null) ...[leading!, const SizedBox(width: 12)],
-                  Expanded(child: Text(label, style: T.body(danger ? c.danger : c.text))),
+                  Expanded(
+                    child: Padding(
+                      padding: EdgeInsets.symmetric(vertical: sub == null ? 0 : 7),
+                      child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+                      Text(label, style: T.body(danger ? c.danger : c.text)),
+                      if (sub != null) Text(sub!, style: T.cap(c.text2)),
+                    ]),
+                    ),
+                  ),
                 ]),
               ),
             ),

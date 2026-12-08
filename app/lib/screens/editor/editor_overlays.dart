@@ -1,7 +1,5 @@
 // Floating chrome of the editor: top bar, category dock, transient readout, histogram window
 // (requirements 4.15.2 / 4.15.3 / 4.15.9, guidelines 15.2).
-import 'dart:ui' as ui;
-
 import 'package:flutter/material.dart';
 
 import '../../editor/editor_motion.dart';
@@ -9,6 +7,7 @@ import '../../state/app_state.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/controls.dart';
 import '../../widgets/icons.dart';
+import '../../widgets/material/ceramic.dart';
 import '../../model/params.dart' show EGroup;
 import 'editor_controller.dart';
 import '../../services/perf_probe.dart';
@@ -19,20 +18,15 @@ BoxDecoration glassDeco(DC c, double radius) => BoxDecoration(
   border: Border.all(color: c.sep),
 );
 
-/// Frosted capsule (guidelines 1.4: floating navigation bars may use glass).
+/// The floating capsule (top-bar groups, the dock, the home bar): glazed ceramic with smooth corners (ui/components/actions.md).
+/// The name is kept for its call sites; there is no glass and no blur any more ([blur] is ignored).
 class GlassCapsule extends StatelessWidget {
   const GlassCapsule({super.key, required this.radius, required this.child, this.blur = true});
   final double radius;
   final Widget child;
   final bool blur;
   @override
-  Widget build(BuildContext context) {
-    final surface = DecoratedBox(decoration: glassDeco(context.c, radius), child: child);
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(radius),
-      child: blur ? BackdropFilter(filter: ui.ImageFilter.blur(sigmaX: 20, sigmaY: 20), child: surface) : surface,
-    );
-  }
+  Widget build(BuildContext context) => CeramicSurface(radius: radius, child: child);
 }
 
 // ===================================================================================== top bar

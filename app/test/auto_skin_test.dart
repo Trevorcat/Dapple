@@ -2,6 +2,7 @@
 // copy / paste / sync carry, and the real page at the top-bar variants. Screenshots: test/goldens/editor_v2/auto_*.png, skin_*.png.
 import 'dart:convert';
 
+import 'package:dapple/widgets/material/ceramic.dart';
 import 'package:dapple/model/params.dart';
 import 'package:dapple/screens/editor/editor_page.dart';
 import 'package:dapple/state/app_state.dart';
@@ -152,7 +153,7 @@ void main() {
         await t.tap(k('toolbar-more'));
         await settle(t, 4);
         final b = t.getRect(k('toolbar-more'));
-        final m = t.getRect(find.ancestor(of: k('menu-publish'), matching: find.byType(Container)).last);
+        final m = t.getRect(find.ancestor(of: k('menu-publish'), matching: find.byType(CeramicSurface)).first);
         expect(m.left, greaterThanOrEqualTo(0));
         expect(m.right, lessThanOrEqualTo(v.value.width));
         expect(m.top, greaterThanOrEqualTo(0));

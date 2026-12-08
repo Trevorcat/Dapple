@@ -30,6 +30,7 @@ import '../../state/app_state.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/controls.dart';
 import '../../widgets/icons.dart';
+import '../../widgets/material/ceramic_sheet.dart';
 import '../../widgets/photo_art.dart';
 import '../../widgets/desktop_photos.dart';
 import '../publish/publish_page.dart';
@@ -39,7 +40,6 @@ import 'fold_surfaces.dart';
 import 'page_photo_preview.dart';
 import 'pad_dock.dart';
 import 'pad_panel.dart';
-import '../home/library_controls.dart';
 import 'editor_controller.dart';
 import 'editor_overlays.dart';
 import 'gesture_surface.dart';
@@ -967,7 +967,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
     ctl.exploring = mq.accessibleNavigation;
     final pad = mq.padding.copyWith(top: math.max(mq.padding.top, mq.viewPadding.top));
     final gi = mq.systemGestureInsets;
-    final marginL = math.max(16.0, math.max(pad.left, gi.left)), marginR = math.max(16.0, math.max(pad.right, gi.right));
+    final marginL = math.max(8.0, math.max(pad.left, gi.left)), marginR = math.max(8.0, math.max(pad.right, gi.right));
     final topBarTop = pad.top + 8;
     final topBarBottom = topBarTop + 48;
     // the system gesture / navigation zone counts as well as the reported inset (some devices report one without the other): the
@@ -1488,33 +1488,13 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
     final point = anchor?.localToGlobal(Offset.zero, ancestor: origin) ?? Offset(size.width - 56, safe.top + 8);
     final anchorRect = point & (anchor?.size ?? const Size(48, 48));
     final top = (anchorRect.bottom + 8).clamp(safe.top + 8, math.max(safe.top + 8, size.height - safe.bottom - 56)).toDouble();
-    final menuW = math.min(240.0, size.width - safe.horizontal - 16);
+    final menuW = math.min(224.0 * math.max(1.0, MediaQuery.textScalerOf(context).scale(15) / 15 * 0.9), size.width - safe.horizontal - 16);
     final left = (anchorRect.right - menuW).clamp(safe.left + 8, size.width - safe.right - menuW - 8).toDouble();
-    Widget item(
-      String label,
-      Key k,
-      VoidCallback? onTap, {
-      bool danger = false,
-    }) => Semantics(
-      button: true,
-      enabled: onTap != null,
-      label: label,
-      excludeSemantics: true,
-      child: GestureDetector(
-        key: k,
-        behavior: HitTestBehavior.opaque,
-        onTap: onTap,
-        child: Opacity(
-          opacity: onTap == null ? 0.4 : 1,
-          child: Container(
-            height: 48,
-            alignment: Alignment.centerLeft,
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: Text(label, style: T.body(danger ? c.danger : c.text)),
-          ),
-        ),
-      ),
+    Widget item(String label, Key k, VoidCallback? onTap, {bool danger = false, String? sub}) => KeyedSubtree(
+      key: k,
+      child: CeramicMenuItem(label: label, onTap: onTap, danger: danger, sub: sub),
     );
+    Widget rule() => Padding(padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 8), child: Divider(height: 1, thickness: 1, color: c.sep));
     void close() => setState(() => menuOpen = false);
     return Positioned.fill(
       child: Stack(
@@ -1534,124 +1514,83 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
               constraints: BoxConstraints(
                 maxHeight: math.max(48, size.height - top - safe.bottom - 8),
               ),
-              child: Container(
-                decoration: BoxDecoration(
-                  color: c.surfaceHi,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: c.sep),
-                  boxShadow: const [
-                    BoxShadow(
-                      color: Color(0x38000000),
-                      blurRadius: 24,
-                      offset: Offset(0, 6),
-                    ),
-                  ],
-                ),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 8),
-                  child: SingleChildScrollView(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        // categories that do not fit the phone dock
-                        for (final g in moreGroups)
-                          item(groupLabels[g]!, ValueKey('menu-${g.name}'), () {
-                            close();
-                            ctl.openCategory(g);
-                          }),
-                        if (moreGroups.isNotEmpty)
-                          Divider(height: 9, thickness: 1, color: c.sep),
-                        item('发布…', const ValueKey('menu-publish'), () {
+              child: CeramicSheet(
+                radius: MatRadii.menu,
+                padding: const EdgeInsets.all(6),
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      // what the narrow top bar could not hold, then three groups (C11): send out, take the settings along, this photo
+                      // (the dangerous ones last, apart from the rest)
+                      for (final g in moreGroups) item(groupLabels[g]!, ValueKey('menu-${g.name}'), () {
+                        close();
+                        ctl.openCategory(g);
+                      }),
+                      if (_toolbarOverflow.contains(EditorToolbarAction.crop)) item('裁切', const ValueKey('menu-crop'), () {
+                        close();
+                        ctl.toggleCrop();
+                      }),
+                      if (_toolbarOverflow.contains(EditorToolbarAction.auto)) item('自动修正', const ValueKey('menu-auto'), () {
+                        close();
+                        ctl.setAuto(!ph.edit.auto);
+                      }),
+                      if (_toolbarOverflow.contains(EditorToolbarAction.undo)) item('撤销', const ValueKey('menu-undo'), app.canUndo(id) ? () {
+                        close();
+                        app.undo(id);
+                      } : null),
+                      if (_toolbarOverflow.contains(EditorToolbarAction.redo)) item('重做', const ValueKey('menu-redo'), app.canRedo(id) ? () {
+                        close();
+                        app.redo(id);
+                      } : null),
+                      if (moreGroups.isNotEmpty || _toolbarOverflow.any((a) => a != EditorToolbarAction.save)) rule(),
+                      item('发布…', const ValueKey('menu-publish'), () {
+                        close();
+                        openPublish(context, app, [id]);
+                      }),
+                      if (_toolbarOverflow.contains(EditorToolbarAction.save))
+                        item('保存到相册', const ValueKey('menu-save'), app.isSaving(id) ? null : () {
                           close();
-                          openPublish(context, app, [id]);
+                          app.saveOneToAlbum(ph);
                         }),
-                        if (_toolbarOverflow.contains(EditorToolbarAction.crop))
-                          item('裁切', const ValueKey('menu-crop'), () {
-                            close();
-                            ctl.toggleCrop();
-                          }),
-                        if (_toolbarOverflow.contains(EditorToolbarAction.auto))
-                          item(
-                            '自动修正',
-                            const ValueKey('menu-auto'),
-                            () {
-                                    close();
-                                    ctl.setAuto(!ph.edit.auto);
-                                  },
-                          ),
-                        if (_toolbarOverflow.contains(EditorToolbarAction.undo))
-                          item(
-                            '撤销',
-                            const ValueKey('menu-undo'),
-                            app.canUndo(id)
-                                ? () {
-                                    close();
-                                    app.undo(id);
-                                  }
-                                : null,
-                          ),
-                        if (_toolbarOverflow.contains(EditorToolbarAction.redo))
-                          item(
-                            '重做',
-                            const ValueKey('menu-redo'),
-                            app.canRedo(id)
-                                ? () {
-                                    close();
-                                    app.redo(id);
-                                  }
-                                : null,
-                          ),
-                        if (_toolbarOverflow.contains(EditorToolbarAction.save))
-                          item(
-                            '保存到相册',
-                            const ValueKey('menu-save'),
-                            app.isSaving(id)
-                                ? null
-                                : () {
-                                    close();
-                                    app.saveOneToAlbum(ph);
-                                  },
-                          ),
-                        item('复制设置', const ValueKey('menu-copy'), () {
-                          close();
-                          app.copySettings(id);
-                        }),
-                        item(
-                          '粘贴设置',
-                          const ValueKey('menu-paste'),
-                          app.hasClipboard
-                              ? () {
-                                  close();
-                                  app.pasteSettings(id);
-                                }
-                              : null,
-                        ),
-                        item('同步设置…', const ValueKey('menu-sync'), () {
-                          close();
-                          showSyncDialog(context, app, ph);
-                        }),
-                        item(ph.favourite ? '取消收藏' : '收藏', const ValueKey('menu-favourite'), () {
-                          close();
-                          app.favouritePhotos([ph]);
-                        }),
-                        item('删除这张', const ValueKey('menu-trash'), () async {
-                          close();
-                          if (await confirmPhotoTrash(context, app, [ph]) && mounted && context.mounted) Navigator.of(context).pop();
-                        }, danger: true),
-                        item('还原为自动结果', const ValueKey('menu-restore'), () {
-                          close();
-                          _confirmRestore();
-                        }, danger: true),
-                item('彻底删除…', const ValueKey('menu-delete'), () {
-                  close();
-                  final route = ModalRoute.of(context);
-                  final navigator = Navigator.of(context);
-                  showPhotoDeleteDialog(context, app, [id], beforeRemove: () {
-                    if (mounted && route != null) navigator.removeRoute(route);
-                  });
-                }, danger: true),
-                      ],
-                    ),
+                      rule(),
+                      item('复制设置', const ValueKey('menu-copy'), () {
+                        close();
+                        app.copySettings(id);
+                      }),
+                      item('粘贴设置', const ValueKey('menu-paste'), app.hasClipboard ? () {
+                        close();
+                        app.pasteSettings(id);
+                      } : null),
+                      item('同步设置…', const ValueKey('menu-sync'), () {
+                        close();
+                        showSyncDialog(context, app, ph);
+                      }),
+                      rule(),
+                      item(ph.favourite ? '取消收藏' : '收藏', const ValueKey('menu-favourite'), () {
+                        close();
+                        app.favouritePhotos([ph]);
+                      }),
+                      // no confirmation (C3): the item says what it clears, the toast offers the undo
+                      item('还原为自动结果', const ValueKey('menu-restore'), () {
+                        close();
+                        app.restoreAuto(id);
+                      }, danger: true, sub: '清除所有调整，含裁切和局部区域'),
+                      // to 最近删除 with an undo toast (C2); only the permanent delete below asks
+                      item('删除这张', const ValueKey('menu-trash'), () async {
+                        close();
+                        if (await app.trashPhotos([ph]) && mounted && context.mounted) Navigator.of(context).pop();
+                      }, danger: true),
+                      item('彻底删除…', const ValueKey('menu-delete'), () {
+                        close();
+                        final route = ModalRoute.of(context);
+                        final navigator = Navigator.of(context);
+                        showPhotoDeleteDialog(context, app, [id], beforeRemove: () {
+                          if (mounted && route != null) navigator.removeRoute(route);
+                        });
+                      }, danger: true),
+                    ],
                   ),
                 ),
               ),
@@ -1661,46 +1600,8 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
       ),
     );
   }
-
-  void _confirmRestore() {
-    final c = context.c;
-    showDialog<void>(
-      context: context,
-      barrierColor: c.scrim,
-      builder: (dctx) => Dialog(
-        backgroundColor: c.surface,
-        surfaceTintColor: Colors.transparent,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(Rd.dialog)),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 320),
-          child: Padding(
-            padding: const EdgeInsets.all(24),
-            child: Semantics(
-              explicitChildNodes: true,
-              scopesRoute: true,
-              namesRoute: true,
-              label: '还原为自动结果？',
-              child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text('还原为自动结果？', style: T.h2(c.text)),
-                const SizedBox(height: 24),
-                Row(children: [
-                  Expanded(child: DialogButton('取消', key: const ValueKey('restore-cancel'), onPressed: () => Navigator.pop(dctx))),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: DialogButton('还原', key: const ValueKey('restore-confirm'), danger: true, onPressed: () {
-                      Navigator.pop(dctx);
-                      app.restoreAuto(id);
-                    }),
-                  ),
-                ]),
-              ]),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
 }
+
 
 /// Thirds grid over the photo (6x6 while straightening, as a level reference) and a white frame.
 /// Placeholder -> real frame: a 160 ms cross-fade in the same box (no geometry change); none with reduced motion.

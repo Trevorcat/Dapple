@@ -15,11 +15,15 @@ import '../../model/portrait.dart';
 import '../../model/reshape.dart';
 import '../../services/local_ai.dart' show AiPlane;
 import '../../theme/tokens.dart';
-import '../../widgets/controls.dart' show HitBox, kHit;
+import '../../widgets/controls.dart' show ChangedDot, HitBox, kHit;
 import '../../widgets/icons.dart';
 import '../../widgets/tile_grid.dart';
 import 'editor_controller.dart';
 import 'itemised_view.dart';
+import '../../widgets/material/brush.dart';
+import '../../widgets/material/ceramic.dart';
+import '../../widgets/material/glaze.dart';
+import '../../widgets/material/press.dart';
 import 'local_controller.dart';
 import 'local_glyphs.dart';
 import 'pad_gestures.dart';
@@ -216,7 +220,7 @@ class PadSwitch extends StatelessWidget {
     final c = context.c;
     Widget seg((PadCat, String, DI) s) {
       final on = lc.padCat == s.$1, moved = localPadMoved(ui, s.$1);
-      final fg = on ? c.accent : c.text;
+      final fg = on ? c.ceramic.raisedText : c.text2;
       return Semantics(
         button: true,
         inMutuallyExclusiveGroup: true,
@@ -234,11 +238,6 @@ class PadSwitch extends StatelessWidget {
               width: w,
               height: 32,
               alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: on ? c.accentSoft : null,
-                borderRadius: BorderRadius.circular(Rd.cardLg),
-                border: on ? Border.all(color: c.accent, width: 1.5) : null,
-              ),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -250,12 +249,7 @@ class PadSwitch extends StatelessWidget {
                         Positioned(
                           right: -2,
                           top: -2,
-                          child: Container(
-                            key: ValueKey('local-seg-dot-${s.$1.name}'),
-                            width: 6,
-                            height: 6,
-                            decoration: BoxDecoration(color: c.accent, shape: BoxShape.circle, border: Border.all(color: on ? c.accentSoft : c.bg, width: 1)),
-                          ),
+                          child: ChangedDot(key: ValueKey('local-seg-dot-${s.$1.name}')),
                         ),
                     ],
                   ),
@@ -269,13 +263,18 @@ class PadSwitch extends StatelessWidget {
       );
     }
 
+    final cur = _cats.indexWhere((s) => s.$1 == lc.padCat);
     return Stack(
       alignment: Alignment.center,
       children: [
-        Container(
+        // a well with one raised block that slides to the chosen half (selection.md)
+        SizedBox(
           width: 3 * w + 4,
           height: 36,
-          decoration: BoxDecoration(color: c.bg, borderRadius: BorderRadius.circular(Rd.chip)),
+          child: Stack(children: [
+            const Positioned.fill(child: CeramicWell(radius: MatRadii.chip)),
+            Positioned.fill(child: BrushIndicator(count: 3, index: cur < 0 ? 0 : cur, radius: MatRadii.chip - 2, inset: 2)),
+          ]),
         ),
         Row(mainAxisSize: MainAxisSize.min, children: [for (final s in _cats) seg(s)]),
       ],
@@ -338,23 +337,19 @@ class _AddChip extends StatelessWidget {
       label: '新区域…',
       excludeSemantics: true,
       onTap: tap,
-      child: GestureDetector(
+      child: Pressable(
         key: const ValueKey('local-add'),
-        behavior: HitTestBehavior.opaque,
         onTap: tap,
-        child: HitBox(
+        focusRadius: Rd.tile,
+        builder: (context, p) => HitBox(
           child: Opacity(
             opacity: full ? 0.38 : 1,
-            child: Container(
+            child: SizedBox(
               width: size,
               height: size,
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: open ? c.accentSoft : c.chip,
-                borderRadius: BorderRadius.circular(Rd.tile),
-                border: open ? Border.all(color: c.accent, width: 1.5) : null,
-              ),
-              child: DIcon(DI.plus, size: size * 0.55, color: open ? c.accent : c.text),
+              child: open
+                  ? CeramicRaised(radius: Rd.tile, press: p, child: Center(child: DIcon(DI.plus, size: size * 0.55, color: c.ceramic.raisedText)))
+                  : CeramicSurface(radius: Rd.tile, press: p, child: Center(child: DIcon(DI.plus, size: size * 0.55, color: c.text))),
             ),
           ),
         ),
@@ -376,7 +371,7 @@ class _AreaChip extends StatelessWidget {
     final portrait = portraitOf(a) != null;
     final selected = a.id == lc.selId || (portrait && lc.selIsPortrait);
     final glyph = portraitOf(a) != null ? LocalGlyph.portrait : (a.mask.isEmpty ? LocalGlyph.raster : kindOfComponent(a.mask.first).glyph);
-    final fg = selected ? c.accent : c.text;
+    final fg = selected ? c.ceramic.raisedText : c.text2;
     final label = [
       portrait ? '美颜' : '区域 ${index + 1}',
       if (!portrait && a.mask.isNotEmpty) kindOfComponent(a.mask.first).label,
@@ -404,16 +399,15 @@ class _AreaChip extends StatelessWidget {
         child: HitBox(
           child: Opacity(
             opacity: a.on ? 1 : 0.4,
-            child: Container(
+            // the current area is the raised white block, the others sit in a well; a current area that is on carries a 8 dp tertiary
+            // glaze dot (selection.md "当前且开启")
+            child: SizedBox(
               width: size,
               height: size,
-              decoration: BoxDecoration(
-                color: selected ? c.accentSoft : c.chip,
-                borderRadius: BorderRadius.circular(Rd.tile),
-                border: selected ? Border.all(color: c.accent, width: 1.5) : null,
-              ),
               child: Stack(
                 children: [
+                  Positioned.fill(child: selected ? CeramicRaised(radius: Rd.tile) : CeramicWell(radius: Rd.tile)),
+                  if (selected && a.on) Positioned(left: 5, top: 5, child: GlazeFill(key: const ValueKey('chip-on-dot'), tones: c.glaze.on, radius: 4, thin: true, child: const SizedBox(width: 8, height: 8))),
                   Center(
                     child: LocalGlyphIcon(glyph, size: size * 0.62, color: fg),
                   ),
@@ -1031,7 +1025,7 @@ class _PartChip extends StatelessWidget {
     final a = lc.sel!;
     final m = a.mask[index];
     final selected = index == lc.selComp;
-    final fg = selected ? c.accent : c.text;
+    final fg = selected ? c.ceramic.raisedText : c.text2;
     final sign = index == 0 ? '' : (m.op == MaskOp.subtract ? '−' : (m.op == MaskOp.intersect ? '∩' : '+'));
     final k = kindOfComponent(m);
     return Semantics(
@@ -1045,16 +1039,12 @@ class _PartChip extends StatelessWidget {
         behavior: HitTestBehavior.opaque,
         onTap: () => lc.selectPart(index),
         child: HitBox(
-          child: Container(
+          child: SizedBox(
             width: 36,
             height: 36,
-            decoration: BoxDecoration(
-              color: selected ? c.accentSoft : c.chip,
-              shape: BoxShape.circle,
-              border: selected ? Border.all(color: c.accent, width: 1.5) : null,
-            ),
             child: Stack(
               children: [
+                Positioned.fill(child: selected ? const CeramicRaised(radius: 18) : const CeramicWell(radius: 18)),
                 Center(child: LocalGlyphIcon(k.glyph, size: 20, color: fg)),
                 if (sign.isNotEmpty)
                   Positioned(
@@ -1100,16 +1090,10 @@ class AddRemoveSwitch extends StatelessWidget {
           behavior: HitTestBehavior.opaque,
           onTap: () => onChanged(a),
           child: HitBox(
-            child: Container(
+            child: SizedBox(
               width: 44,
               height: 32,
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: on ? c.accentSoft : null,
-                borderRadius: BorderRadius.circular(Rd.cardLg),
-                border: on ? Border.all(color: c.accent, width: 1.5) : null,
-              ),
-              child: DIcon(a ? DI.plus : DI.minus, size: 20, color: on ? c.accent : c.text),
+              child: Center(child: DIcon(a ? DI.plus : DI.minus, size: 20, color: on ? c.ceramic.raisedText : c.text2)),
             ),
           ),
         ),
@@ -1119,10 +1103,13 @@ class AddRemoveSwitch extends StatelessWidget {
     return Stack(
       alignment: Alignment.center,
       children: [
-        Container(
+        SizedBox(
           width: 2 * 44 + 4,
           height: 36,
-          decoration: BoxDecoration(color: c.bg, borderRadius: BorderRadius.circular(Rd.chip)),
+          child: Stack(children: [
+            const Positioned.fill(child: CeramicWell(radius: MatRadii.chip)),
+            Positioned.fill(child: BrushIndicator(count: 2, index: add ? 0 : 1, radius: MatRadii.chip - 2, inset: 2)),
+          ]),
         ),
         Row(mainAxisSize: MainAxisSize.min, children: [seg(true), seg(false)]),
       ],
@@ -1764,17 +1751,22 @@ class _HealTools extends StatelessWidget {
         onTap: () => lc.setHealMode(!lc.healMode),
         child: HitBox(
           // off: the words; on: a small ✕ that ends the mode (the strip then holds the [+|−] switch and the sizes on one line)
+          // on = tertiary glaze (U7: "on", not a held press); off = ceramic
           child: Container(
             height: 32,
             width: lc.healMode ? 36 : null,
             padding: EdgeInsets.symmetric(horizontal: lc.healMode ? 0 : Sp.m),
-            // on = soft fill (U7: "on", not a held press)
-            decoration: BoxDecoration(color: lc.healMode ? c.accentSoft : c.bg, borderRadius: BorderRadius.circular(Rd.cardLg)),
-            // shrink-wraps its word (inside the strip's wrap a free-width box would take the whole line)
-            child: Center(
-              widthFactor: 1,
-              child: lc.healMode ? DIcon(DI.close, size: 16, color: c.accent) : Text('点一下祛斑', style: T.cap(c.text, w: FontWeight.w500)),
-            ),
+            child: Stack(fit: StackFit.passthrough, children: [
+              Positioned.fill(child: lc.healMode ? GlazeFill(tones: c.glaze.on, radius: 16) : const CeramicSurface(radius: 16)),
+              // shrink-wraps its word (inside the strip's wrap a free-width box would take the whole line)
+              Padding(
+                padding: EdgeInsets.symmetric(horizontal: lc.healMode ? 0 : Sp.m),
+                child: Center(
+                  widthFactor: 1,
+                  child: lc.healMode ? DIcon(DI.close, size: 16, color: c.glaze.on.ink) : Text('点一下祛斑', style: T.cap(c.text, w: FontWeight.w500)),
+                ),
+              ),
+            ]),
           ),
         ),
       ),
@@ -1839,21 +1831,25 @@ class _PushTools extends StatelessWidget {
         behavior: HitTestBehavior.opaque,
         onTap: () => t.setPushMode(!t.pushMode),
         child: HitBox(
-          child: Container(
+          child: SizedBox(
             height: 32,
             width: t.pushMode ? 36 : null,
-            padding: EdgeInsets.symmetric(horizontal: t.pushMode ? 0 : Sp.m),
-            decoration: BoxDecoration(color: t.pushMode ? c.accentSoft : c.bg, borderRadius: BorderRadius.circular(Rd.cardLg)),
-            child: Center(
-              widthFactor: 1,
-              child: t.pushMode
-                  ? DIcon(DI.close, size: 16, color: c.accent)
-                  : Row(mainAxisSize: MainAxisSize.min, children: [
-                      DIcon(DI.push, size: 16, color: c.text),
-                      const SizedBox(width: Sp.xs),
-                      Text('推', style: T.cap(c.text, w: FontWeight.w500)),
-                    ]),
-            ),
+            child: Stack(fit: StackFit.passthrough, children: [
+              Positioned.fill(child: t.pushMode ? GlazeFill(tones: c.glaze.on, radius: 16) : const CeramicSurface(radius: 16)),
+              Padding(
+                padding: EdgeInsets.symmetric(horizontal: t.pushMode ? 0 : Sp.m),
+                child: Center(
+                  widthFactor: 1,
+                  child: t.pushMode
+                      ? DIcon(DI.close, size: 16, color: c.glaze.on.ink)
+                      : Row(mainAxisSize: MainAxisSize.min, children: [
+                          DIcon(DI.push, size: 16, color: c.text),
+                          const SizedBox(width: Sp.xs),
+                          Text('推', style: T.cap(c.text, w: FontWeight.w500)),
+                        ]),
+                ),
+              ),
+            ]),
           ),
         ),
       ),

@@ -22,6 +22,10 @@ import '../../model/params.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/controls.dart' show DCheckbox, HitBox, kHit;
 import '../../widgets/icons.dart';
+import '../../widgets/material/ceramic.dart';
+import '../../widgets/material/glaze.dart';
+import '../../widgets/material/press.dart';
+import '../../widgets/material/smooth_shape.dart';
 import 'editor_controller.dart';
 import 'editor_widgets.dart' show CurvePainter, curveY;
 import 'film_map_view.dart';
@@ -169,7 +173,6 @@ class _DockedPanelHostState extends State<DockedPanelHost> {
 
   @override
   Widget build(BuildContext context) {
-    final c = context.c;
     if (widget.group != null) {
       _last = widget.group;
       _lastCollapsed = widget.collapsed;
@@ -185,22 +188,19 @@ class _DockedPanelHostState extends State<DockedPanelHost> {
           rect: r,
           child: Opacity(
             opacity: (r.height / 48).clamp(0.0, 1.0),
-            child: Container(
+            child: CeramicSurface(
               key: const ValueKey('docked-panel'),
-              decoration: BoxDecoration(
-                color: c.surface,
-                borderRadius: BorderRadius.circular(Rd.panel),
-                border: Border.all(color: c.sep),
-                boxShadow: Fx.shadowPanel,
-              ),
-              clipBehavior: Clip.antiAlias,
-              child: OverflowBox(
+              radius: MatRadii.panel,
+              child: SmoothClip(
+                radius: MatRadii.panel,
+                child: OverflowBox(
                 alignment: Alignment.topCenter,
                 minWidth: _lastContent.width,
                 maxWidth: _lastContent.width,
                 minHeight: _lastContent.height,
                 maxHeight: _lastContent.height,
                 child: DockedPanel(controller: widget.controller, group: g, collapsed: _lastCollapsed, side: _lastSide),
+              ),
               ),
             ),
           ),
@@ -383,8 +383,8 @@ class HeaderButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.c;
-    final fg = pressed ? c.onAccent : c.text;
-    final fg2 = pressed ? c.onAccent : c.text2;
+    final fg = pressed ? c.glaze.on.ink : c.text;
+    final fg2 = pressed ? c.glaze.on.ink : c.text2;
     // icons grow with the text (guidelines 12.6)
     final ts = MediaQuery.textScalerOf(context).scale(16) / 16;
     return Semantics(
@@ -393,24 +393,34 @@ class HeaderButton extends StatelessWidget {
       label: semantics ?? label,
       excludeSemantics: true,
       onTap: onTap,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
+      // a ceramic pill (glaze while the layer it opens is open) in a 48 dp touch target; it sinks when pressed
+      child: Pressable(
         onTap: onTap,
-        child: HitBox(
-          child: Container(
-            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-            padding: const EdgeInsets.symmetric(horizontal: Sp.m),
-            alignment: Alignment.center,
-            decoration: BoxDecoration(color: pressed ? c.accentBtn : c.bg, borderRadius: BorderRadius.circular(Rd.cardLg)),
-            child: icon != null
-                ? DIcon(icon!, size: 18 * ts, color: fg)
-                : Row(mainAxisSize: MainAxisSize.min, children: [
-                    Text(label, maxLines: 1, style: T.cap(fg, w: FontWeight.w500)),
-                    if (chevron && !trailingChevron) DIcon(DI.down, size: 14 * ts, color: fg2),
-                    if (trailingChevron) DIcon(DI.forward, size: 14 * ts, color: fg2),
-                  ]),
+        focusRadius: 16,
+        focusInset: const EdgeInsets.symmetric(vertical: 8),
+        builder: (context, p) => HitBox(
+          child: ConstrainedBox(
+              constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+              child: Stack(fit: StackFit.passthrough, children: [
+                Positioned.fill(child: CeramicSurface(radius: 16, press: p)),
+                if (pressed) Positioned.fill(child: GlazeFill(tones: c.glaze.on, radius: 16, press: p)),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: Sp.m),
+                  child: Center(
+                    widthFactor: 1,
+                    heightFactor: 1,
+                    child: icon != null
+                        ? DIcon(icon!, size: 18 * ts, color: fg)
+                        : Row(mainAxisSize: MainAxisSize.min, children: [
+                            Text(label, maxLines: 1, style: T.cap(fg, w: FontWeight.w500)),
+                            if (chevron && !trailingChevron) DIcon(DI.down, size: 14 * ts, color: fg2),
+                            if (trailingChevron) DIcon(DI.forward, size: 14 * ts, color: fg2),
+                          ]),
+                  ),
+                ),
+              ]),
+            ),
           ),
-        ),
       ),
     );
   }
@@ -751,28 +761,50 @@ class PanelChip extends StatelessWidget {
       excludeSemantics: true,
       onTap: onTap,
       // a 36 dp chip in a 48 dp touch row (guidelines 6, 10.2)
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
+      // unselected sits in a well, selected is tertiary glaze (selection.md); a 36 dp chip in a 48 dp touch row
+      child: Pressable(
         onTap: onTap,
-        child: Padding(
-          // the opaque detector takes the padding too: 6 + 36 + 6 = 48
-          padding: const EdgeInsets.symmetric(vertical: (kHit - 36) / 2),
-          child: Center(
-            heightFactor: 1,
-            widthFactor: compact ? null : 1,
-            child: Container(
-              height: 36,
-              constraints: const BoxConstraints(minWidth: kHit),
-              padding: EdgeInsets.symmetric(horizontal: compact ? Sp.xs : Sp.m),
-              alignment: Alignment.center,
-              decoration: BoxDecoration(color: selected ? c.accentSoft : c.chip, borderRadius: BorderRadius.circular(Rd.chip), border: selected ? Border.all(color: c.accent, width: 1.5) : null),
-              child: Row(mainAxisSize: MainAxisSize.min, children: [
-                if (dot != null) ...[Container(width: 10, height: 10, decoration: BoxDecoration(color: dot, shape: BoxShape.circle)), const SizedBox(width: Sp.s)],
-                Flexible(child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis, style: T.cap(selected ? c.accent : c.text, w: selected ? FontWeight.w600 : FontWeight.w400))),
-              ]),
+        focusRadius: MatRadii.chip,
+        focusInset: const EdgeInsets.symmetric(vertical: (kHit - 36) / 2),
+        builder: (context, p) {
+          final ink = selected ? c.glaze.on.ink : c.text;
+          return Padding(
+            padding: const EdgeInsets.symmetric(vertical: (kHit - 36) / 2),
+            child: Center(
+              heightFactor: 1,
+              widthFactor: compact ? null : 1,
+              child: SizedBox(
+                height: 36,
+                child: pressTransform(
+                  p,
+                  1,
+                  0.97,
+                  Stack(fit: StackFit.passthrough, children: [
+                    Positioned.fill(child: CeramicWell(radius: MatRadii.chip, press: p, moves: false)),
+                    GlazeFill(
+                      tones: c.glaze.on,
+                      radius: MatRadii.chip,
+                      on: selected,
+                      press: p,
+                      moves: false,
+                      padding: EdgeInsets.symmetric(horizontal: compact ? Sp.xs : Sp.m),
+                      child: Center(
+                        widthFactor: 1,
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(minWidth: kHit - 2 * Sp.m),
+                          child: Row(mainAxisSize: MainAxisSize.min, mainAxisAlignment: MainAxisAlignment.center, children: [
+                            if (dot != null) ...[Container(width: 10, height: 10, decoration: BoxDecoration(color: dot, shape: BoxShape.circle)), const SizedBox(width: Sp.s)],
+                            Flexible(child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis, style: T.cap(ink, w: selected ? FontWeight.w600 : FontWeight.w400))),
+                          ]),
+                        ),
+                      ),
+                    ),
+                  ]),
+                ),
+              ),
             ),
-          ),
-        ),
+          );
+        },
       ),
     );
   }
@@ -973,9 +1005,9 @@ class _CurveEditorState extends State<CurveEditor> {
       Expanded(
         child: ClipRRect(
           borderRadius: BorderRadius.circular(Rd.block),
-          child: ColoredBox(
-            color: c.bg,
-            child: LayoutBuilder(builder: (context, cons) {
+          child: Stack(fit: StackFit.expand, children: [
+            const CeramicWell(radius: Rd.block),
+            LayoutBuilder(builder: (context, cons) {
               _size = Size(cons.maxWidth, cons.maxHeight);
               return ClaimSurface(
                 onDown: _down,
@@ -998,7 +1030,7 @@ class _CurveEditorState extends State<CurveEditor> {
                 ),
               );
             }),
-          ),
+          ]),
         ),
       ),
     ]);

@@ -9,6 +9,9 @@ import 'package:flutter/material.dart';
 
 import '../theme/tokens.dart';
 import 'icons.dart';
+import 'material/ceramic.dart';
+import 'material/glaze.dart';
+import 'material/press.dart';
 
 enum TileState { normal, on, selected }
 
@@ -67,21 +70,16 @@ class DTile extends StatefulWidget {
 }
 
 class _DTileState extends State<DTile> {
-  bool _held = false;
-
-  void _hold(bool v) {
-    if (_held != v && mounted) setState(() => _held = v);
-  }
-
   @override
   Widget build(BuildContext context) {
     final c = context.c;
     final w = widget;
-    final held = _held && w.onTap != null;
-    final active = w.state != TileState.normal;
-    final fg = held ? c.onAccent : (w.danger ? c.danger : (active ? c.accent : c.text));
-    final fg2 = held ? c.onAccent : (w.danger ? c.danger : (active ? c.accent : c.text2));
-    final bg = held ? c.accentBtn : (active ? c.accentSoft : (w.fill ?? c.bg));
+    // ceramic (selection.md): normal = glazed ceramic, on = tertiary glaze, selected (the current one) = the raised white block
+    final glazed = w.state == TileState.on;
+    final raised = w.state == TileState.selected;
+    final fg = w.danger ? c.danger : (glazed ? c.glaze.on.ink : (raised ? c.ceramic.raisedText : c.text));
+    final fg2 = w.danger ? c.danger : (glazed ? c.glaze.on.ink : (raised ? c.ceramic.raisedText : c.text2));
+    final active = glazed || raised;
     final ts = MediaQuery.textScalerOf(context).scale(12) / 12;
     final labelH = 16 * ts, noteH = w.note == null ? 0.0 : 16 * ts;
     final iconSize = (w.icon == null && w.iconWidget == null) ? 0.0 : (w.height - 12 - labelH - noteH).clamp(12.0, 24 * ts).toDouble();
@@ -90,7 +88,7 @@ class _DTileState extends State<DTile> {
         softWrap: false,
         overflow: TextOverflow.fade,
         style: w.labelStyle?.copyWith(color: fg) ?? (w.alignStart ? T.body(fg, w: FontWeight.w500) : T.cap(fg2, w: active ? FontWeight.w600 : FontWeight.w400)));
-    final note = w.note == null ? null : Text(w.note!, maxLines: 1, overflow: TextOverflow.ellipsis, style: T.cap(fg2.withValues(alpha: held || active ? 1 : 0.75)));
+    final note = w.note == null ? null : Text(w.note!, maxLines: 1, overflow: TextOverflow.ellipsis, style: T.cap(fg2.withValues(alpha: active ? 1 : 0.75)));
     final pic = w.icon != null
         ? DIcon(w.icon!, size: iconSize, color: fg)
         : (w.iconWidget != null ? w.iconWidget!(fg, iconSize) : null);
@@ -114,28 +112,30 @@ class _DTileState extends State<DTile> {
       label: w.semantics ?? w.label,
       excludeSemantics: true,
       onTap: w.onTap,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
+      child: Pressable(
         onTap: w.onTap,
-        onTapDown: (_) => _hold(true),
-        onTapUp: (_) => _hold(false),
-        onTapCancel: () => _hold(false),
-        child: Container(
-          width: w.width,
-          height: w.height,
-          constraints: const BoxConstraints(minWidth: 56, minHeight: 56),
-          padding: EdgeInsets.symmetric(horizontal: w.alignStart ? Sp.m : Sp.xs),
-          alignment: w.alignStart ? Alignment.centerLeft : Alignment.center,
-          decoration: BoxDecoration(
-            color: bg,
-            borderRadius: BorderRadius.circular(Rd.cardLg),
-            border: w.state == TileState.selected && !held ? Border.all(color: c.accent, width: 1.5) : null,
-          ),
-          child: Stack(clipBehavior: Clip.none, children: [
-            Positioned.fill(child: Align(alignment: w.alignStart ? Alignment.centerLeft : Alignment.center, child: content)),
-            if (w.cue) Positioned(right: 0, bottom: Sp.xs, child: DIcon(DI.down, key: const ValueKey('tile-actions-cue'), size: 12, color: fg, stroke: 2.4)),
-          ]),
-        ),
+        enabled: w.onTap != null,
+        focusRadius: MatRadii.panelInner - 6,
+        builder: (context, p) {
+          final body = Padding(
+            padding: EdgeInsets.symmetric(horizontal: w.alignStart ? Sp.m : Sp.xs),
+            child: Stack(clipBehavior: Clip.none, children: [
+              Positioned.fill(child: Align(alignment: w.alignStart ? Alignment.centerLeft : Alignment.center, child: content)),
+              if (w.cue) Positioned(right: 0, bottom: Sp.xs, child: DIcon(DI.down, key: const ValueKey('tile-actions-cue'), size: 12, color: fg, stroke: 2.4)),
+            ]),
+          );
+          const r = MatRadii.panelInner - 6;
+          return ConstrainedBox(
+            constraints: const BoxConstraints(minWidth: 56, minHeight: 56),
+            child: SizedBox(
+              width: w.width,
+              height: w.height,
+              child: glazed
+                  ? GlazeFill(tones: c.glaze.on, radius: r, press: p, child: body)
+                  : (raised ? CeramicRaised(radius: r, press: p, child: body) : CeramicSurface(radius: r, press: p, child: body)),
+            ),
+          );
+        },
       ),
     );
   }

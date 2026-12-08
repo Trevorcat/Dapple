@@ -5,6 +5,7 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'dart:ui' show PointMode;
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
 
@@ -12,6 +13,10 @@ import '../../model/catalog.dart';
 import '../../model/params.dart' show PadState;
 import '../../model/pad_model.dart';
 import '../../theme/tokens.dart';
+import '../../widgets/material/brush.dart';
+import '../../widgets/material/ceramic.dart';
+import '../../widgets/material/glaze.dart';
+import '../../widgets/material/knob.dart';
 import 'editor_controller.dart';
 import 'pad_gestures.dart';
 import 'pad_icons.dart';
@@ -119,10 +124,15 @@ class _FieldPainter extends CustomPainter {
 /// The moving part: the cursor, and the grey-out of an unreachable area (the 曝光 pad of a modern rendering).
 /// The cursor layer of a pad (public so tests can read the reachable area it dims).
 class PadCursorPainter extends CustomPainter {
-  PadCursorPainter(this.x, this.y, this.limits, this.radius);
+  PadCursorPainter(this.x, this.y, this.limits, this.radius, {this.scale = 1, this.top = const Color(0xFFFFFFFF), this.bottom = const Color(0xFFF2F0EB), this.shadows = Ceramic.knobShadowLight});
   final double x, y;
   final PadLimits limits;
   final double radius;
+
+  /// The handle is a white-ceramic knob (22 dp, 1.18 times while it is held): the theme's knob colours and drop shadows.
+  final double scale;
+  final Color top, bottom;
+  final List<BoxShadow> shadows;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -141,14 +151,20 @@ class PadCursorPainter extends CustomPainter {
       canvas.restore();
     }
     final p = padToLocal(size, x, y);
-    canvas.drawCircle(p + const Offset(0, 2), 15, Paint()..color = const Color(0x4D000000)..maskFilter = const MaskFilter.blur(BlurStyle.normal, 3));
-    canvas.drawCircle(p, 14, Paint()..color = const Color(0x2EFFFFFF));
-    canvas.drawCircle(p, 12.5, Paint()..style = PaintingStyle.stroke..strokeWidth = 3..color = Colors.white);
-    canvas.drawCircle(p, 14.2, Paint()..style = PaintingStyle.stroke..strokeWidth = 1..color = const Color(0x59000000));
+    final r = 11.0 * scale;
+    for (final s in shadows) {
+      final paint = Paint()..color = s.color;
+      if (s.blurRadius > 0) paint.maskFilter = MaskFilter.blur(BlurStyle.normal, s.blurRadius / 2);
+      canvas.drawCircle(p + s.offset, r + s.spreadRadius, paint);
+    }
+    final body = Rect.fromCircle(center: p, radius: r);
+    canvas.drawCircle(p, r, Paint()..shader = LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [top, bottom]).createShader(body));
+    // the top edge catches the light
+    canvas.drawArc(body.deflate(0.75), math.pi * 1.1, math.pi * 0.8, false, Paint()..style = PaintingStyle.stroke..strokeWidth = 1.2..color = const Color(0xCCFFFFFF));
   }
 
   @override
-  bool shouldRepaint(PadCursorPainter o) => o.x != x || o.y != y || o.limits != limits;
+  bool shouldRepaint(PadCursorPainter o) => o.x != x || o.y != y || o.limits != limits || o.scale != scale || o.top != top;
 }
 
 /// What a pad and a strength strip read and write. The global categories use [CatPadSource]; a local area (局部) supplies its own,
@@ -200,7 +216,7 @@ class CatPadSource extends PadSource {
 
 /// A pad of [cat]. [interactive] false = a picture of the pad (the hold popup, where the dock glyph takes the finger).
 class PadFace extends StatefulWidget {
-  const PadFace({super.key, required this.ctl, required this.cat, this.interactive = true, this.presets = false, this.radius = 18, this.source, this.edgeIcons, this.edgeWords});
+  const PadFace({super.key, required this.ctl, required this.cat, this.interactive = true, this.presets = false, this.radius = MatRadii.panelInner, this.source, this.edgeIcons, this.edgeWords});
   final EditorController ctl;
   final PadCat cat;
   final bool interactive, presets;
@@ -218,6 +234,11 @@ class PadFace extends StatefulWidget {
 }
 
 class _PadFaceState extends State<PadFace> {
+  /// True while a finger is moving the handle (it follows 1:1); otherwise a jump of the value glides.
+  final ValueNotifier<bool> _drag = ValueNotifier(false);
+
+  /// The hold popup is driven from the dock: its handle is always "held" (1:1).
+  static final ValueNotifier<bool> _held = ValueNotifier(true);
   ColorPreset? _cand, _pressed;
   Offset _down = Offset.zero;
   Size _size = Size.zero;
@@ -256,6 +277,7 @@ class _PadFaceState extends State<PadFace> {
     }
     _src.begin();
     _begun = true;
+    _drag.value = true;
     _set(p);
   }
 
@@ -266,6 +288,7 @@ class _PadFaceState extends State<PadFace> {
       setState(() => _pressed = null);
       _src.begin();
       _begun = true;
+      _drag.value = true;
     }
     if (_begun) _set(p);
   }
@@ -280,6 +303,13 @@ class _PadFaceState extends State<PadFace> {
     }
     if (_begun) _src.end();
     _begun = false;
+    _drag.value = false;
+  }
+
+  @override
+  void dispose() {
+    _drag.dispose();
+    super.dispose();
   }
 
   /// One character beside each edge icon (left, right, bottom, top), low emphasis: the pad says which way is which without a legend.
@@ -313,9 +343,8 @@ class _PadFaceState extends State<PadFace> {
           child: ListenableBuilder(
             listenable: src.changes,
             builder: (context, _) {
-              final s = src.view;
               final children = <Widget>[
-                if (src.enabled) CustomPaint(painter: PadCursorPainter(s.x, s.y, src.limits, r)),
+                if (src.enabled) PadCursor(source: src, radius: r, drag: widget.interactive ? _drag : _held),
               ];
               if (widget.presets) children.addAll(_presetWidgets(context, _size));
               return Stack(fit: StackFit.expand, clipBehavior: Clip.hardEdge, children: children);
@@ -422,6 +451,7 @@ double stripFromLocal(double h, double y) => ((1 - y / h - 0.1) / 0.8).clamp(0.0
 double stripToLocal(double h, double a) => h * (1 - (0.1 + a * 0.8));
 
 class _StrengthStripState extends State<StrengthStrip> {
+  final ValueNotifier<bool> _drag = ValueNotifier(false);
   Size _size = Size.zero;
   double _horizontal = 0;
   bool _begun = false;
@@ -438,6 +468,12 @@ class _StrengthStripState extends State<StrengthStrip> {
   }
 
   @override
+  void dispose() {
+    _drag.dispose();
+    super.dispose();
+  }
+
+  @override
   void didUpdateWidget(StrengthStrip oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.cat != widget.cat || oldWidget.ctl != widget.ctl) _own = null;
@@ -451,7 +487,6 @@ class _StrengthStripState extends State<StrengthStrip> {
 
   @override
   Widget build(BuildContext context) {
-    final c = context.c;
     final src = _src;
     _horizontal = widget.followFoldLayout ? FoldPadLayout.of(context) : (widget.axis == Axis.horizontal ? 1 : 0);
     final a = src.view.a;
@@ -477,6 +512,7 @@ class _StrengthStripState extends State<StrengthStrip> {
               if (!src.enabled) return;
               src.begin();
               _begun = true;
+              _drag.value = true;
               _set(p);
             },
             onMove: (p) {
@@ -485,50 +521,17 @@ class _StrengthStripState extends State<StrengthStrip> {
             onEnd: (p, cancelled) {
               if (_begun) src.end();
               _begun = false;
+              _drag.value = false;
             },
             child: Opacity(
               opacity: src.enabled ? 1 : 0.38,
-              child: DecoratedBox(
-                decoration: BoxDecoration(color: c.bg, borderRadius: BorderRadius.circular(Rd.chip)),
-                child: RepaintBoundary(
-                  child: ListenableBuilder(
-                    listenable: src.changes,
-                    builder: (context, _) => CustomPaint(painter: _StripPainter(src.view.a, c.accent, c.text2, _horizontal)),
-                  ),
-                ),
-              ),
+              child: RepaintBoundary(child: _StripView(source: src, horizontal: _horizontal, drag: _drag)),
             ),
           );
         }),
       ),
     );
   }
-}
-
-class _StripPainter extends CustomPainter {
-  const _StripPainter(this.a, this.accent, this.mid, this.horizontal);
-  final double horizontal;
-  final double a;
-  final Color accent, mid;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final y = stripToLocal(size.height, a);
-    final x = size.width - stripToLocal(size.width, a);
-    // the fill from the bottom up to the thumb
-    final filled = Rect.lerp(Rect.fromLTRB(5, y, size.width - 5, size.height - 5), Rect.fromLTRB(5, 5, x, size.height - 5), horizontal)!;
-    if (!filled.isEmpty) canvas.drawRRect(RRect.fromRectAndRadius(filled, const Radius.circular(14)), Paint()..color = accent.withValues(alpha: 0.22));
-    // the 100 % line
-    final my = size.height * 0.5;
-    canvas.drawLine(Offset.lerp(Offset(10, my), Offset(size.width / 2, 10), horizontal)!, Offset.lerp(Offset(size.width - 10, my), Offset(size.width / 2, size.height - 10), horizontal)!, Paint()..color = mid.withValues(alpha: 0.5)..strokeWidth = 1);
-    final p = Offset.lerp(Offset(size.width / 2, y), Offset(x, size.height / 2), horizontal)!;
-    canvas.drawCircle(p + const Offset(0, 2), 15, Paint()..color = const Color(0x33000000)..maskFilter = const MaskFilter.blur(BlurStyle.normal, 3));
-    canvas.drawCircle(p, 15, Paint()..color = Colors.white);
-    canvas.drawCircle(p, 15, Paint()..style = PaintingStyle.stroke..strokeWidth = 1..color = const Color(0x40000000));
-  }
-
-  @override
-  bool shouldRepaint(_StripPainter o) => o.a != a || o.accent != accent || o.mid != mid || o.horizontal != horizontal;
 }
 
 /// A stable subtree while the fold's vertical strip becomes a horizontal one.
@@ -616,4 +619,185 @@ class PadHintPill extends StatelessWidget {
       child: Text('在盘面上拖动圆点来调整', style: T.cap(c.text, w: FontWeight.w500)),
     );
   }
+}
+
+/// The pad's handle: a white-ceramic knob. It follows the finger 1:1 while held (and is 1.18 times larger, 150 ms decelerating, no
+/// bounce); a jump of the value while nobody holds it (reset, another category, an action) glides 0.46 s along the brush curve.
+class PadCursor extends StatefulWidget {
+  const PadCursor({super.key, required this.source, required this.radius, required this.drag});
+  final PadSource source;
+  final double radius;
+  final ValueListenable<bool> drag;
+
+  @override
+  State<PadCursor> createState() => _PadCursorState();
+}
+
+class _PadCursorState extends State<PadCursor> with TickerProviderStateMixin {
+  late BrushGlide _x, _y;
+  late final AnimationController _grow = AnimationController(vsync: this, duration: const Duration(milliseconds: 150));
+
+  @override
+  void initState() {
+    super.initState();
+    final v = widget.source.view;
+    _x = BrushGlide(this, value: v.x);
+    _y = BrushGlide(this, value: v.y);
+    widget.source.changes.addListener(_sync);
+    widget.drag.addListener(_held);
+  }
+
+  @override
+  void didUpdateWidget(PadCursor old) {
+    super.didUpdateWidget(old);
+    if (old.source != widget.source) {
+      old.source.changes.removeListener(_sync);
+      widget.source.changes.addListener(_sync);
+      final v = widget.source.view;
+      _x.jump(v.x);
+      _y.jump(v.y);
+    }
+  }
+
+  void _sync() {
+    if (!mounted) return;
+    final v = widget.source.view;
+    if (widget.drag.value) {
+      _x.jump(v.x);
+      _y.jump(v.y);
+    } else {
+      final reduce = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+      _x.glideTo(v.x, reduceMotion: reduce);
+      _y.glideTo(v.y, reduceMotion: reduce);
+    }
+  }
+
+  void _held() {
+    if (widget.drag.value) {
+      _grow.animateTo(1, curve: Curves.easeOutCubic);
+    } else {
+      _grow.animateTo(0, curve: Curves.easeOutCubic);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.source.changes.removeListener(_sync);
+    widget.drag.removeListener(_held);
+    _x.dispose();
+    _y.dispose();
+    _grow.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.c;
+    final src = widget.source;
+    return AnimatedBuilder(
+      animation: Listenable.merge([_x, _y, _grow]),
+      builder: (context, _) => CustomPaint(
+        painter: PadCursorPainter(_x.value, _y.value, src.limits, widget.radius,
+            scale: 1 + 0.18 * _grow.value, top: c.ceramic.knobTop, bottom: c.ceramic.knobBottom, shadows: c.dark ? Ceramic.knobShadowDark : Ceramic.knobShadowLight),
+      ),
+    );
+  }
+}
+
+/// The strength bar's body: a groove, the tertiary glaze from the bottom (left) up to the knob, the middle line (100 %) and a white
+/// ceramic knob. The knob follows the finger 1:1; a jump while nobody holds it glides 0.46 s (brush curve).
+class _StripView extends StatefulWidget {
+  const _StripView({required this.source, required this.horizontal, required this.drag});
+  final PadSource source;
+  final double horizontal;
+  final ValueListenable<bool> drag;
+
+  @override
+  State<_StripView> createState() => _StripViewState();
+}
+
+class _StripViewState extends State<_StripView> with TickerProviderStateMixin {
+  late final BrushGlide _a = BrushGlide(this, value: widget.source.view.a);
+  late final AnimationController _press = AnimationController(vsync: this, duration: MatMotion.pressDown, reverseDuration: MatMotion.pressUp);
+
+  @override
+  void initState() {
+    super.initState();
+    widget.source.changes.addListener(_sync);
+    widget.drag.addListener(_held);
+  }
+
+  @override
+  void didUpdateWidget(_StripView old) {
+    super.didUpdateWidget(old);
+    if (old.source != widget.source) {
+      old.source.changes.removeListener(_sync);
+      widget.source.changes.addListener(_sync);
+      _a.jump(widget.source.view.a);
+    }
+  }
+
+  void _sync() {
+    if (!mounted) return;
+    final a = widget.source.view.a;
+    if (widget.drag.value) {
+      _a.jump(a);
+    } else {
+      _a.glideTo(a, reduceMotion: MediaQuery.maybeDisableAnimationsOf(context) ?? false);
+    }
+  }
+
+  void _held() => widget.drag.value ? _press.forward() : _press.reverse();
+
+  @override
+  void dispose() {
+    widget.source.changes.removeListener(_sync);
+    widget.drag.removeListener(_held);
+    _a.dispose();
+    _press.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.c;
+    final hz = widget.horizontal;
+    const knob = 28.0;
+    return LayoutBuilder(builder: (context, cons) {
+      final w = cons.maxWidth, h = cons.maxHeight;
+      return AnimatedBuilder(
+        animation: Listenable.merge([_a, _press]),
+        builder: (context, _) {
+          final a = _a.value;
+          final y = stripToLocal(h, a), x = w - stripToLocal(w, a);
+          final p = Offset.lerp(Offset(w / 2, y), Offset(x, h / 2), hz)!;
+          final filled = Rect.lerp(Rect.fromLTRB(5, y, w - 5, h - 5), Rect.fromLTRB(5, 5, x, h - 5), hz)!;
+          final my = h * 0.5;
+          return Stack(clipBehavior: Clip.none, children: [
+            Positioned.fill(child: CeramicWell(radius: math.min(24, math.min(w, h) / 2))),
+            if (filled.width > 2 && filled.height > 2)
+              Positioned.fromRect(rect: filled, child: GlazeFill(tones: c.glaze.on, radius: math.min(14, math.min(filled.width, filled.height) / 2), thin: true)),
+            Positioned.fill(
+              child: IgnorePointer(
+                child: CustomPaint(
+                  painter: _MidLine(Offset.lerp(Offset(10, my), Offset(w / 2, 10), hz)!, Offset.lerp(Offset(w - 10, my), Offset(w / 2, h - 10), hz)!, c.text2.withValues(alpha: 0.45)),
+                ),
+              ),
+            ),
+            Positioned(left: p.dx - knob / 2, top: p.dy - knob / 2, width: knob, height: knob, child: CeramicKnob(diameter: knob, press: _press.value)),
+          ]);
+        },
+      );
+    });
+  }
+}
+
+class _MidLine extends CustomPainter {
+  const _MidLine(this.a, this.b, this.color);
+  final Offset a, b;
+  final Color color;
+  @override
+  void paint(Canvas canvas, Size size) => canvas.drawLine(a, b, Paint()..color = color..strokeWidth = 1);
+  @override
+  bool shouldRepaint(_MidLine o) => o.a != a || o.b != b || o.color != color;
 }

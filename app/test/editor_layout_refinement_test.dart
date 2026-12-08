@@ -1,3 +1,4 @@
+import 'package:dapple/widgets/material/ceramic.dart';
 import 'package:dapple/model/params.dart';
 import 'package:dapple/model/pad_model.dart';
 import 'package:dapple/screens/editor/editor_page.dart';
@@ -83,7 +84,9 @@ void main() {
       await t.tap(key('toolbar-more'));
       await t.pump();
       final publish = t.getRect(key('menu-publish'));
-      expect(publish.top - more.bottom, closeTo(16, 1));
+      // the menu hangs 8 dp under the button (narrow windows put what the bar could not hold above 发布…, C11)
+      final sheet = t.getRect(find.ancestor(of: key('menu-publish'), matching: find.byType(CeramicSurface)).first);
+      expect(sheet.top - more.bottom, closeTo(8, 1));
       expect(publish.right, lessThanOrEqualTo(size.width - 8));
       expect(t.takeException(), isNull);
     });

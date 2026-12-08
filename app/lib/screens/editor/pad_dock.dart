@@ -11,11 +11,12 @@ import 'package:flutter/material.dart';
 import '../../model/pad_model.dart';
 import '../../model/params.dart';
 import '../../theme/tokens.dart';
-import '../../widgets/controls.dart' show kHit;
-import '../../widgets/float_bar.dart' show capsuleH, kFloatBarH, kFloatBarRadius;
+import '../../widgets/controls.dart' show ChangedDot, kHit;
+import '../../widgets/float_bar.dart' show capsuleH, kFloatBarRadius;
 import '../../widgets/icons.dart';
+import '../../widgets/material/brush.dart';
+import '../../widgets/material/ceramic.dart';
 import 'editor_controller.dart';
-import 'editor_overlays.dart' show GlassCapsule;
 import '../../model/local_pad.dart' show localStripPercent, localUiOf;
 import 'pad_widgets.dart';
 
@@ -56,16 +57,58 @@ class PadDock extends StatelessWidget {
         final dh = padDockH(MediaQuery.textScalerOf(context).scale(15) / 15);
         final row = SizedBox(
           width: iw * n,
-          height: dh,
-          child: Row(children: [
-            for (final g in padDockOrder) SizedBox(width: iw, height: dh, child: DockItem(key: ValueKey('dock-$g'), ctl: ctl, group: g)),
-          ]),
+          height: dh - 2 * kDockPad,
+          child: DockRow(ctl: ctl, itemKey: (g) => ValueKey('dock-$g')),
         );
-        return GlassCapsule(
+        // a ceramic capsule; the items sit in a well inside it and one raised block slides between them (selection.md)
+        return CeramicSurface(
           radius: kFloatBarRadius,
-          child: iw * n <= cons.maxWidth + 0.5 ? row : SizedBox(width: cons.maxWidth, child: SingleChildScrollView(scrollDirection: Axis.horizontal, child: row)),
+          padding: const EdgeInsets.all(kDockPad),
+          child: iw * n <= cons.maxWidth - 2 * kDockPad + 0.5 ? row : SizedBox(width: cons.maxWidth - 2 * kDockPad, child: SingleChildScrollView(scrollDirection: Axis.horizontal, child: row)),
         );
       }),
+    );
+  }
+}
+
+/// Space between the dock capsule's edge and its well.
+const double kDockPad = 4;
+
+/// The well of the five categories with the one raised indicator that slides under the current one (370 ms + 60 ms per cell, the
+/// brush curve, a dry-brush trail behind it). The phone's dock and the fold layouts' category row are both this, so the item is the same
+/// everywhere. Fills the height it is given.
+class DockRow extends StatelessWidget {
+  const DockRow({super.key, required this.ctl, required this.itemKey, this.holdToAdjust = true});
+  final EditorController ctl;
+  final Key Function(EGroup) itemKey;
+  final bool holdToAdjust;
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: Listenable.merge([ctl.wm, ctl.hold]),
+      builder: (context, _) {
+        // the held item takes the block with it while its pad is up; otherwise the open category has it
+        final held = ctl.hold.value?.cat;
+        var idx = held == null ? -1 : padDockOrder.indexWhere((g) => PadCatX.ofGroup(g) == held);
+        if (idx < 0) idx = padDockOrder.indexWhere((g) => ctl.wm.windowOf(g) != null);
+        const wellR = kFloatBarRadius - kDockPad;
+        return CeramicWell(
+          radius: wellR,
+          child: Stack(children: [
+            Positioned.fill(
+              child: AnimatedOpacity(
+                opacity: idx < 0 ? 0 : 1,
+                duration: const Duration(milliseconds: 150),
+                child: BrushIndicator(key: const ValueKey('dock-indicator'), count: padDockOrder.length, index: idx < 0 ? 0 : idx, radius: wellR - 3),
+              ),
+            ),
+            Row(children: [
+              for (final g in padDockOrder) Expanded(child: KeyedSubtree(key: itemKey(g), child: DockItem(ctl: ctl, group: g, holdToAdjust: holdToAdjust))),
+            ]),
+          ]),
+        );
+      },
     );
   }
 }
@@ -212,18 +255,17 @@ class DockItemFace extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.c;
-    final fg = on ? c.accent : c.text2;
+    // the current item stands on the raised white-ceramic block: its icon and word in the block's own ink, the word bold
+    final fg = on ? c.ceramic.raisedText : c.text2;
     final k = iconSize / 24;
     Widget? mark;
     if (count != null) {
       mark = Text('$count', key: markKey, maxLines: 1, textScaler: TextScaler.noScaling,
-          style: _scaled(T.mini(c.accent, w: FontWeight.w600), k).copyWith(height: 1, fontFeatures: const [FontFeature.tabularFigures()]));
+          style: _scaled(T.mini(fg, w: FontWeight.w600), k).copyWith(height: 1, fontFeatures: const [FontFeature.tabularFigures()]));
     } else if (changed) {
-      mark = Container(key: markKey, width: 6 * k, height: 6 * k, decoration: BoxDecoration(color: c.accent, shape: BoxShape.circle));
+      mark = ChangedDot(key: markKey, size: 6 * k);
     }
-    return Container(
-      margin: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
-      decoration: BoxDecoration(color: on ? c.accentSoft : null, borderRadius: BorderRadius.circular((kFloatBarH / 2 - 2) * k)),
+    return Center(
       // the column sits 1 dp below the centre (10 dp above the icon, 8 below the label), as in the float bar
       child: Column(mainAxisAlignment: MainAxisAlignment.center, mainAxisSize: MainAxisSize.min, children: [
         SizedBox(height: 2 * k),
@@ -260,7 +302,6 @@ class HoldPopupLayer extends StatelessWidget {
       valueListenable: ctl.hold,
       builder: (context, h, _) {
         if (h == null) return const SizedBox.shrink();
-        final c = context.c;
         const side = 216.0;
         final left = (h.anchorX - side / 2).clamp(8.0, screenW - side - 8).toDouble();
         return Positioned(
@@ -269,11 +310,11 @@ class HoldPopupLayer extends StatelessWidget {
           width: side,
           height: side,
           child: IgnorePointer(
-            child: Container(
+            child: CeramicSurface(
               key: const ValueKey('hold-popup'),
-              padding: const EdgeInsets.all(Sp.s),
-              decoration: BoxDecoration(color: c.surface, borderRadius: BorderRadius.circular(Rd.panel), boxShadow: Fx.shadowFloat),
-              child: PadFace(ctl: ctl, cat: h.cat, interactive: false, presets: h.cat == PadCat.color, radius: Rd.cardLg),
+              radius: MatRadii.panel,
+              padding: const EdgeInsets.all(MatRadii.panelGap),
+              child: PadFace(ctl: ctl, cat: h.cat, interactive: false, presets: h.cat == PadCat.color),
             ),
           ),
         );
