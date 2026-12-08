@@ -90,6 +90,8 @@ updated: 2026-12-07
 - `ActionChip32` 现在是 36 高的陶瓷小块 + 文字级强调字（旧 32 高、`accentSoft` 底）；`color:` 参数保留为平涂覆盖。命中仍 48，所以版式不动。
 - 未验证：落指即压在 `ListView` 里与滚动手势的竞争只在假时钟下测过（见 motion.md）；`Listener` + `Semantics` 的组合在读屏下是否仍触发激活（`excludeSemantics` 的父节点提供 `onTap`，下层 `GestureDetector` 也提供，已有快门的先例，未在 TalkBack 上点过）。
 
+- **顶栏（步骤 B，2026-12-08 已接入）**：返回、裁切 + 自动、撤销 / 重做 / 存 / 更多三个陶瓷胶囊（`GlassCapsule` → `CeramicSurface`，半径 24，格仍是 48 dp 命中的 `DIconButton`），按下反馈由格里的 `Pressable` 给（凹槽圆盘），没有再给每个格套一层陶瓷（胶囊本身就是陶瓷，嵌套会重复）。竖排与更多菜单锚定的修正（351 dp 外屏、`6791868` / `80d023a`）原样保留。页眉的复位 / 分项（`HeaderButton`）是陶瓷小块，打开的层是 tertiary 琉璃。
+
 ## 示例与反例
 
 | 情况 | 做法 | 避免 |

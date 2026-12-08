@@ -78,6 +78,8 @@ updated: 2026-12-07
 - **件已写**：`CeramicSheet`（半径 34 / 22，`margin`、`padding`，陶瓷釉面 + 外影）与 `CeramicMenuItem`（高 44、圆角 16，按下沉入凹槽：1 dp、97 %、凹槽色底，破坏性项 danger 字）在 `widgets/material/ceramic_sheet.dart`；页面改版时直接用。
 - **未改**：`FloatBar`（旧玻璃胶囊）与 `GlassCapsule` 仍在，颜色已是不透明的陶瓷中段（`DC.glass`），残留的模糊无效果；面板 `editor/pad_panel.dart` 的几何不动（步骤 B）。未验证：超椭圆裁剪在面板滚动时的开销、暗色上沿亮边、对话框预测性返回。
 
+- **步骤 B（编辑页，2026-12-08）**：悬浮面板 `DockedPanelHost` 是 `CeramicSurface`（`MatRadii.panel` 34）里套 `SmoothClip`，不再是 `Container` + 玻璃描边；屏边内缩 8（`editor_page.dart` 的 `marginL / marginR` 由 16 改 8，面板、坞、顶栏同用，系统手势区仍优先）。理由：负责人决定 8（改动 8）；面板里的内容宽度随之多 16 dp，盘面更大。按住坞项弹出的盘面（`HoldPopupLayer`）同样是陶瓷 34 + 内边距 12，盘面圆角 22，与面板同心。更多菜单：`CeramicSheet`（22，内边距 6，宽 224，随字号放宽）里一排 `CeramicMenuItem`，三组之间一条 `c.sep` 细线；`CeramicMenuItem` 新增 `sub`（小字范围说明）。还原为自动结果无确认；删除这张直接调 `trashPhotos`（进最近删除并带撤销）。`GlassCapsule` 保留名字，内部改为 `CeramicSurface`，相机页与首页的悬浮条因此一起变陶瓷（只换材质，布局不动）。`CeramicLook` 的柔光（glint）高度封顶 24 dp：大面板上按 36 % 高度画成了一大块白斑。未验证：面板裁剪与多层内阴影在拖动时的帧时间。
+
 ## 示例与反例
 
 | 情况 | 做法 | 避免 |

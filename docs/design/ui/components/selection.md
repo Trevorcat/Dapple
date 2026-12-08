@@ -94,6 +94,8 @@ SEL-02：下列状态可以同时存在，不以一个 `active` 代表。
 - `FilterChip32`：未选 = 凹槽，选中 = tertiary 琉璃，**选中仍带一个勾**（“选中不只靠颜色”）。`ActionChip32` 见 [actions.md](actions.md)。
 - 未做（页面改版时做）：坞 `DockItem`（`screens/editor/pad_dock.dart`）还是旧画法，色已随 `DC` 换；坞里“已改动”的点要换成 `ChangedDot`（6 dp 红琉璃、无白圈，件已写）。飞白遮罩、内阴影的开销、暗色亮边的画法都未在设备上看。
 
+- **坞（步骤 B，2026-12-08 已接入）**：`pad_dock.dart` 的 `DockRow`：陶瓷胶囊（`PadDock`，半径 30、内边距 4）里一个凹槽（`CeramicWell`，26）、一个 `BrushIndicator`（23，离边 3）和五个 `DockItem`；折叠版式的类别行（`FoldCatGrid`）用同一个 `DockRow`（没有外层胶囊），所以“同一个 DockItem”不变。与文档的差别：文档写胶囊圆角 26、项圆角 21，按负责人的任务说明改成整圆胶囊套凹槽（半径 30 / 26 / 23 同心，高仍是 60）。当前项字与图标用 `ceramic.raisedText`、字重 600（项目的字重规则不许 > 600，文档写“加粗”按 600）；已改动 = `ChangedDot`（6 dp 红琉璃，无白圈）；局部的区域数是同色小数字。按住弹出盘面时凸起块跟着被按的那项走。没有选中项（面板全关）时凸起块淡出。`PadSwitch`（局部的光线 / 颜色 / 质地）与 `AddRemoveSwitch` 是凹槽 + `BrushIndicator`；区域芯片：当前 = `CeramicRaised`，其它 = `CeramicWell`，当前且开启在左上角多一枚 8 dp tertiary 琉璃点；`PanelChip` 与磁贴 `DTile`：未选陶瓷 / 凹槽，开 = tertiary 琉璃，当前 = 凸起白瓷。区域芯片的长按“看范围”仍是自己的手势，没套 `Pressable`，所以没有按压下沉。
+
 ## 示例与反例
 
 | 情况 | 做法 | 避免 |
