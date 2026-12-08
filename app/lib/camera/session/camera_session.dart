@@ -17,6 +17,7 @@ import '../core/camera_driver.dart';
 import '../core/camera_registry.dart';
 import '../vendors/vendors.dart';
 import '../core/secret_store.dart';
+import '../core/trace.dart';
 import 'paired_cameras.dart';
 import '../viewfinder/viewfinder_controller.dart';
 
@@ -113,6 +114,14 @@ class CameraSession extends ChangeNotifier {
   late final StreamSubscription<void> _addressSub, _lostSub, _leaseSub;
   Future<void>? _loading;
   bool _directViewfinder = false, _disposed = false;
+
+  /// Whether the stored profile was read successfully. Until then (or after a
+  /// failed read) nothing is written: the in-memory defaults would replace the
+  /// profile that could not be read.
+  bool _loadedOk = false;
+
+  @visibleForTesting
+  bool get profileLoaded => _loadedOk;
 
   /// The collaborators, for tests only; screens never see them.
   @visibleForTesting
@@ -217,7 +226,7 @@ class CameraSession extends ChangeNotifier {
   // --------------------------------------------------------------- profile
   Future<void> initialize({bool reconnect = true}) async {
     await (_loading ??= _load());
-    if (reconnect) await resume();
+    if (reconnect && _loadedOk) await resume();
   }
 
   Future<void> resume() => _receive.resume(viewing: _link.active);
@@ -243,15 +252,26 @@ class CameraSession extends ChangeNotifier {
           ..pausedForViewfinder = p.receiverPausedForViewfinder;
         _directViewfinder = p.directViewfinder;
       }
+      _loadedOk = true;
       _changed();
-    } catch (_) {
+    } catch (e, st) {
+      traceSwallowed('CameraSession._load', e, st);
+      _loadedOk = false;
+      _loading = null; // the next initialize reads again
       _core.error = '上次相机连接未能恢复，请打开相机后重试';
       _changed();
     }
   }
 
-  Future<void> _save() => _core.profiles.save(
-    CameraProfile(
+  Future<void> _save() async {
+    if (!_loadedOk) {
+      traceSwallowed('CameraSession._save', 'profile not loaded; not writing', StackTrace.current);
+      return;
+    }
+    await _core.profiles.save(_profile());
+  }
+
+  CameraProfile _profile() => CameraProfile(
       device: _core.device,
       slot: _setup.slot,
       ssid: _setup.ssid,
@@ -266,8 +286,7 @@ class CameraSession extends ChangeNotifier {
       apProfile: _setup.apProfile,
       ftpProfile: _setup.ftpProfile,
       directViewfinder: _directViewfinder,
-    ),
-  );
+    );
 
   Future<void> rememberRoute(CameraRoute route) async {
     final scope = _core.scope;
