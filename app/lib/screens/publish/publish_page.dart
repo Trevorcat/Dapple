@@ -10,6 +10,9 @@ import '../../theme/tokens.dart';
 import '../../widgets/controls.dart';
 import '../../widgets/export_size.dart';
 import '../../widgets/icons.dart';
+import '../../widgets/material/ceramic.dart';
+import '../../widgets/material/ceramic_dialogs.dart';
+import '../../widgets/material/paper.dart';
 import '../../widgets/photo_art.dart';
 import '../../widgets/tile_grid.dart';
 import 'publish_done_page.dart';
@@ -64,6 +67,16 @@ class _PublishPageState extends State<PublishPage> {
   // "色彩空间": sRGB (default) or 广色域 P3; offered only when at least one photo has colour outside sRGB worth keeping (AppState.wideGamutOf).
   bool _p3 = false;
   bool _p3Available = false;
+
+  // What already came out of the export, so a retry only redoes what failed (publish.md, C14): photo id -> path ('' = saved to the
+  // gallery). Valid only for the options in [_exportKey] and the hand-off kind in [_exportFallback]; any change of option clears it.
+  final Map<String, String> _exported = {};
+  // Photo id -> why it did not come out. Shown in the page (the failure card and a marked thumbnail), not only in a toast.
+  final Map<String, String> _failed = {};
+  String _exportKey = '';
+  bool _exportFallback = false;
+
+  String get _optionsKey => '${_preset.id}|$_ratio|$_size|$_strip|${_hdr && _hdrAvailable}|${_p3 && _p3Available}';
 
   @override
   void initState() {
@@ -138,6 +151,8 @@ class _PublishPageState extends State<PublishPage> {
     }
     _probeHdrSoon();
     setState(() {
+      _failed.remove(id);
+      _exported.remove(id);
       _ids = List.of(_ids)..remove(id);
       if (_split && _batch >= _batches) _batch = _batches - 1;
       if (_split && _ids.length <= _limit) _split = false;
@@ -174,59 +189,80 @@ class _PublishPageState extends State<PublishPage> {
   }
 
   Future<void> _chooseHandoffSheet() async {
-    final c = context.c;
-    final choice = await showModalBottomSheet<String>(
+    final choice = await showCeramicSheet<String>(
       context: context,
-      backgroundColor: c.surface,
-      showDragHandle: true,
-      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(Rd.sheet))),
-      constraints: const BoxConstraints(maxWidth: 480),
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+      builder: (ctx) {
+        final c = ctx.c;
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 8),
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
             Padding(
-              padding: const EdgeInsets.only(bottom: 8),
-              child: Text('分享 ${_cur.length} 张', style: T.body17(c.text, w: FontWeight.w500)),
+              padding: const EdgeInsets.fromLTRB(Sp.l, 8, Sp.l, 4),
+              child: Semantics(header: true, child: Text('分享 ${_cur.length} 张', style: T.title(c.text))),
             ),
-            _HandoffRow(key: const ValueKey('handoff-system'), label: '系统分享…', onTap: () => Navigator.pop(ctx, 'system')),
+            CeramicSheetRow(
+              key: const ValueKey('handoff-system'),
+              title: app.usesDesktopFiles ? '导出到文件夹…' : '系统分享…',
+              sub: app.usesDesktopFiles ? '导出 JPEG 并交给系统，Dapple 不会替你发布' : '导出后打开系统分享面板，由你选择发到哪里；Dapple 不会替你发布',
+              onTap: () => Navigator.pop(ctx, 'system'),
+            ),
             if (_preset.app != null && !app.usesDesktopFiles)
-              _HandoffRow(
-                  key: const ValueKey('handoff-gallery'),
-                  label: '存入相册，再打开${_preset.app}',
-                  onTap: () => Navigator.pop(ctx, 'gallery')),
+              CeramicSheetRow(
+                key: const ValueKey('handoff-gallery'),
+                title: '存入相册，再打开${_preset.app}',
+                sub: '照片先存入相册「Dapple」，之后在${_preset.app}里自己选；这是存到本机，不是发布',
+                onTap: () => Navigator.pop(ctx, 'gallery'),
+              ),
           ]),
-        ),
-      ),
+        );
+      },
     );
     if (choice != null && mounted) await _run(choice == 'gallery');
   }
 
+  /// Exports what has not come out yet. Photos that fail are named in the page (a card and a mark on the thumbnail) and the rest
+  /// keep their result, so a retry redoes only the failed ones and "skip" hands over the others (publish.md, C14).
   Future<void> _run(bool fallback) async {
     final photos = _photos;
+    if (_exportKey != _optionsKey || _exportFallback != fallback) {
+      _exported.clear();
+      _exportKey = _optionsKey;
+      _exportFallback = fallback;
+    }
+    setState(_failed.clear);
+    final todo = [for (final p in photos) if (!_exported.containsKey(p.id)) p];
     final progress = ValueNotifier<double>(0);
     var cancelled = false;
     showDialog<void>(
       context: context,
       barrierDismissible: false,
-      builder: (_) => _ExportDialog(progress: progress, onCancel: () => cancelled = true),
+      builder: (_) => _ExportDialog(progress: progress, total: todo.length, onCancel: () => cancelled = true),
     );
-    List<String>? paths;
-    try {
-      paths = await _export(photos, fallback, progress, () => cancelled);
-    } catch (_) {
-      paths = null;
-      // what happened plus the step that can help (audit F20)
-      if (mounted) app.showToast('没导出成功', actionLabel: '重试', onAction: () => _run(fallback));
-    }
+    await _export(todo, fallback, progress, () => cancelled);
     if (!mounted) return;
     Navigator.of(context).pop(); // dialog
-    if (paths == null || cancelled) return;
+    if (cancelled) return;
+    if (_failed.isNotEmpty) {
+      setState(() {}); // the failure card and the marked thumbnails
+      return;
+    }
+    await _handOff(photos, fallback);
+  }
+
+  /// "跳过没成功的，继续发其余的": hands over what came out, and says on the done page how many were left out.
+  Future<void> _skipFailed() async {
+    final ok = [for (final p in _photos) if (_exported.containsKey(p.id)) p];
+    final skipped = _photos.length - ok.length;
+    if (ok.isEmpty) return;
+    await _handOff(ok, _exportFallback, skipped: skipped);
+  }
+
+  Future<void> _handOff(List<Photo> photos, bool fallback, {int skipped = 0}) async {
     var handed = true;
-    if (!fallback) handed = await ShareService.instance.shareFiles(paths);
+    if (!fallback) handed = await ShareService.instance.shareFiles([for (final p in photos) _exported[p.id]!]);
     if (!mounted || !handed) return;
     // one photo and no platform picked: nothing to walk through, back to where the user came from with the short toast
-    if (photos.length == 1 && !_presetChosen && !_split) {
+    if (photos.length == 1 && !_presetChosen && !_split && skipped == 0) {
       app.showToast(fallback ? '已存入相册「Dapple」' : '已交给系统分享');
       Navigator.of(context).pop(true);
       return;
@@ -237,6 +273,7 @@ class _PublishPageState extends State<PublishPage> {
         app: app,
         preset: _preset,
         count: photos.length,
+        skipped: skipped,
         ratio: _ratio,
         size: _size,
         fallback: fallback,
@@ -248,28 +285,42 @@ class _PublishPageState extends State<PublishPage> {
       case DoneResult.finish:
         Navigator.of(context).pop(true);
       case DoneResult.next:
-        setState(() => _batch++);
+        setState(() {
+          _batch++;
+          _failed.clear();
+        });
       case DoneResult.again:
       case null:
         break;
     }
   }
 
-  Future<List<String>?> _export(List<Photo> photos, bool fallback, ValueNotifier<double> progress, bool Function() cancelled) async {
-    final out = <String>[];
-    for (var i = 0; i < photos.length; i++) {
-      if (cancelled()) return null;
-      final ph = photos[i];
-      if (fallback) {
-        await app.saveToGallery([ph],
-            longEdge: _size, cropOverride: _ratio, hdr: _hdr && _hdrAvailable, stripLocation: _strip, wideGamut: _p3 && _p3Available);
-      } else {
-        out.add(await app.exportJpeg(ph,
-            longEdge: _size, cropOverride: _ratio, hdr: _hdr && _hdrAvailable, stripLocation: _strip, wideGamut: _p3 && _p3Available));
+  /// Exports [todo] one by one into [_exported]; a photo that throws is recorded in [_failed] and the loop goes on.
+  Future<void> _export(List<Photo> todo, bool fallback, ValueNotifier<double> progress, bool Function() cancelled) async {
+    for (var i = 0; i < todo.length; i++) {
+      if (cancelled()) return;
+      final ph = todo[i];
+      try {
+        if (fallback) {
+          await app.saveToGallery([ph],
+              longEdge: _size, cropOverride: _ratio, hdr: _hdr && _hdrAvailable, stripLocation: _strip, wideGamut: _p3 && _p3Available);
+          _exported[ph.id] = '';
+        } else {
+          _exported[ph.id] = await app.exportJpeg(ph,
+              longEdge: _size, cropOverride: _ratio, hdr: _hdr && _hdrAvailable, stripLocation: _strip, wideGamut: _p3 && _p3Available);
+        }
+      } catch (e) {
+        _failed[ph.id] = _reason(e);
       }
-      progress.value = (i + 1) / photos.length;
+      progress.value = (i + 1) / todo.length;
     }
-    return out;
+  }
+
+  static String _reason(Object e) {
+    var t = e.toString().replaceFirst(RegExp(r'^(Exception|StateError|Error): '), '').trim();
+    if (t.isEmpty) return '没有给出原因';
+    if (t.length > 60) t = '${t.substring(0, 60)}…';
+    return t;
   }
 
   // ------------------------------------------------------------ build
@@ -305,36 +356,32 @@ class _PublishPageState extends State<PublishPage> {
     // the system gesture / navigation zone counts as well as the reported inset: the button stays clear of where the system takes touches
     final footer = math.max(math.max(mq.padding.bottom, mq.systemGestureInsets.bottom), 16.0);
     final top = wide ? 48.0 : mq.padding.top;
-    final header = Column(mainAxisSize: MainAxisSize.min, children: [
-      // Material sheet header: drag handle, close icon, left-aligned title.
-      Padding(
-        padding: const EdgeInsets.only(top: 8),
-        child: Center(child: Container(width: 32, height: 4, decoration: BoxDecoration(color: c.track, borderRadius: BorderRadius.circular(2)))),
-      ),
-      SizedBox(
-        height: 56,
-        child: Row(children: [
-          const SizedBox(width: 4),
-          DIconButton(DI.close, key: const ValueKey('publish-close'), label: '关闭', onPressed: () => Navigator.of(context).pop(false)),
-          const SizedBox(width: 4),
-          Expanded(child: Text(_title, key: const ValueKey('publish-title'), maxLines: 1, overflow: TextOverflow.ellipsis, style: T.body17(c.text, w: FontWeight.w500))),
-          const SizedBox(width: 16),
-        ]),
-      ),
-    ]);
+    final header = SizedBox(
+      height: 64,
+      child: Row(children: [
+        const SizedBox(width: 8),
+        DIconButton(DI.close, key: const ValueKey('publish-close'), label: '关闭', ceramic: true, onPressed: () => Navigator.of(context).pop(false)),
+        const SizedBox(width: Sp.m),
+        Expanded(child: Semantics(header: true, child: Text(_title, key: const ValueKey('publish-title'), maxLines: 1, overflow: TextOverflow.ellipsis, style: T.title(c.text)))),
+        const SizedBox(width: 16),
+      ]),
+    );
     final where = <Widget>[
       _strip_(),
       const SizedBox(height: Sp.xl),
-      Text('发到哪里', style: T.small(c.accent, w: FontWeight.w500)),
+      Semantics(header: true, child: Text('发到哪里', style: T.small(c.text2, w: FontWeight.w600))),
       const SizedBox(height: 8),
       _presetGrid(),
     ];
     final how = <Widget>[
+      if (_failed.isNotEmpty) ...[_failureCard(), const SizedBox(height: 12)],
+      // warnings first: they are what changes the decision (over the limit, a preview-only photo), so they must not sit below the fold
+      for (final w in _warnings()) ...[_WarnCard(w), const SizedBox(height: 12)],
       _infoCard(),
-      for (final w in _warnings()) ...[const SizedBox(height: 12), _WarnCard(w)],
+      const SizedBox(height: 12),
+      _summaryPaper(),
     ];
-    Widget button({bool line = true}) => Container(
-          decoration: BoxDecoration(border: line ? Border(top: BorderSide(color: c.sep)) : null),
+    Widget button() => Padding(
           padding: EdgeInsets.fromLTRB(16, 8, 16, twoCol ? 16 : footer),
           child: PrimaryButton('分享…', onPressed: _overLimit ? null : _chooseHandoff, key: const ValueKey('publish-share')),
         );
@@ -345,7 +392,7 @@ class _PublishPageState extends State<PublishPage> {
         Expanded(
           child: Column(children: [
             Expanded(child: ListView(padding: const EdgeInsets.fromLTRB(8, 4, 16, 8), children: how)),
-            button(line: false),
+            button(),
           ]),
         ),
       ]);
@@ -355,9 +402,10 @@ class _PublishPageState extends State<PublishPage> {
         button(),
       ]);
     }
+    final shape = RoundedSuperellipseBorder(borderRadius: BorderRadius.vertical(top: const Radius.circular(MatRadii.panel), bottom: Radius.circular(wide ? MatRadii.panel : 0)));
     Widget sheet = Material(
       color: c.bg,
-      borderRadius: BorderRadius.vertical(top: const Radius.circular(Rd.sheet), bottom: Radius.circular(wide ? Rd.sheet : 0)),
+      shape: shape,
       clipBehavior: Clip.antiAlias,
       child: Stack(children: [
         Column(children: [header, Expanded(child: body)]),
@@ -378,31 +426,35 @@ class _PublishPageState extends State<PublishPage> {
     return Semantics(scopesRoute: true, explicitChildNodes: true, label: '发布', child: sheet);
   }
 
+  /// A small ceramic disc over a photo: no glaze, no outline (MAT-03); the number and the move / remove buttons of the strip.
+  Widget _disc(Widget child, {double d = 26}) => SizedBox(width: d, height: d, child: CeramicSurface(radius: d / 2, smooth: false, child: Center(child: child)));
+
   Widget _strip_() {
     final ps = _photos;
+    final c = context.c;
     return SizedBox(
       height: _stripH,
       child: ListView.separated(
         scrollDirection: Axis.horizontal,
+        clipBehavior: Clip.none,
         itemCount: ps.length,
         separatorBuilder: (_, _) => const SizedBox(width: 12),
         itemBuilder: (_, i) {
           final ph = ps[i];
           final w = math.max(56.0, _stripH * _ratioOf(_ratio, ph));
+          final failed = _failed.containsKey(ph.id);
           return SizedBox(
             width: w,
             height: _stripH,
-            child: Stack(children: [
-              Positioned.fill(child: ClipRRect(borderRadius: BorderRadius.circular(Rd.thumb), child: PhotoArt(ph, cacheWidth: 400))),
-              Positioned(
-                  left: 6,
-                  top: 6,
-                  child: Container(
-                      width: 22,
-                      height: 22,
-                      alignment: Alignment.center,
-                      decoration: const BoxDecoration(color: Fx.overlay55, shape: BoxShape.circle),
-                      child: Text('${i + 1}', style: T.cap(Fx.onPhoto, w: FontWeight.w500)))),
+            child: Stack(clipBehavior: Clip.none, children: [
+              Positioned.fill(
+                  child: DecoratedBox(
+                position: DecorationPosition.foreground,
+                decoration: failed ? BoxDecoration(border: Border.all(color: c.danger, width: 2), borderRadius: BorderRadius.circular(Rd.thumb)) : const BoxDecoration(),
+                child: ClipRRect(borderRadius: BorderRadius.circular(Rd.thumb), child: PhotoArt(ph, cacheWidth: 400)),
+              )),
+              Positioned(left: 6, top: 6, child: _disc(Text('${i + 1}', style: T.cap(c.text, w: FontWeight.w600)), d: 24)),
+              if (failed) Positioned(left: 6, right: 6, top: 34, child: Center(child: _disc(DIcon(DI.warn, size: 16, color: c.danger), d: 24))),
               Positioned(
                   right: -4,
                   top: -4,
@@ -435,7 +487,7 @@ class _PublishPageState extends State<PublishPage> {
       container: true,
       child: LayoutBuilder(builder: (context, cons) {
         final w = TileGrid.tileWidth(cons.maxWidth, 3, max: double.infinity);
-        // the shared tile (audit U7): text tiles, the chosen preset = soft fill + accent border
+        // the shared tile (audit U7): text tiles; the chosen preset is the raised block
         return TileGrid(alignment: WrapAlignment.start, children: [
           for (final p in presets)
             DTile(
@@ -464,38 +516,73 @@ class _PublishPageState extends State<PublishPage> {
   }
 
   Future<String?> _showRatioSheet() {
-    final c = context.c;
-    return showModalBottomSheet<String>(
+    return showCeramicSheet<String>(
       context: context,
-      backgroundColor: c.surface,
-      showDragHandle: true,
-      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(Rd.sheet))),
-      constraints: const BoxConstraints(maxWidth: 480),
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(Sp.l, 0, Sp.l, Sp.s),
-          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-            for (final r in _preset.ratios)
-              Semantics(
-                button: true,
-                checked: r == _ratio,
-                label: ratioName(r),
-                excludeSemantics: true,
-                child: InkWell(
-                  key: ValueKey('ratio-$r'),
-                  onTap: () => Navigator.pop(ctx, r),
-                  child: Container(
-                    constraints: const BoxConstraints(minHeight: 56),
-                    child: Row(children: [
-                      Expanded(child: Text(ratioName(r), style: T.body17(c.text))),
-                      if (r == _ratio) DIcon(DI.check, size: 22, color: c.accent),
-                    ]),
-                  ),
-                ),
-              ),
+      builder: (ctx) => Padding(
+        padding: const EdgeInsets.only(bottom: 8),
+        child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          for (final r in _preset.ratios)
+            CeramicSheetRow(key: ValueKey('ratio-$r'), title: ratioName(r), selected: r == _ratio, onTap: () => Navigator.pop(ctx, r)),
+        ]),
+      ),
+    );
+  }
+
+  /// What will be exported, said once, on paper (information, no controls): count, ratio, size, format, location, and who publishes.
+  Widget _summaryPaper() {
+    final c = context.c;
+    final n = _photos.length;
+    final dims = _sizeDims();
+    final lines = <String>[
+      '$n 张 JPEG · ${ratioName(_ratio)} · ${exportSizeName(_size)}${dims == null ? '' : '（$dims）'}',
+      _strip ? '位置信息：导出的文件里去掉；原片不改' : '位置信息：保留原片里有的',
+      '导出的是本机文件。要不要发出去、发到哪里，在下一步由系统分享面板${_preset.app != null ? '或${_preset.app}' : ''}决定；Dapple 看不到你是否发出',
+    ];
+    return PaperSurface(
+      key: const ValueKey('publish-summary'),
+      padding: const EdgeInsets.fromLTRB(Sp.l, 12, Sp.l, 12),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text('将要导出', style: T.small(c.paperText, w: FontWeight.w600)),
+        const SizedBox(height: 4),
+        for (final l in lines) Padding(padding: const EdgeInsets.only(top: 2), child: Text(l, style: T.smallL(c.paperText))),
+      ]),
+    );
+  }
+
+  /// Which photos did not come out and why; the two ways on stay here, where the failure happened (publish.md, C14).
+  Widget _failureCard() {
+    final c = context.c;
+    final ps = _photos;
+    final rows = <Widget>[];
+    for (var i = 0; i < ps.length; i++) {
+      final why = _failed[ps[i].id];
+      if (why == null) continue;
+      rows.add(Padding(padding: const EdgeInsets.only(top: 2), child: Text('第 ${i + 1} 张没导出成功：$why', style: T.smallL(c.paperText))));
+    }
+    final ok = ps.length - _failed.length;
+    return Semantics(
+      liveRegion: true,
+      container: true,
+      child: Column(key: const ValueKey('publish-failed'), crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        PaperSurface(
+          padding: const EdgeInsets.fromLTRB(Sp.l, 12, Sp.l, 12),
+          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Padding(padding: const EdgeInsets.only(top: 2), child: DIcon(DI.warn, size: 20, color: c.danger)),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text('${_failed.length} 张没导出成功，其余 $ok 张已导出', style: T.small(c.paperText, w: FontWeight.w600)),
+                ...rows,
+              ]),
+            ),
           ]),
         ),
-      ),
+        const SizedBox(height: 8),
+        Wrap(spacing: 8, children: [
+          ActionChip32('重试这 ${_failed.length} 张', key: const ValueKey('failed-retry'), onPressed: () => _run(_exportFallback)),
+          if (ok > 0) ActionChip32('跳过，只发其余 $ok 张', key: const ValueKey('failed-skip'), onPressed: _skipFailed),
+        ]),
+      ]),
     );
   }
 
@@ -511,7 +598,7 @@ class _PublishPageState extends State<PublishPage> {
         onTap: onTap,
         child: Container(
           constraints: const BoxConstraints(minHeight: 56),
-          padding: const EdgeInsets.symmetric(horizontal: Sp.l, vertical: Sp.s),
+          padding: const EdgeInsets.symmetric(vertical: Sp.s),
           decoration: BoxDecoration(border: first ? null : Border(top: BorderSide(color: c.sep))),
           child: child,
         ),
@@ -544,9 +631,9 @@ class _PublishPageState extends State<PublishPage> {
         onTap: () => set(!value));
 
     final ratios = _preset.ratios;
-    return Container(
-      decoration: BoxDecoration(color: c.surface, borderRadius: BorderRadius.circular(Rd.card)),
-      clipBehavior: Clip.antiAlias,
+    return CeramicSurface(
+      radius: MatRadii.card,
+      padding: const EdgeInsets.symmetric(horizontal: Sp.l, vertical: 6),
       child: Column(children: [
         if (ratios.length == 1)
           shell(
@@ -609,33 +696,24 @@ class _Warn {
   final VoidCallback? onAction;
 }
 
+/// A warning is information, so it is on paper; the one action (拆成 k 篇) is a ceramic chip under it, not a control on the paper.
 class _WarnCard extends StatelessWidget {
   const _WarnCard(this.w);
   final _Warn w;
   @override
   Widget build(BuildContext context) {
     final c = context.c;
-    return Container(
-      padding: const EdgeInsets.fromLTRB(16, 12, 8, 12),
-      decoration: BoxDecoration(color: c.warnBg, borderRadius: BorderRadius.circular(Rd.card)),
-      child: Row(children: [
-        DIcon(DI.warn, size: 20, color: c.warn),
-        const SizedBox(width: 12),
-        Expanded(child: Text(w.text, style: T.smallL(c.warn))),
-        if (w.actionLabel != null)
-          GestureDetector(
-            key: const ValueKey('warn-split'),
-            behavior: HitTestBehavior.opaque,
-            onTap: w.onAction,
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(minHeight: kHit, minWidth: kHit),
-              child: Center(
-                  widthFactor: 1,
-                  child: Padding(padding: const EdgeInsets.symmetric(horizontal: 8), child: Text(w.actionLabel!, style: T.small(c.warn, w: FontWeight.w500)))),
-            ),
-          ),
-      ]),
-    );
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      PaperSurface(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+        child: Row(children: [
+          DIcon(DI.warn, size: 20, color: c.warn),
+          const SizedBox(width: 12),
+          Expanded(child: Text(w.text, style: T.smallL(c.paperText))),
+        ]),
+      ),
+      if (w.actionLabel != null) Align(alignment: Alignment.centerRight, child: ActionChip32(w.actionLabel!, key: const ValueKey('warn-split'), onPressed: w.onAction)),
+    ]);
   }
 }
 
@@ -646,6 +724,7 @@ class _MiniBtn extends StatelessWidget {
   final VoidCallback onTap;
   @override
   Widget build(BuildContext context) {
+    final c = context.c;
     return Semantics(
       button: true,
       label: label,
@@ -657,13 +736,7 @@ class _MiniBtn extends StatelessWidget {
           width: 44,
           height: 44,
           child: Center(
-            child: Container(
-              width: 26,
-              height: 26,
-              decoration: const BoxDecoration(color: Fx.overlay55, shape: BoxShape.circle),
-              alignment: Alignment.center,
-              child: DIcon(icon, size: 14, color: Fx.onPhoto, stroke: 2.4),
-            ),
+            child: SizedBox(width: 28, height: 28, child: CeramicSurface(radius: 14, smooth: false, child: Center(child: DIcon(icon, size: 14, color: c.text, stroke: 2.4)))),
           ),
         ),
       ),
@@ -671,51 +744,41 @@ class _MiniBtn extends StatelessWidget {
   }
 }
 
-class _HandoffRow extends StatelessWidget {
-  const _HandoffRow({super.key, required this.label, required this.onTap});
-  final String label;
-  final VoidCallback onTap;
-  @override
-  Widget build(BuildContext context) {
-    final c = context.c;
-    return InkWell(
-      onTap: onTap,
-      child: Container(
-        height: 56,
-        alignment: Alignment.centerLeft,
-        child: Row(children: [
-          Expanded(child: Text(label, style: T.body17(c.text))),
-          DIcon(DI.forward, size: 18, color: c.text2),
-        ]),
-      ),
-    );
-  }
-}
-
 class _ExportDialog extends StatelessWidget {
-  const _ExportDialog({required this.progress, required this.onCancel});
+  const _ExportDialog({required this.progress, required this.total, required this.onCancel});
   final ValueNotifier<double> progress;
+  final int total;
   final VoidCallback onCancel;
   @override
   Widget build(BuildContext context) {
     final c = context.c;
-    return Dialog(
-      backgroundColor: c.surface,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(Rd.dialog)),
-      child: Semantics(
-        namesRoute: true,
-        label: '正在导出',
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: ValueListenableBuilder<double>(
-              valueListenable: progress,
-              builder: (_, v, _) => Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-                    Text('正在导出', style: T.h2(c.text)),
-                    const SizedBox(height: 16),
-                    DProgress(v, height: 6),
-                    const SizedBox(height: 8),
-                    Align(alignment: Alignment.centerRight, child: TextAction('取消', onPressed: onCancel)),
-                  ])),
+    return PopScope(
+      canPop: false,
+      child: Dialog(
+        backgroundColor: Colors.transparent,
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 420),
+          child: CeramicSurface(
+            radius: MatRadii.dialog,
+            padding: const EdgeInsets.fromLTRB(Sp.xl, Sp.xl, Sp.xl, Sp.s),
+            child: Semantics(
+              namesRoute: true,
+              label: '正在导出',
+              child: ValueListenableBuilder<double>(
+                  valueListenable: progress,
+                  builder: (_, v, _) => Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+                        Text('正在导出', style: T.title(c.text)),
+                        const SizedBox(height: 16),
+                        DProgress(v, height: 6),
+                        const SizedBox(height: 8),
+                        Semantics(liveRegion: true, child: Text('已导出 ${(v * total).round()} / $total 张', style: T.small(c.text2, tabular: true))),
+                        const SizedBox(height: 4),
+                        Align(alignment: Alignment.centerRight, child: TextAction('取消', onPressed: onCancel)),
+                      ])),
+            ),
+          ),
         ),
       ),
     );

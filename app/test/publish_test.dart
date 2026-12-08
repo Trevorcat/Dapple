@@ -416,4 +416,76 @@ void main() {
       expect(p.ratios, contains(p.defRatio), reason: p.id);
     }
   });
+
+  group('partial failure (publish.md, C14)', () {
+    testWidgets('a failed photo is named in the page; retry redoes only it; the others are kept', (tester) async {
+      final app = _FlakyApp({1});
+      final ids = idsOf(app, 3);
+      await open(tester, app, ids);
+      await tester.tap(find.byKey(const ValueKey('publish-share')));
+      await step(tester);
+      await tester.tap(find.byKey(const ValueKey('handoff-system')));
+      await step(tester);
+      // nothing was handed over; the card is in the page and names the photo and the reason
+      expect(fake.shared, isNull);
+      expect(find.byKey(const ValueKey('publish-failed')), findsOneWidget);
+      expect(find.textContaining('第 2 张没导出成功：disk full'), findsOneWidget);
+      expect(find.text('1 张没导出成功，其余 2 张已导出'), findsOneWidget);
+      expect(app.exported, [ids[0], ids[1], ids[2]]);
+      // retry exports only the failed one, then the whole set goes to the share sheet in the original order
+      await tester.tap(find.byKey(const ValueKey('failed-retry')));
+      await step(tester);
+      expect(app.exported, [ids[0], ids[1], ids[2], ids[1]]);
+      expect(fake.shared, ['/demo/${ids[0]}.jpg', '/demo/${ids[1]}.jpg', '/demo/${ids[2]}.jpg']);
+      expect(find.byKey(const ValueKey('publish-failed')), findsNothing);
+    });
+
+    testWidgets('skip hands over the photos that came out and the done page says how many were left out', (tester) async {
+      final app = _FlakyApp({1}, always: true);
+      final ids = idsOf(app, 3);
+      await open(tester, app, ids);
+      await tester.tap(find.byKey(const ValueKey('publish-share')));
+      await step(tester);
+      await tester.tap(find.byKey(const ValueKey('handoff-system')));
+      await step(tester);
+      expect(find.byKey(const ValueKey('failed-skip')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('failed-skip')));
+      await step(tester);
+      expect(fake.shared, ['/demo/${ids[0]}.jpg', '/demo/${ids[2]}.jpg']);
+      expect(find.byKey(const ValueKey('done-skipped')), findsOneWidget);
+      expect(find.textContaining('有 1 张没导出成功'), findsOneWidget);
+      expect(find.byKey(const ValueKey('done-meaning')), findsOneWidget);
+    });
+
+    testWidgets('changing an option forgets earlier results, so the next run exports everything again', (tester) async {
+      final app = _FlakyApp({1});
+      final ids = idsOf(app, 3);
+      await open(tester, app, ids);
+      await tester.tap(find.byKey(const ValueKey('publish-share')));
+      await step(tester);
+      await tester.tap(find.byKey(const ValueKey('handoff-system')));
+      await step(tester);
+      await tester.tap(find.byKey(const ValueKey('switch-loc')));
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('failed-retry')));
+      await step(tester);
+      expect(app.exported.length, 3 + 3); // all three again, not only the failed one
+    });
+  });
+}
+
+/// Demo app whose export throws for the photos at [failAt] (by position in the first three) on the first try only, or always.
+class _FlakyApp extends AppState {
+  _FlakyApp(this.failAt, {this.always = false}) : super.demo();
+  final Set<int> failAt;
+  final bool always;
+  final exported = <String>[];
+  final _tried = <String>{};
+  @override
+  Future<String> exportJpeg(Photo ph, {int? longEdge, String? cropOverride, bool hdr = false, bool? stripLocation, bool wideGamut = false}) async {
+    exported.add(ph.id);
+    final pos = editable.where((p) => p.status == PhotoStatus.done).take(3).toList().indexWhere((p) => p.id == ph.id);
+    if (failAt.contains(pos) && (always || _tried.add(ph.id))) throw Exception('disk full');
+    return '/demo/${ph.id}.jpg';
+  }
 }
