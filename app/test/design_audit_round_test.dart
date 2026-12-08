@@ -112,6 +112,8 @@ void main() {
       await t.pump(const Duration(milliseconds: 200));
       final row = find.byKey(const ValueKey('reset-hand'));
       await t.scrollUntilVisible(row, 200, scrollable: find.byType(Scrollable).first);
+      await t.drag(find.byType(Scrollable).first, const Offset(0, -500)); // the page is taller than one screen now; scrollUntilVisible stops at the cache extent
+      await t.pump(const Duration(milliseconds: 100));
       expect(find.text('清除已学到的左右手习惯，重新判断'), findsOneWidget);
       await t.tap(row);
       await t.pump(const Duration(milliseconds: 100));

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -14,13 +15,16 @@ import '../../widgets/controls.dart';
 import '../../widgets/float_bar.dart';
 import '../../widgets/export_size.dart';
 import '../../widgets/icons.dart';
+import '../../widgets/material/ceramic.dart';
+import '../../widgets/material/paper.dart';
+import '../../widgets/settings_row.dart';
 import 'codec_diagnostics_page.dart';
 import 'licenses_page.dart';
 import 'page_bar.dart';
 import 'ftp_password_dialog.dart';
 import 'desktop_ftp.dart';
 
-/// 设置 tab (requirements 4.13). Android: no cards, accent section titles. Wide: categories + detail.
+/// 设置 tab (ux/settings.md): one page for every platform, ceramic cards with whole-row taps, section titles outside the cards. Wide: categories + detail.
 class SettingsPage extends StatefulWidget {
   const SettingsPage({super.key, required this.app, required this.wide});
   final AppState app;
@@ -38,6 +42,38 @@ const _cats = ['相机', '相机无线接收', '自动处理', '发布', '编辑
 class _SettingsPageState extends State<SettingsPage> {
   late int _cat = app.usesDesktopFiles ? 1 : 0;
   AppState get app => widget.app;
+
+  /// The default 明暗强度 before the current drag / key press began; one toast with 撤销 per change, not one per step (C9).
+  double? _toneBefore;
+  Timer? _toneTimer;
+
+  @override
+  void dispose() {
+    _toneTimer?.cancel();
+    super.dispose();
+  }
+
+  /// Photos that follow the default (no strength of their own): every one of them changes with the slider, processed or not.
+  int get _followDefault => app.photos.where((p) => p.kind == PhotoKind.photo && p.edit.toneStrength == null).length;
+
+  void _toneChanged(double v) {
+    _toneBefore ??= app.settings.toneStrength;
+    app.updateSettings((x) => x.toneStrength = v);
+    _toneTimer?.cancel();
+    _toneTimer = Timer(const Duration(milliseconds: 900), _toneCommit); // a screen-reader step has no "end" event
+  }
+
+  void _toneCommit() {
+    _toneTimer?.cancel();
+    final before = _toneBefore;
+    _toneBefore = null;
+    if (before == null) return;
+    final now = app.settings.toneStrength;
+    if (before == now) return;
+    final n = _followDefault;
+    app.showToast('默认明暗强度 ${fmtValue(Fmt.pct, before)} → ${fmtValue(Fmt.pct, now)}，影响 $n 张照片',
+        actionLabel: '撤销', onAction: () => app.updateSettings((x) => x.toneStrength = before));
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -59,8 +95,30 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Widget _phone(BuildContext context) => ListView(padding: EdgeInsets.only(bottom: floatBarClearance(context)), children: [
-        for (var i = 0; i < _cats.length; i++) ...[SectionTitle(_cats[i]), ..._section(context, i)],
+        for (var i = 0; i < _cats.length; i++) ...[SectionTitle(_cats[i]), _card(context, _section(context, i))],
       ]);
+
+  /// A ceramic card of rows (lists-settings.md): radius 26, 6 dp inside, a hairline between rows, at most 600 dp wide and centred.
+  Widget _card(BuildContext context, List<Widget> rows) {
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 600),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: Sp.m),
+          child: CeramicSurface(
+            radius: MatRadii.card,
+            padding: const EdgeInsets.all(6),
+            child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              for (var i = 0; i < rows.length; i++) ...[
+                if (i > 0) const SettingsDivider(),
+                rows[i],
+              ],
+            ]),
+          ),
+        ),
+      ),
+    );
+  }
 
   Widget _wide(BuildContext context) {
     final c = context.c;
@@ -79,20 +137,25 @@ class _SettingsPageState extends State<SettingsPage> {
                 key: ValueKey('cat-$i'),
                 behavior: HitTestBehavior.opaque,
                 onTap: () => setState(() => _cat = i),
-                child: Container(
-                  height: 56,
-                  margin: const EdgeInsets.symmetric(horizontal: Sp.m, vertical: 2),
-                  padding: const EdgeInsets.symmetric(horizontal: Sp.l),
-                  alignment: Alignment.centerLeft,
-                  decoration: BoxDecoration(
-                      color: _cat == i ? c.secContainer : null, borderRadius: BorderRadius.circular(28)),
-                  child: Text(_cats[i], style: T.body17(_cat == i ? c.onSecContainer : c.text, w: _cat == i ? FontWeight.w500 : FontWeight.w400)),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: Sp.m, vertical: 2),
+                  child: SizedBox(
+                    height: 52,
+                    child: _cat == i
+                        ? CeramicRaised(
+                            radius: MatRadii.menu,
+                            padding: const EdgeInsets.symmetric(horizontal: Sp.l),
+                            child: Align(alignment: Alignment.centerLeft, child: Text(_cats[i], style: T.body17(c.text, w: FontWeight.w600))))
+                        : Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: Sp.l),
+                            child: Align(alignment: Alignment.centerLeft, child: Text(_cats[i], style: T.body17(c.text2)))),
+                  ),
                 ),
               ),
             ),
         ]),
       ),
-      Expanded(child: ListView(children: [const SizedBox(height: Sp.s), ..._section(context, _cat)])),
+      Expanded(child: ListView(padding: const EdgeInsets.only(bottom: Sp.xl), children: [const SizedBox(height: Sp.s), _card(context, _section(context, _cat))])),
     ]);
   }
 
@@ -111,28 +174,8 @@ class _SettingsPageState extends State<SettingsPage> {
     });
   }
 
-  Widget _row(BuildContext context, String title, {String? sub, Widget? trailing, VoidCallback? onTap, VoidCallback? onLongPress, Widget? leading, String? key}) {
-    final c = context.c;
-    return InkWell(
-      key: key == null ? null : ValueKey(key),
-      onTap: onTap,
-      onLongPress: onLongPress,
-      child: Container(
-        constraints: const BoxConstraints(minHeight: 56),
-        padding: const EdgeInsets.symmetric(horizontal: Sp.l, vertical: Sp.s),
-        child: Row(children: [
-          if (leading != null) Padding(padding: const EdgeInsets.only(right: Sp.m), child: leading),
-          Expanded(
-            child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
-              Text(title, style: T.body17(c.text)),
-              if (sub != null) Text(sub, style: T.smallL(c.text2)),
-            ]),
-          ),
-          ?trailing,
-        ]),
-      ),
-    );
-  }
+  Widget _row(BuildContext context, String title, {String? sub, Widget? trailing, VoidCallback? onTap, VoidCallback? onLongPress, Widget? leading, String? key}) =>
+      SettingsRow(title, key: key == null ? null : ValueKey(key), sub: sub, trailing: trailing, leading: leading, onTap: onTap, onLongPress: onLongPress);
 
   List<Widget> _ftpSection(BuildContext context) {
     if (app.usesDesktopFiles) return [DesktopFtpSettings(app)];
@@ -190,25 +233,25 @@ class _SettingsPageState extends State<SettingsPage> {
               const SizedBox(width: Sp.s),
               ActionChip32('修改', onPressed: () => editFtpPassword(context, app)),
             ]))),
-        Container(
+        Padding(
+          padding: const EdgeInsets.fromLTRB(4, 6, 4, 4),
+          child: PaperSurface(
           key: const ValueKey('ftp-setup'),
-          margin: const EdgeInsets.fromLTRB(Sp.l, Sp.m, Sp.l, 0),
           padding: const EdgeInsets.all(Sp.l),
-          decoration: BoxDecoration(color: c.surface, borderRadius: BorderRadius.circular(Rd.card)),
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(ftpSetupTitle, style: T.body17(c.text, w: FontWeight.w500)),
+            Text(ftpSetupTitle, style: T.body17(c.paperText, w: FontWeight.w500)),
             const SizedBox(height: Sp.s),
-            Text(ftpMenuPath ?? '相机的 FTP 传输功能 › 服务器设置', style: T.smallL(c.text2)),
+            Text(ftpMenuPath ?? '相机的 FTP 传输功能 › 服务器设置', style: T.smallL(c.paperText)),
             const SizedBox(height: 4),
-            Text('主机名 $host　端口 ${s.ftpPort}', style: T.body(c.text, tabular: true)),
-            Text('用户 ${s.ftpUser}　密码 ${s.ftpPass}', style: T.body(c.text, tabular: true)),
-            Text('被动模式 开　安全协议 关', style: T.body(c.text)),
+            Text('主机名 $host　端口 ${s.ftpPort}', style: T.body(c.paperText, tabular: true)),
+            Text('用户 ${s.ftpUser}　密码 ${s.ftpPass}', style: T.body(c.paperText, tabular: true)),
+            Text('被动模式 开　安全协议 关', style: T.body(c.paperText)),
             const SizedBox(height: Sp.s),
-            Text('相机与手机连同一 Wi-Fi，或连手机热点', style: T.smallL(c.text2)),
+            Text('相机与手机连同一 Wi-Fi，或连手机热点', style: T.smallL(c.paperText)),
             const SizedBox(height: 4),
-            Text('热点重启后地址可能变化。拍摄期间保持热点开启，相机主机名填写当前地址。', style: T.smallL(c.text2)),
+            Text('热点重启后地址可能变化。拍摄期间保持热点开启，相机主机名填写当前地址。', style: T.smallL(c.paperText)),
           ]),
-        ),
+        )),
       ],
     ];
   }
@@ -260,7 +303,7 @@ class _SettingsPageState extends State<SettingsPage> {
       case 2:
         return [
           _row(context, '照片到达后自动处理',
-              sub: '自动增强，套用默认成像',
+              sub: '只管之后到达的照片：自动增强并套用默认成像',
               onTap: () => app.updateSettings((x) => x.autoProcess = !x.autoProcess),
               trailing: DSwitch(
                   key: const ValueKey('sw-auto'),
@@ -268,25 +311,32 @@ class _SettingsPageState extends State<SettingsPage> {
                   value: s.autoProcess,
                   onChanged: (v) => app.updateSettings((x) => x.autoProcess = v))),
           Padding(
-            padding: const EdgeInsets.symmetric(horizontal: Sp.l, vertical: Sp.s),
-            child: DSlider(
-              keyPrefix: 'tone',
-              label: '默认明暗强度',
-              value: s.toneStrength,
-              min: 0,
-              max: 100,
-              def: 60,
-              step: 5,
-              display: fmtValue(Fmt.pct, s.toneStrength),
-              onChanged: (v) => app.updateSettings((x) => x.toneStrength = v),
-            ),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: Sp.s),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              DSlider(
+                keyPrefix: 'tone',
+                label: '默认明暗强度',
+                value: s.toneStrength,
+                min: 0,
+                max: 100,
+                def: 60,
+                step: 5,
+                display: fmtValue(Fmt.pct, s.toneStrength),
+                onChanged: _toneChanged,
+                onChangeEnd: (_) => _toneCommit(),
+              ),
+              const SizedBox(height: 4),
+              // the scope is stated where the control is (C9): this one reaches back to photos already edited
+              Text('影响所有没有单独调过明暗强度的照片，包括已处理的（现在 $_followDefault 张）。改完可撤销。',
+                  key: const ValueKey('tone-scope'), style: T.smallL(c.text2)),
+            ]),
           ),
         ];
       case 4:
         return [
           if (handSideMatters(MediaQuery.sizeOf(context)))
           Padding(
-            padding: const EdgeInsets.symmetric(horizontal: Sp.l, vertical: Sp.s),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: Sp.s),
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               Text('惯用手', style: T.body17(c.text)),
               const SizedBox(height: Sp.s),
@@ -372,21 +422,37 @@ class PresetsPage extends StatelessWidget {
       backgroundColor: c.bg,
       body: Column(children: [
         PageBar('平台预设',
-            leading: DIconButton(DI.back, label: '返回', onPressed: () => Navigator.of(context).maybePop()),
+            leading: DIconButton(DI.back, label: '返回', ceramic: true, onPressed: () => Navigator.of(context).maybePop()),
             trailing: TextAction('完成', bold: true, size: 17, onPressed: () => Navigator.of(context).maybePop())),
         Expanded(
-          child: ListView(children: [
-            for (final p in presets)
-              Container(
-                constraints: const BoxConstraints(minHeight: 64),
-                padding: const EdgeInsets.symmetric(horizontal: Sp.l, vertical: Sp.s),
-                alignment: Alignment.centerLeft,
-                child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
-                  Text(p.name, style: T.body17(c.text)),
-                  Text('${p.spec.split(' · ').first} · ${exportSizeName(p.longEdge ?? app.settings.exportLongEdge)}',
-                      style: T.small(c.text2, tabular: true)),
-                ]),
+          child: ListView(padding: const EdgeInsets.only(bottom: Sp.xl), children: [
+            Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 600),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: Sp.m),
+                  child: CeramicSurface(
+                    radius: MatRadii.card,
+                    padding: const EdgeInsets.all(6),
+                    child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                      for (var i = 0; i < presets.length; i++) ...[
+                        if (i > 0) const SettingsDivider(),
+                        Container(
+                          constraints: const BoxConstraints(minHeight: 64),
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: Sp.s),
+                          alignment: Alignment.centerLeft,
+                          child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+                            Text(presets[i].name, style: T.body17(c.text)),
+                            Text('${presets[i].spec.split(' · ').first} · ${exportSizeName(presets[i].longEdge ?? app.settings.exportLongEdge)}',
+                                style: T.small(c.text2, tabular: true)),
+                          ]),
+                        ),
+                      ],
+                    ]),
+                  ),
+                ),
               ),
+            ),
           ]),
         ),
       ]),

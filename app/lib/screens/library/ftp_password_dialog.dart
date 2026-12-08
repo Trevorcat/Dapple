@@ -1,6 +1,11 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';import '../../camera/session/camera_state.dart';
+import 'package:flutter/services.dart';
+import '../../camera/session/camera_state.dart';
 import '../../state/app_state.dart';
+import '../../theme/tokens.dart';
+import '../../widgets/controls.dart';
+import '../../widgets/material/ceramic_dialogs.dart';
+import '../../widgets/material/ceramic_field.dart';
 
 Future<void> editFtpPassword(BuildContext context, AppState app) async {
   final value = await showDialog<String>(context: context, builder: (_) => _PasswordDialog(initial: app.settings.ftpPass));
@@ -33,34 +38,30 @@ class _PasswordDialogState extends State<_PasswordDialog> {
   }
 
   @override
-  Widget build(BuildContext context) => AlertDialog(
-    scrollable: true,
-    title: const Text('FTP 密码'),
-    content: SizedBox(width: 340, child: Column(mainAxisSize: MainAxisSize.min, children: [
-      TextField(
-        key: const ValueKey('ftp-password-input'),
+  Widget build(BuildContext context) => CeramicDialog(
+    title: 'FTP 密码',
+    message: '这个密码也要写进相机的 FTP 设置，两边一致才能收图。',
+    content: SizedBox(width: 340, child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+      CeramicField(
+        fieldKey: const ValueKey('ftp-password-input'),
+        label: '密码',
         controller: controller,
         autofocus: true,
-        autocorrect: false,
-        enableSuggestions: false,
         keyboardType: TextInputType.visiblePassword,
         textInputAction: TextInputAction.done,
-        decoration: InputDecoration(labelText: '密码', errorText: error, helperText: '可自行设置，留空表示空密码', helperMaxLines: 2),
+        error: error,
+        helper: '可自行设置，留空表示空密码',
         onSubmitted: (_) => save(),
       ),
-      Align(alignment: Alignment.centerLeft, child: TextButton(
-        key: const ValueKey('ftp-password-random'),
-        onPressed: () => controller.text = generateFtpPassword(),
-        child: const Text('随机生成'),
-      )),
-      Align(alignment: Alignment.centerLeft, child: TextButton(
-        onPressed: () => Clipboard.setData(ClipboardData(text: controller.text)),
-        child: const Text('复制密码'),
-      )),
+      const SizedBox(height: Sp.s),
+      Wrap(children: [
+        TextAction('随机生成', key: const ValueKey('ftp-password-random'), onPressed: () => controller.text = generateFtpPassword()),
+        TextAction('复制密码', onPressed: () => Clipboard.setData(ClipboardData(text: controller.text))),
+      ]),
     ])),
     actions: [
-      TextButton(onPressed: () => Navigator.of(context).pop(), child: const Text('取消')),
-      TextButton(key: const ValueKey('ftp-password-save'), onPressed: save, child: const Text('保存')),
+      TextAction('取消', onPressed: () => Navigator.of(context).pop()),
+      TextAction('保存', key: const ValueKey('ftp-password-save'), bold: true, onPressed: save),
     ],
   );
 }

@@ -12,6 +12,7 @@ void main() {
     final app = AppState.demo()..ftpError = '相机登录失败：用户名或密码不对';
     await tester.pumpWidget(
       MaterialApp(
+        theme: buildTheme(Brightness.light),
         home: Scaffold(
           body: ListenableBuilder(listenable: app, builder: (_, _) => DesktopFtpCard(app)),
         ),
@@ -69,7 +70,7 @@ void main() {
         ftpExportError: 'FileSystemException: private technical detail',
       ),
     );
-    await tester.pumpWidget(MaterialApp(home: Scaffold(body: DesktopFtpCard(app))));
+    await tester.pumpWidget(MaterialApp(theme: buildTheme(Brightness.light), home: Scaffold(body: DesktopFtpCard(app))));
     await tester.tap(find.text('直出队列'));
     await tester.pumpAndSettle();
     expect(find.text('失败 · 导出失败，请检查原片后重试'), findsOneWidget);

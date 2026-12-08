@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../theme/tokens.dart';
 
-/// Android top bar of the top-level pages (status bar + 64, title 22/28 w400).
+/// Top bar of the top-level pages: the stage colour, status bar + 64, title 22/28; [leading] is a ceramic round button where there is one.
 class PageBar extends StatelessWidget {
   const PageBar(this.title, {super.key, this.leading, this.trailing});
   final String title;
@@ -19,14 +19,14 @@ class PageBar extends StatelessWidget {
       padding: EdgeInsets.only(top: top, left: leading == null ? Sp.l : 4, right: 4),
       child: Row(children: [
         ?leading,
-        Expanded(child: Text(title, style: T.title(c.text))),
+        Expanded(child: Semantics(header: true, child: Text(title, style: T.title(c.text)))),
         ?trailing,
       ]),
     );
   }
 }
 
-/// Section title: 13/500 accent on Android.
+/// Section title outside the card: 13 / 600 in the secondary ink (lists-settings.md), a heading for screen readers.
 class SectionTitle extends StatelessWidget {
   const SectionTitle(this.text, {super.key});
   final String text;
@@ -34,6 +34,6 @@ class SectionTitle extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Padding(
         padding: const EdgeInsets.fromLTRB(Sp.l, Sp.xl, Sp.l, Sp.s),
-        child: Text(text, style: T.small(context.c.accent, w: FontWeight.w500)),
+        child: Semantics(header: true, child: Text(text, style: T.small(context.c.text2, w: FontWeight.w600))),
       );
 }
