@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 
 import '../../state/app_state.dart';
-import '../../theme/tokens.dart';
+import '../../widgets/material/ceramic_dialogs.dart';
 import '../camera/camera_setup_page.dart';
 import '../camera/camera_viewfinder_page.dart';
 
@@ -14,13 +14,8 @@ bool cameraActionsAvailable(AppState app) =>
 /// Camera state is created only on an explicit action, never while drawing home.
 Future<void> openCameraSetup(BuildContext context, AppState app) async {
   final connection = app.camera;
-  await showModalBottomSheet<void>(
+  await showCeramicPanel<void>(
     context: context,
-    isScrollControlled: true,
-    useSafeArea: true,
-    showDragHandle: true,
-    backgroundColor: context.c.surface,
-    constraints: const BoxConstraints(maxWidth: 640),
     builder: (_) => CameraSetupPage(
       session: connection,
       app: app,

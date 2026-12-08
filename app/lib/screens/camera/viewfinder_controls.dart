@@ -7,8 +7,11 @@ import '../../state/app_state.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/controls.dart';
 import '../../widgets/icons.dart';
+import '../../widgets/material/brush.dart';
+import '../../widgets/material/ceramic.dart';
+import '../../widgets/material/glaze.dart';
+import '../../widgets/material/paper.dart';
 import '../../widgets/photo_art.dart';
-import '../editor/editor_overlays.dart' show GlassCapsule;
 
 /// One item of the parameter dock: a setting as the camera reports it.
 class DockEntry {
@@ -22,8 +25,9 @@ class DockEntry {
   final bool pending;
 }
 
-/// Glass capsule of parameter items (guidelines 15.2.2): value over label,
-/// the selected one in accent, an item that cannot be set at 38 %.
+/// A ceramic capsule of parameter items (selection.md): the items sit in a well and one raised block marks the open one (value over
+/// label). Horizontal, the block slides with the brush curve (370 ms + 60 ms per cell, dry-brush trail); in the side column it fades in
+/// behind the item. An item that cannot be set stays at 38 %.
 class ParamDock extends StatelessWidget {
   const ParamDock({
     super.key,
@@ -41,29 +45,43 @@ class ParamDock extends StatelessWidget {
   /// Item height 52 instead of 56 (short landscape).
   final bool compact;
 
+  static const double _pad = 4;
+
   @override
   Widget build(BuildContext context) {
+    final idx = entries.indexWhere((e) => e.setting.key == selected);
     final items = [
-      for (final e in entries)
+      for (var i = 0; i < entries.length; i++)
         _DockItem(
-          e,
-          on: e.setting.key == selected,
-          onTap: () => onTap(e.setting.key),
+          entries[i],
+          on: i == idx,
+          onTap: () => onTap(entries[i].setting.key),
           vertical: vertical,
           compact: compact,
         ),
     ];
-    return GlassCapsule(
-      radius: vertical ? 24 : 30,
-      child: vertical
-          ? Padding(
-              padding: const EdgeInsets.symmetric(vertical: Sp.xs),
-              child: Column(mainAxisSize: MainAxisSize.min, children: items),
-            )
-          : Padding(
-              padding: const EdgeInsets.symmetric(horizontal: Sp.xs),
-              child: Row(children: [for (final i in items) Expanded(child: i)]),
-            ),
+    final outer = vertical ? MatRadii.dock : 30.0;
+    final wellR = outer - _pad;
+    return CeramicSurface(
+      radius: outer,
+      overChild: false,
+      padding: const EdgeInsets.all(_pad),
+      child: CeramicWell(
+        radius: wellR,
+        overChild: false,
+        child: vertical
+            ? Column(mainAxisSize: MainAxisSize.min, children: items)
+            : Stack(children: [
+                Positioned.fill(
+                  child: AnimatedOpacity(
+                    opacity: idx < 0 ? 0 : 1,
+                    duration: const Duration(milliseconds: 150),
+                    child: BrushIndicator(key: const ValueKey('param-indicator'), count: entries.length, index: idx < 0 ? 0 : idx, radius: wellR - 3),
+                  ),
+                ),
+                Row(children: [for (final i in items) Expanded(child: i)]),
+              ]),
+      ),
     );
   }
 }
@@ -78,7 +96,6 @@ class _DockItem extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.c;
     final s = entry.setting;
-    final fg = on ? c.accent : c.text;
     return Semantics(
       button: true,
       selected: on,
@@ -91,35 +108,40 @@ class _DockItem extends StatelessWidget {
         onTap: onTap,
         child: Opacity(
           opacity: entry.settable ? 1 : .38,
-          child: Container(
-            constraints: BoxConstraints(minHeight: compact ? 52 : 56, minWidth: vertical ? 72 : 48),
-            margin: const EdgeInsets.all(2),
-            padding: const EdgeInsets.symmetric(horizontal: Sp.xs, vertical: Sp.xs),
-            decoration: BoxDecoration(
-              color: on ? c.accentSoft : null,
-              borderRadius: BorderRadius.circular(Rd.block),
-            ),
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: Text(
-                    s.value.isEmpty ? '--' : s.value,
-                    maxLines: 1,
-                    style: T.body(fg, w: FontWeight.w600, tabular: true),
+          child: Stack(children: [
+            // vertical: the raised block of the open item (horizontal: the sliding indicator of the dock)
+            if (vertical)
+              Positioned.fill(
+                child: Padding(
+                  padding: const EdgeInsets.all(3),
+                  child: AnimatedOpacity(opacity: on ? 1 : 0, duration: const Duration(milliseconds: 150), child: CeramicRaised(radius: MatRadii.dock - 4 - 3)),
+                ),
+              ),
+            Container(
+              constraints: BoxConstraints(minHeight: compact ? 52 : 56, minWidth: vertical ? 72 : 48),
+              padding: const EdgeInsets.symmetric(horizontal: Sp.xs, vertical: Sp.xs),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      s.value.isEmpty ? '--' : s.value,
+                      maxLines: 1,
+                      style: T.body(c.text, w: on ? FontWeight.w700 : FontWeight.w500, tabular: true),
+                    ),
                   ),
-                ),
-                Text(
-                  s.label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: T.cap(on ? c.accent : c.text2),
-                ),
-              ],
+                  Text(
+                    s.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: T.cap(on ? c.text : c.text2, w: on ? FontWeight.w600 : FontWeight.w400),
+                  ),
+                ],
+              ),
             ),
-          ),
+          ]),
         ),
       ),
     );
@@ -156,7 +178,7 @@ class _ValueStripState extends State<ValueStrip> {
     final ctl = _ctl;
     if (!_dragging && ctl != null && ctl.hasClients && _page != _current) {
       _page = _current;
-      ctl.animateToPage(_current, duration: Mo.medium, curve: Curves.easeOutCubic);
+      ctl.animateToPage(_current, duration: MatMotion.knob, curve: MatMotion.brush);
     }
   }
 
@@ -190,22 +212,12 @@ class _ValueStripState extends State<ValueStrip> {
           return Stack(
             alignment: Alignment.center,
             children: [
-              Positioned.fill(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: c.glass,
-                    borderRadius: BorderRadius.circular(Rd.float),
-                    border: Border.all(color: c.sep),
-                  ),
-                ),
-              ),
-              Container(
+              // the ruler is a well; the current value sits on one raised block in the middle (selection.md)
+              Positioned.fill(child: CeramicWell(radius: 20, moves: false, overChild: false)),
+              SizedBox(
                 width: widget.vertical ? 56 : itemW - 8,
                 height: widget.vertical ? itemW - 8 : 40,
-                decoration: BoxDecoration(
-                  color: c.accentSoft,
-                  borderRadius: BorderRadius.circular(Rd.block),
-                ),
+                child: const IgnorePointer(child: CeramicRaised(radius: 15)),
               ),
               NotificationListener<ScrollNotification>(
                 onNotification: (n) {
@@ -230,7 +242,7 @@ class _ValueStripState extends State<ValueStrip> {
                     child: Text(
                       s.options[i].text,
                       maxLines: 1,
-                      style: T.body(i == _page ? c.accent : c.text2, w: FontWeight.w600, tabular: true),
+                      style: T.body(i == _page ? c.text : c.text2, w: i == _page ? FontWeight.w700 : FontWeight.w500, tabular: true),
                     ),
                   ),
                 ),
@@ -243,7 +255,7 @@ class _ValueStripState extends State<ValueStrip> {
   }
 }
 
-/// A quiet one-line hint where the strip would be (a setting that cannot be set).
+/// A quiet one-line hint where the strip would be (a setting that cannot be set): information, so on paper.
 class StripHint extends StatelessWidget {
   const StripHint(this.text, {super.key});
   final String text;
@@ -251,7 +263,10 @@ class StripHint extends StatelessWidget {
   Widget build(BuildContext context) => SizedBox(
     height: 56,
     child: Center(
-      child: Text(text, maxLines: 2, textAlign: TextAlign.center, style: T.small(context.c.text2)),
+      child: PaperSurface(
+        padding: const EdgeInsets.symmetric(horizontal: Sp.l, vertical: Sp.s),
+        child: Text(text, maxLines: 2, textAlign: TextAlign.center, style: T.small(context.c.paperText)),
+      ),
     ),
   );
 }
@@ -310,23 +325,21 @@ class ShutterButton extends StatelessWidget {
         onPointerCancel: enabled ? (_) => onCancel() : null,
         child: Opacity(
           opacity: enabled ? 1 : .38,
-          child: Container(
+          // a ceramic disc with the primary glaze in it (the one main action of the page); movie mode shows the fixed red of a recording
+          child: SizedBox(
             width: size,
             height: size,
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              border: Border.all(color: halfPressed ? c.accent : Fx.onPhoto, width: 3),
-            ),
-            child: AnimatedContainer(
-              duration: Mo.small,
-              width: inner,
-              height: inner,
-              decoration: BoxDecoration(
-                color: movie ? Fx.disconnected : (halfPressed ? c.accent : Fx.onPhoto),
-                borderRadius: BorderRadius.circular(movie && recording! ? 8 : 40),
+            child: Stack(alignment: Alignment.center, children: [
+              const Positioned.fill(child: CeramicSurface(radius: size / 2, smooth: false)),
+              AnimatedContainer(
+                duration: Mo.small,
+                width: inner,
+                height: inner,
+                child: movie
+                    ? DecoratedBox(decoration: BoxDecoration(color: Fx.disconnected, borderRadius: BorderRadius.circular(recording! ? 8 : 40)))
+                    : GlazeFill(tones: c.glaze.action, radius: inner / 2, smooth: false, button: true, press: halfPressed ? 1 : 0),
               ),
-            ),
+            ]),
           ),
         ),
       ),

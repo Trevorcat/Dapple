@@ -27,6 +27,21 @@ Future<R?> showCeramicSheet<R>({required BuildContext context, required WidgetBu
   );
 }
 
+/// A modal bottom panel whose [builder] draws its own ceramic surface (a fixed-height page such as the camera setup, which scrolls inside
+/// itself): the route adds nothing but the scrim and the safe area on top.
+Future<R?> showCeramicPanel<R>({required BuildContext context, required WidgetBuilder builder}) {
+  return showModalBottomSheet<R>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    backgroundColor: Colors.transparent,
+    elevation: 0,
+    constraints: const BoxConstraints(),
+    shape: const RoundedRectangleBorder(),
+    builder: builder,
+  );
+}
+
 /// The floating frame of a bottom sheet (also usable on its own).
 class CeramicSheetFrame extends StatelessWidget {
   const CeramicSheetFrame({super.key, required this.child, this.handle = true});

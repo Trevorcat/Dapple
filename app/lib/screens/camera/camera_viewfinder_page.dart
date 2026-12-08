@@ -12,13 +12,17 @@ import '../../state/app_state.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/controls.dart';
 import '../../widgets/icons.dart';
+import '../../widgets/material/ceramic.dart';
+import '../../widgets/material/press.dart';
 import '../editor/editor_overlays.dart' show GlassCapsule;
 import '../editor/editor_page.dart';
 import 'viewfinder_canvas.dart';
 import 'viewfinder_controls.dart';
 
-/// The live view and the camera's controls. Always dark: the picture is the
-/// hero and nothing but the AF frame, the grid and the top bar sits on it.
+/// The live view and the camera's controls. Always dark: the live picture is the
+/// content and is shown whole on its own black matte; the controls are ceramic
+/// discs and capsules outside the picture (portrait: above and below it; wide:
+/// beside it) and nothing but the AF frame and the grid is drawn over it.
 ///
 /// Layout (docs/design/foldables.md): portrait = top bar, picture, strip, dock
 /// and shutter row stacked; wide or landscape = the controls move to a column
@@ -156,10 +160,7 @@ class _CameraViewfinderPageState extends State<CameraViewfinderPage> {
     final degraded = s.phase == ViewfinderPhase.reconnecting;
     return Row(
       children: [
-        GlassCapsule(
-          radius: 24,
-          child: DIconButton(DI.back, label: '返回', key: const ValueKey('vf-back'), onPressed: _close),
-        ),
+        DIconButton(DI.back, label: '返回', ceramic: true, key: const ValueKey('vf-back'), onPressed: _close),
         const SizedBox(width: Sp.s),
         Expanded(
           child: Center(
@@ -198,15 +199,13 @@ class _CameraViewfinderPageState extends State<CameraViewfinderPage> {
           ),
         ),
         const SizedBox(width: Sp.s),
-        GlassCapsule(
-          radius: 24,
-          child: DIconButton(
-            DI.more,
-            label: '更多',
-            key: const ValueKey('vf-more'),
-            pressed: _menu,
-            onPressed: () => setState(() => _menu = !_menu),
-          ),
+        DIconButton(
+          DI.more,
+          label: '更多',
+          ceramic: true,
+          key: const ValueKey('vf-more'),
+          pressed: _menu,
+          onPressed: () => setState(() => _menu = !_menu),
         ),
       ],
     );
@@ -218,65 +217,75 @@ class _CameraViewfinderPageState extends State<CameraViewfinderPage> {
   Widget _menuPanel(ViewfinderState s) {
     final c = context.c;
     final second = _entries(s, second: true);
-    Widget row(String label, {String? value, bool on = true, required VoidCallback tap, Key? key}) => GestureDetector(
-      key: key,
-      behavior: HitTestBehavior.opaque,
-      onTap: tap,
-      child: Opacity(
-        opacity: on ? 1 : .4,
-        child: Container(
-          constraints: const BoxConstraints(minHeight: 48),
-          padding: const EdgeInsets.symmetric(horizontal: Sp.l),
-          child: Row(
-            children: [
-              Expanded(child: Text(label, style: T.body(c.text))),
-              if (value != null) Text(value, style: T.body(c.text2, tabular: true)),
-            ],
+    Widget row(String label, {String? value, bool on = true, required VoidCallback tap, Key? key}) => Semantics(
+      button: true,
+      enabled: on,
+      label: value == null ? label : '$label，$value',
+      excludeSemantics: true,
+      child: Pressable(
+        key: key,
+        onTap: tap,
+        focusRadius: MatRadii.menuItem,
+        builder: (context, p) => Opacity(
+          opacity: on ? 1 : .4,
+          child: DecoratedBox(
+            decoration: BoxDecoration(color: c.ceramic.wellTop.withValues(alpha: p), borderRadius: BorderRadius.circular(MatRadii.menuItem)),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 48),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                child: Row(
+                  children: [
+                    Expanded(child: Text(label, style: T.body(c.text))),
+                    if (value != null) Text(value, style: T.body(c.text2, tabular: true)),
+                  ],
+                ),
+              ),
+            ),
           ),
         ),
       ),
     );
-    Widget divider() => Container(height: 1, margin: const EdgeInsets.symmetric(vertical: Sp.xs), color: c.sep);
-    return Container(
-      width: 224,
-      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height - 24),
-      padding: const EdgeInsets.symmetric(vertical: Sp.s),
-      decoration: BoxDecoration(
-        color: c.surface,
-        borderRadius: BorderRadius.circular(Rd.block),
-        boxShadow: Fx.shadowFloat,
-        border: Border.all(color: c.sep),
-      ),
-      child: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            for (final e in second)
-              row(
-                e.setting.label,
-                value: e.setting.value,
-                on: e.settable,
-                key: ValueKey('menu-${e.setting.key.name}'),
-                tap: () => setState(() {
-                  _selected = e.setting.key;
+    Widget divider() => Container(height: 1, margin: const EdgeInsets.symmetric(vertical: Sp.xs, horizontal: 8), color: c.sep);
+    return SizedBox(
+      width: 236,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height - 24),
+        child: CeramicSurface(
+          radius: MatRadii.menu,
+          padding: const EdgeInsets.all(MatRadii.menuGap),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (final e in second)
+                  row(
+                    e.setting.label,
+                    value: e.setting.value,
+                    on: e.settable,
+                    key: ValueKey('menu-${e.setting.key.name}'),
+                    tap: () => setState(() {
+                      _selected = e.setting.key;
+                      _menu = false;
+                    }),
+                  ),
+                if (second.isNotEmpty) divider(),
+                row('网格线', value: _grid ? '开' : '关', key: const ValueKey('menu-grid'), tap: () => setState(() {
+                  _grid = !_grid;
                   _menu = false;
+                })),
+                if (s.touchPoint != null)
+                  row('取消对焦点', key: const ValueKey('menu-untouch'), tap: () {
+                    ctl.cancelTouch();
+                    setState(() => _menu = false);
+                  }),
+                row('连接详情', key: const ValueKey('menu-details'), tap: () {
+                  setState(() => _menu = false);
+                  widget.onDetails?.call();
                 }),
-              ),
-            if (second.isNotEmpty) divider(),
-            row('网格线', value: _grid ? '开' : '关', key: const ValueKey('menu-grid'), tap: () => setState(() {
-              _grid = !_grid;
-              _menu = false;
-            })),
-            if (s.touchPoint != null)
-              row('取消对焦点', key: const ValueKey('menu-untouch'), tap: () {
-                ctl.cancelTouch();
-                setState(() => _menu = false);
-              }),
-            row('连接详情', key: const ValueKey('menu-details'), tap: () {
-              setState(() => _menu = false);
-              widget.onDetails?.call();
-            }),
-          ],
+              ],
+            ),
+          ),
         ),
       ),
     );
@@ -309,19 +318,16 @@ class _CameraViewfinderPageState extends State<CameraViewfinderPage> {
         padding: const EdgeInsets.fromLTRB(Sp.s, Sp.s, 0, Sp.s),
         child: Column(
           children: [
-            GlassCapsule(radius: 24, child: DIconButton(DI.back, label: '返回', key: const ValueKey('vf-back'), onPressed: _close)),
+            DIconButton(DI.back, label: '返回', ceramic: true, key: const ValueKey('vf-back'), onPressed: _close),
             const SizedBox(height: Sp.s),
             if (rec != null) ...[
               const Dot(Fx.disconnected, size: 8),
               const SizedBox(height: Sp.xs),
-              Text(_clock(rec), style: T.cap(Colors.white, tabular: true)),
+              Text(_clock(rec), style: T.cap(c.text, tabular: true)),
             ] else if (s.phase == ViewfinderPhase.reconnecting)
               const Dot(Fx.amber, size: 8),
             const Spacer(),
-            GlassCapsule(
-              radius: 24,
-              child: DIconButton(DI.more, label: '更多', key: const ValueKey('vf-more'), pressed: _menu, onPressed: () => setState(() => _menu = !_menu)),
-            ),
+            DIconButton(DI.more, label: '更多', ceramic: true, key: const ValueKey('vf-more'), pressed: _menu, onPressed: () => setState(() => _menu = !_menu)),
           ],
         ),
       ),
@@ -363,7 +369,7 @@ class _CameraViewfinderPageState extends State<CameraViewfinderPage> {
       data: dark,
       child: Builder(
         builder: (context) => Scaffold(
-          backgroundColor: Colors.black,
+          backgroundColor: context.c.bg,
           body: ListenableBuilder(
             listenable: ctl,
             builder: (context, _) => _body(context, ctl.value),

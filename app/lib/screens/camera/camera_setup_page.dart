@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
@@ -9,6 +10,11 @@ import '../../state/app_state.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/controls.dart';
 import '../../widgets/icons.dart';
+import '../../widgets/material/ceramic.dart';
+import '../../widgets/material/ceramic_dialogs.dart';
+import '../../widgets/material/ceramic_field.dart';
+import '../../widgets/material/paper.dart';
+import '../../widgets/settings_row.dart';
 import '../home/wireless_import_sheet.dart';
 
 /// Camera management: a short flow (find, pair, done) with one primary action
@@ -75,33 +81,14 @@ class _CameraSetupPageState extends State<CameraSetupPage> {
   Future<void> _configure(CameraDetails d) async {
     if (d.slotNeedsConfirmation) {
       final slot = d.slot!, name = d.selectedSlot!.label;
-      final ok = await showDialog<bool>(
+      final ok = await showCeramicDialog<bool>(
         context: context,
-        builder: (context) {
-          final c = context.c;
-          return Dialog(
-            backgroundColor: c.surface,
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(Rd.panel)),
-            child: Padding(
-              padding: const EdgeInsets.all(Sp.xl),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('覆盖服务器 $slot？', style: T.body17(c.text, w: FontWeight.w600)),
-                  const SizedBox(height: Sp.m),
-                  Text('「$name」会被替换，其他服务器不受影响', style: T.bodyL(c.text2)),
-                  const SizedBox(height: Sp.xl),
-                  Row(children: [
-                    Expanded(child: SecondaryButton('取消', key: const ValueKey('overwrite-cancel'), onPressed: () => Navigator.pop(context, false))),
-                    const SizedBox(width: Sp.m),
-                    Expanded(child: PrimaryButton('覆盖', key: const ValueKey('overwrite-confirm'), danger: true, onPressed: () => Navigator.pop(context, true))),
-                  ]),
-                ],
-              ),
-            ),
-          );
-        },
+        title: '覆盖服务器 $slot？',
+        message: '「$name」会被替换，其他服务器不受影响',
+        actions: (ctx) => [
+          TextAction('取消', key: const ValueKey('overwrite-cancel'), onPressed: () => Navigator.pop(ctx, false)),
+          TextAction('覆盖', key: const ValueKey('overwrite-confirm'), color: ctx.c.danger, bold: true, onPressed: () => Navigator.pop(ctx, true)),
+        ],
       );
       if (!mounted || ok != true || !session.confirmSlotOverwrite(slot, name)) return;
     }
@@ -111,11 +98,20 @@ class _CameraSetupPageState extends State<CameraSetupPage> {
   @override
   Widget build(BuildContext context) {
     final c = context.c;
-    return Material(
+    final mq = MediaQuery.of(context);
+    // a floating ceramic panel, 8 dp from the screen edges, four round corners (panels.md); the page scrolls inside it
+    return Align(
+      alignment: Alignment.bottomCenter,
+      heightFactor: 1,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: kSheetMaxW),
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(8, 0, 8, math.max(8.0, mq.padding.bottom)),
+          child: CeramicSurface(
       key: const ValueKey('camera-management-sheet'),
-      color: c.surface,
+      radius: MatRadii.panel,
       child: SizedBox(
-        height: MediaQuery.sizeOf(context).height * .85,
+        height: math.min(mq.size.height * .85, mq.size.height - mq.padding.top - mq.padding.bottom - 24),
         child: ListenableBuilder(
           listenable: Listenable.merge([session, ?widget.app]),
           builder: (context, _) {
@@ -126,7 +122,7 @@ class _CameraSetupPageState extends State<CameraSetupPage> {
                   padding: const EdgeInsets.only(left: Sp.l, right: Sp.s),
                   child: Row(children: [
                     Expanded(child: Text('相机', style: T.title(c.text))),
-                    DIconButton(DI.close, label: '关闭', onPressed: () => Navigator.of(context).maybePop()),
+                    DIconButton(DI.close, label: '关闭', ceramic: true, onPressed: () => Navigator.of(context).maybePop()),
                   ]),
                 ),
                 Expanded(
@@ -144,6 +140,9 @@ class _CameraSetupPageState extends State<CameraSetupPage> {
               ],
             );
           },
+        ),
+      ),
+    ),
         ),
       ),
     );
@@ -164,8 +163,17 @@ class _CameraSetupPageState extends State<CameraSetupPage> {
     final brand = d.brand;
     final busy = state is CameraPairing || state is CameraConnecting;
     final name = d.cameraName ?? brand;
-    Widget line(String t, {bool warn = false, Key? key}) =>
-        Text(spaced(t), key: key, style: T.bodyL(warn ? c.warn : c.text2));
+    // a failure is information with a named cause: on paper, in the page, next to the one way to recover
+    Widget line(String t, {bool warn = false, Key? key}) => warn
+        ? PaperSurface(
+            padding: const EdgeInsets.symmetric(horizontal: Sp.l, vertical: Sp.m),
+            child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Padding(padding: const EdgeInsets.only(top: 2), child: DIcon(DI.warn, size: 18, color: c.warn)),
+              const SizedBox(width: Sp.m),
+              Expanded(child: Text(spaced(t), key: key, style: T.bodyL(c.paperText))),
+            ]),
+          )
+        : Text(spaced(t), key: key, style: T.bodyL(c.text2));
     if (state is CameraFailed) {
       return [
         Text(spaced(name), style: T.body17(c.text)),
@@ -269,7 +277,8 @@ class _CameraSetupPageState extends State<CameraSetupPage> {
           ],
           if (d.paired && d.slots.isNotEmpty) ...[
             const SizedBox(height: Sp.l),
-            Text('照片接收位置', style: T.body17(c.text)),
+            Text('写入相机的第几个 FTP 服务器', style: T.body17(c.text)),
+            Text('这是相机上的服务器槽位，不是手机上的文件夹', style: T.smallL(c.text2)),
             for (final s in d.slots)
               _Row(
                 '服务器 ${s.number} · ${s.isFree ? '空闲' : s.label}',
@@ -326,6 +335,7 @@ class _Steps extends StatelessWidget {
   }
 }
 
+/// A tappable row of the setup panel (device, details, slot): the settings row, with a chevron or a check at its end.
 class _Row extends StatelessWidget {
   const _Row(this.label, {super.key, this.onTap, this.trailing});
   final String label;
@@ -334,25 +344,9 @@ class _Row extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.c;
-    return Semantics(
-      button: true,
-      enabled: onTap != null,
-      label: label,
-      excludeSemantics: true,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: onTap,
-        child: Opacity(
-          opacity: onTap == null ? .4 : 1,
-          child: Container(
-            constraints: const BoxConstraints(minHeight: 52),
-            child: Row(children: [
-              Expanded(child: Text(spaced(label), style: T.body(c.text))),
-              if (trailing != null) DIcon(trailing!, size: 20, color: c.text2) else DIcon(DI.forward, size: 18, color: c.text2),
-            ]),
-          ),
-        ),
-      ),
+    return Opacity(
+      opacity: onTap == null ? .4 : 1,
+      child: SettingsRow(spaced(label), onTap: onTap, trailing: DIcon(trailing ?? DI.forward, size: trailing != null ? 20 : 18, color: c.text2)),
     );
   }
 }
@@ -390,24 +384,6 @@ class _Field extends StatelessWidget {
   final bool enabled, secret;
   final ValueChanged<String> onChanged;
   @override
-  Widget build(BuildContext context) {
-    final c = context.c;
-    return Container(
-      constraints: const BoxConstraints(minHeight: 52),
-      padding: const EdgeInsets.symmetric(horizontal: Sp.l),
-      decoration: BoxDecoration(color: c.chip, borderRadius: BorderRadius.circular(Rd.block)),
-      child: TextField(
-        key: fieldKey,
-        controller: controller,
-        enabled: enabled,
-        obscureText: secret,
-        autocorrect: false,
-        enableSuggestions: false,
-        style: T.body(c.text),
-        cursorColor: c.accent,
-        decoration: InputDecoration(border: InputBorder.none, hintText: label, hintStyle: T.body(c.text2)),
-        onChanged: onChanged,
-      ),
-    );
-  }
+  Widget build(BuildContext context) =>
+      CeramicField(fieldKey: fieldKey, label: label, controller: controller, enabled: enabled, obscure: secret, onChanged: onChanged);
 }

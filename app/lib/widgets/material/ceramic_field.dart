@@ -15,6 +15,7 @@ class CeramicField extends StatelessWidget {
     this.error,
     this.helper,
     this.autofocus = false,
+    this.enabled = true,
     this.obscure = false,
     this.keyboardType,
     this.textInputAction,
@@ -28,7 +29,7 @@ class CeramicField extends StatelessWidget {
   final String label;
   final TextEditingController controller;
   final String? error, helper;
-  final bool autofocus, obscure;
+  final bool autofocus, obscure, enabled;
   final TextInputType? keyboardType;
   final TextInputAction? textInputAction;
   final List<TextInputFormatter>? inputFormatters;
@@ -51,6 +52,7 @@ class CeramicField extends StatelessWidget {
               key: fieldKey,
               controller: controller,
               autofocus: autofocus,
+              enabled: enabled,
               obscureText: obscure,
               autocorrect: false,
               enableSuggestions: false,

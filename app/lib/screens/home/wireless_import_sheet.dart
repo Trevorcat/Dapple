@@ -10,16 +10,13 @@ import '../../theme/tokens.dart';
 import '../library/ftp_password_dialog.dart';
 import 'camera_flow.dart';
 import '../../widgets/controls.dart';
+import '../../widgets/material/ceramic_dialogs.dart';
+import '../../widgets/material/paper.dart';
 
 /// Receives camera-initiated FTP uploads; it does not browse or pull a camera card.
 Future<void> openWirelessImport(BuildContext context, AppState app) =>
-    showModalBottomSheet<void>(
+    showCeramicSheet<void>(
       context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      showDragHandle: true,
-      backgroundColor: context.c.surface,
-      constraints: const BoxConstraints(maxWidth: 640),
       builder: (_) => _WirelessImportSheet(app: app),
     );
 
@@ -132,33 +129,26 @@ class _WirelessImportSheetState extends State<_WirelessImportSheet>
             Wrap(
               spacing: 8,
               children: [
-                TextButton(
-                  onPressed: () => copy(value),
-                  child: Text('复制$label'),
-                ),
+                TextAction('复制$label', onPressed: () => copy(value)),
                 ?action,
               ],
             ),
           ],
         ),
       );
-      return ConstrainedBox(
+      return Padding(
         key: const ValueKey('wireless-import-sheet'),
-        constraints: BoxConstraints(
-          maxHeight: MediaQuery.sizeOf(context).height * .86,
+        padding: EdgeInsets.fromLTRB(
+          20,
+          4,
+          20,
+          20 + MediaQuery.viewInsetsOf(context).bottom,
         ),
-        child: SingleChildScrollView(
-          padding: EdgeInsets.fromLTRB(
-            20,
-            0,
-            20,
-            24 + MediaQuery.viewInsetsOf(context).bottom,
-          ),
-          child: Column(
+        child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
-              Text('从相机无线导入', style: T.body17(c.text, w: FontWeight.w600)),
+              Semantics(header: true, child: Text('从相机无线导入', style: T.title(c.text))),
               const SizedBox(height: 8),
               SecondaryButton(
                 '管理相机连接',
@@ -177,14 +167,19 @@ class _WirelessImportSheetState extends State<_WirelessImportSheet>
                 style: T.bodyL(c.text2),
               ),
               if (!app.ftpRunning)
-                FilledButton(
-                  key: const ValueKey('wireless-start'),
-                  onPressed: starting ? null : start,
-                  child: Text(starting ? '正在开启…' : '开始接收'),
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: PrimaryButton(starting ? '正在开启…' : '开始接收', key: const ValueKey('wireless-start'), onPressed: starting ? null : start),
                 ),
               if (app.ftpError != null)
-                Text('无线接收出现问题，请检查网络和端口后重试。', style: T.bodyL(c.danger)),
-              const Divider(height: 24),
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: PaperSurface(
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                    child: Text('无线接收出现问题，请检查网络和端口后重试。', style: T.bodyL(c.paperText)),
+                  ),
+                ),
+              Container(height: 1, margin: const EdgeInsets.symmetric(vertical: 12), color: c.sep),
               Text(
                 '相机的 FTP 服务器设置',
                 style: T.body17(c.text, w: FontWeight.w600),
@@ -211,23 +206,15 @@ class _WirelessImportSheetState extends State<_WirelessImportSheet>
                     address.ip,
                   ),
               ],
-              TextButton(
-                key: const ValueKey('wireless-refresh'),
-                onPressed: refresh,
-                child: const Text('刷新地址与状态'),
-              ),
+              Align(alignment: Alignment.centerLeft, child: TextAction('刷新地址与状态', key: const ValueKey('wireless-refresh'), onPressed: refresh)),
               field('端口', '${app.settings.ftpPort}'),
               field('用户名', app.settings.ftpUser),
               field(
                 '密码',
                 app.settings.ftpPass,
-                action: TextButton(
-                  key: const ValueKey('wireless-password'),
-                  onPressed: () => editFtpPassword(context, app),
-                  child: const Text('修改密码'),
-                ),
+                action: TextAction('修改密码', key: const ValueKey('wireless-password'), onPressed: () => editFtpPassword(context, app)),
               ),
-              const Divider(height: 24),
+              Container(height: 1, margin: const EdgeInsets.symmetric(vertical: 12), color: c.sep),
               Text(
                 guide?.title ?? '批量补传未传照片',
                 style: T.body17(c.text, w: FontWeight.w600),
@@ -251,12 +238,8 @@ class _WirelessImportSheetState extends State<_WirelessImportSheet>
                 'Dapple 不支持远程浏览或拉取相机列表。请在相机端选择并发送；相机存储卡中的照片不会被删除。',
                 style: T.bodyL(c.text2),
               ),
-              TextButton(
-                onPressed: () => Navigator.of(context).pop(),
-                child: const Text('完成'),
-              ),
+              Align(alignment: Alignment.centerRight, child: TextAction('完成', bold: true, onPressed: () => Navigator.of(context).pop())),
             ],
-          ),
         ),
       );
     },

@@ -5,8 +5,10 @@ import '../../camera/viewfinder/touch_map.dart';
 import '../../camera/viewfinder/viewfinder_state.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/controls.dart';
+import '../../widgets/material/paper.dart';
 
-/// The live picture on black, fitted (contain). Nothing is drawn over it but
+/// The live picture on its own black matte (an evaluation surface, not a page colour: a coloured stage would change how the
+/// exposure reads), fitted whole (contain), never cropped by the controls around it. Nothing is drawn over it but
 /// the AF frames, the touch-focus frame and the optional thirds grid. While
 /// there is no picture it shows one quiet line and at most one action.
 class ViewfinderCanvas extends StatelessWidget {
@@ -79,12 +81,14 @@ class ViewfinderCanvas extends StatelessWidget {
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Text(
-                          spaced(line),
-                          key: const ValueKey('viewfinder-line'),
-                          textAlign: TextAlign.center,
-                          style: T.body(Colors.white70),
-                        ),
+                        // a failure is information with a named cause, so it is on paper; the other states are one quiet line
+                        if (state.phase == ViewfinderPhase.failed || state.phase == ViewfinderPhase.reconnecting)
+                          PaperSurface(
+                            padding: const EdgeInsets.symmetric(horizontal: Sp.l, vertical: Sp.m),
+                            child: Text(spaced(line), key: const ValueKey('viewfinder-line'), textAlign: TextAlign.center, style: T.body(c.paperText)),
+                          )
+                        else
+                          Text(spaced(line), key: const ValueKey('viewfinder-line'), textAlign: TextAlign.center, style: T.body(c.text2)),
                         if (state.phase == ViewfinderPhase.failed) ...[
                           const SizedBox(height: Sp.l),
                           SizedBox(
