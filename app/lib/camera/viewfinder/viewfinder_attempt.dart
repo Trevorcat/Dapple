@@ -28,13 +28,17 @@ class ViewfinderAttempt {
   /// Runs [action] after everything queued before it.
   Future<void> enqueue(Future<void> Function() action) {
     _queued++;
-    return _tail = _tail.then((_) async {
+    final run = _tail.then((_) async {
       try {
         await action();
       } finally {
         _queued--;
       }
     });
+    // A failed action fails its own caller only; it must not poison the queue and silently
+    // skip every command queued after it (the control would look stuck).
+    _tail = run.then<void>((_) {}, onError: (Object _) {});
+    return run;
   }
 
   /// Releases a held half-press; queued even while the press is in flight.
