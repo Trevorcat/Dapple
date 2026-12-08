@@ -60,7 +60,7 @@ class SonySettings {
     return CameraSettings(
       items: List.unmodifiable(items),
       exposureMode: _exposureMode(mode),
-      isMovie: mode == 31 || mode == 32,
+      isMovie: _isMovie(mode),
       recording: recording != null && recording != 0,
       batteryPercent: battery != null && battery >= 0 && battery <= 100 ? battery : null,
       shotsRemaining: slot1 == null ? slot2 : (slot2 == null ? slot1 : null),
@@ -102,7 +102,7 @@ class SonySettings {
     SettingKey.exposureComp => SettingLabels.ev(raw),
     SettingKey.whiteBalance => whiteBalance(raw, kelvin: kelvin),
     SettingKey.focusMode => _focus[raw] == null ? '其他' : SettingLabels.focus(_focus[raw]!),
-    SettingKey.driveMode => _drive[raw] == null ? '其他' : SettingLabels.drive(_drive[raw]!),
+    SettingKey.driveMode => _driveKind(raw) == null ? '其他' : SettingLabels.drive(_driveKind(raw)!),
     SettingKey.fileFormat => _file[raw] == null ? '其他' : SettingLabels.fileFormat(_file[raw]!),
     _ => '', // not a Sony setting
   };
@@ -114,11 +114,12 @@ class SonySettings {
     return SettingLabels.shutter((raw >> 16) & 0xffff, raw & 0xffff);
   }
 
-  /// 0xFFFFFF is the auto sentinel; a non-zero high byte marks multi-frame NR.
+  /// 0xFFFFFF is the auto sentinel. The high byte is the ISO mode: 0 and 0x10 are plain
+  /// sensitivities, 1 and 2 multi-frame noise reduction (AlphaWire, docs/camera/simulator.md).
   static String iso(int raw) {
     if (raw <= 0) return '';
     final value = raw & 0xffffff;
-    return SettingLabels.iso(value, auto: value == 0xffffff, noiseReduction: raw >> 24 != 0);
+    return SettingLabels.iso(value, auto: value == 0xffffff, noiseReduction: raw >> 24 == 1 || raw >> 24 == 2);
   }
 
   static String whiteBalance(int raw, {int? kelvin}) {
@@ -137,6 +138,7 @@ class SonySettings {
   static const _wb = <int, WhiteBalanceKind>{
     0x0002: WhiteBalanceKind.auto,
     0x0004: WhiteBalanceKind.daylight,
+    0x0005: WhiteBalanceKind.fluorescent,
     0x0006: WhiteBalanceKind.tungsten,
     0x0007: WhiteBalanceKind.flash,
     0x8001: WhiteBalanceKind.fluorescent,
@@ -149,6 +151,7 @@ class SonySettings {
     0x8020: WhiteBalanceKind.custom,
     0x8021: WhiteBalanceKind.custom,
     0x8022: WhiteBalanceKind.custom,
+    0x8023: WhiteBalanceKind.custom,
   };
   static const _focus = <int, FocusKind>{
     0x0001: FocusKind.manual,
@@ -157,21 +160,51 @@ class SonySettings {
     0x8005: FocusKind.auto,
     0x8006: FocusKind.directManual,
   };
-  static const _drive = <int, DriveKind>{0x0001: DriveKind.single, 0x0002: DriveKind.continuous};
-  // Sony's file-format values are not verified on hardware.
-  static const _file = <int, FileKind>{1: FileKind.jpeg, 2: FileKind.raw, 3: FileKind.rawJpeg};
 
-  /// ExposureProgramMode wire values (1-based); unverified on hardware.
-  static String? _exposureMode(int? code) => switch (code) {
-    1 => 'M',
-    2 => 'P',
-    3 => 'A',
-    4 => 'S',
-    5 || 6 => 'P*',
-    8 => 'AUTO',
-    9 => 'AUTO+',
-    31 => '视频 P',
-    32 => '视频 A',
-    _ => null,
-  };
+  /// StillCaptureMode. Newer bodies send a uint32 whose low 16 bits are the old uint16
+  /// value (0x00010002 = continuous Hi, 0x00018012 = Lo): only the low half says which.
+  static DriveKind? _driveKind(int raw) {
+    final low = raw & 0xffff;
+    if (low == 0x0001) return DriveKind.single;
+    if (low == 0x0002 || (low >= 0x8010 && low <= 0x8017)) return DriveKind.continuous;
+    if (low >= 0x8003 && low <= 0x8005) return DriveKind.timer;
+    return null;
+  }
+
+  /// Image file format (D253, uint8) as AlphaWire lists it: 1 RAW, 2 RAW + JPEG, 3 JPEG.
+  /// 4 (RAW + HEIF) and 5 (HEIF) have no label here and read as "other".
+  static const _file = <int, FileKind>{1: FileKind.raw, 2: FileKind.rawJpeg, 3: FileKind.jpeg};
+
+  /// ExposureProgramMode. Newer bodies send a uint32 (0x00020003 = A), older ones a uint16
+  /// (3 = A): the low 16 bits name the mode in both (AlphaWire tables). 8, 9, 31 and 32 are
+  /// this app's earlier guesses and stay readable.
+  /// The camera's exposure-mode name for a raw value (null when unknown).
+  static String? exposureModeText(int? code) => _exposureMode(code);
+
+  static bool isMovieMode(int? code) => _isMovie(code);
+
+  static String? _exposureMode(int? code) {
+    if (code == null) return null;
+    return switch (code & 0xffff) {
+      1 => 'M',
+      2 => 'P',
+      3 => 'A',
+      4 => 'S',
+      5 || 6 => 'P*',
+      0x8000 || 8 => 'AUTO',
+      0x8001 || 9 => 'AUTO+',
+      31 || 0x8050 || 0x8059 => '视频 P',
+      32 || 0x8051 || 0x805a => '视频 A',
+      0x8052 || 0x805b => '视频 S',
+      0x8053 || 0x805c => '视频 M',
+      0x8054 || 0x805d => '视频 AUTO',
+      _ => null,
+    };
+  }
+
+  static bool _isMovie(int? code) {
+    if (code == null) return false;
+    final low = code & 0xffff;
+    return low == 31 || low == 32 || (low >= 0x8050 && low <= 0x8054) || (low >= 0x8059 && low <= 0x805d);
+  }
 }
