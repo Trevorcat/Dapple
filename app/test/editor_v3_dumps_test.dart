@@ -133,6 +133,11 @@ void main() {
       await tapK(t, 'toolbar-more');
       await shot(t, 'phone360_${m}_more_menu');
     });
+    testWidgets('changed dot on a non-current dock item $m', (t) async {
+      await openScene(t, phone360, dark: dark);
+      await tapK(t, 'dock-${EGroup.color}');
+      await shot(t, 'phone360_${m}_dock_changed_noncurrent');
+    });
     testWidgets('toast with undo $m', (t) async {
       final (app, _) = await openScene(t, phone360, dark: dark);
       app.showToast('已还原为自动结果', actionLabel: '撤销', onAction: () {});

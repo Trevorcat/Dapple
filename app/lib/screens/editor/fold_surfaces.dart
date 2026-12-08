@@ -307,17 +307,17 @@ FoldSurfaceRects foldSurfaceRects(
   if (!column) {
     final r = p.info;
     final categories = Rect.fromLTWH(r.left, r.top, r.width, catsH);
-    final header = Rect.fromLTWH(
-      r.left,
-      math.max(categories.bottom, r.bottom - headerH - Sp.s),
-      r.width,
-      headerH,
-    );
+    // the title row and its readout stand directly under the categories; the histogram takes the height that is left, down to the
+    // card's bottom margin (step C: no empty band under the readout)
+    final header = Rect.fromLTWH(r.left, categories.bottom + Sp.xs, r.width, headerH);
+    // the readout's 48 dp touch line is taller than its words: the histogram (not interactive) starts inside that line's empty lower
+    // part, so the text and the plot are one block
+    final histTop = header.bottom - 12;
     final hist = Rect.fromLTRB(
       r.left + Sp.l,
-      categories.bottom + Sp.m,
+      histTop,
       r.right - Sp.l,
-      math.max(categories.bottom + Sp.m, header.top - Sp.xs),
+      math.max(histTop, r.bottom - Sp.m),
     );
     return FoldSurfaceRects(r, p.work, hist, categories, header, 0);
   }

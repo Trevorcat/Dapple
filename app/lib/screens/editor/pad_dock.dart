@@ -63,6 +63,7 @@ class PadDock extends StatelessWidget {
         // a ceramic capsule; the items sit in a well inside it and one raised block slides between them (selection.md)
         return CeramicSurface(
           radius: kFloatBarRadius,
+          overChild: false,
           padding: const EdgeInsets.all(kDockPad),
           child: iw * n <= cons.maxWidth - 2 * kDockPad + 0.5 ? row : SizedBox(width: cons.maxWidth - 2 * kDockPad, child: SingleChildScrollView(scrollDirection: Axis.horizontal, child: row)),
         );
@@ -95,6 +96,7 @@ class DockRow extends StatelessWidget {
         const wellR = kFloatBarRadius - kDockPad;
         return CeramicWell(
           radius: wellR,
+          overChild: false,
           child: Stack(children: [
             Positioned.fill(
               child: AnimatedOpacity(

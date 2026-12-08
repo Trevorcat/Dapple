@@ -50,6 +50,10 @@ const double kPanelFixedH = kPanelHandleH + kHeaderH + kPanelTopGap + kPanelBott
 /// be wider than tall).
 const double kPadComfortH = 236, kPadMinH = 150;
 
+/// The least a pad may shrink to in a window that has no more height (the wide, low window; the workbench of the unfolded screen):
+/// the 28 dp knob, its 44 dp hit area and the edge words still fit; below this the body scrolls. Not fixed in the docs: chosen at 96 dp.
+const double kPadLowMinH = 96;
+
 /// The least height the photo keeps visible above the panel in a window too low for both (the panel gives way, never the photo).
 const double kMinPhotoH = 80;
 
@@ -310,7 +314,7 @@ class PanelBodyOf extends StatelessWidget {
       // height inside a clipped, scrollable viewport instead of overflowing (docs/design/foldables.md has the real layout for it)
       final actions = local && localActionsShown(ctl.local);
       final horizontal = FoldPadLayout.of(context);
-      final padNeed = horizontal > .99 ? math.max(kPadMinH, bc.maxWidth - 2 * Sp.m + 48 + Sp.m) : kPadMinH;
+      final padNeed = horizontal > .99 ? math.max(kPadLowMinH, bc.maxWidth - 2 * Sp.m + 48 + Sp.m) : kPadLowMinH;
       final need = (ctl.itemised ? kRadarContentH : (actions ? 72.0 : padNeed)) + kPanelTopGap + kPanelBottomPad;
       if (side && bc.maxHeight >= need) return body;
       // Keep this scroll host mounted while fold surfaces morph through shorter heights.

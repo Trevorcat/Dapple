@@ -89,6 +89,9 @@ class CeramicLook {
                 BoxShadow(color: Color(0x4D000000), blurRadius: 6, offset: Offset(0, 2)),
               ]
             : [
+                // the prototype's own values (0 1 2 .18, 0 2 6 .08) leave the white block 1.26:1 against the groove; a hairline of shade
+                // hugging the edge (the knob's trick, softer) makes the shape read without touching the colours (step C)
+                BoxShadow(color: _lo.withValues(alpha: 0.30), blurRadius: 1, spreadRadius: 0.5),
                 BoxShadow(color: _lo.withValues(alpha: 0.18), blurRadius: 2, offset: const Offset(0, 1)),
                 BoxShadow(color: _lo.withValues(alpha: 0.08), blurRadius: 6, offset: const Offset(0, 2)),
               ],
@@ -126,11 +129,17 @@ class MatSurface extends StatelessWidget {
     this.end = Alignment.bottomCenter,
     this.outline,
     this.moves = true,
+    this.overChild = true,
     this.padding,
     this.child,
   });
   final double radius;
   final CeramicLook look;
+
+  /// Whether the inner shadows and the glint are painted over the child (default: the glaze's edge light lies over what stands on it) or
+  /// under it. Under is for a surface whose child carries marks that must keep their own colour (the dock's red changed dot was
+  /// washed pink by the capsule's white glint).
+  final bool overChild;
 
   /// Whether the surface itself moves (down, smaller) when pressed; false when a parent applies [pressTransform] to the whole control.
   final bool moves;
@@ -152,6 +161,17 @@ class MatSurface extends StatelessWidget {
     final t = press.clamp(0.0, 1.0);
     final flat = outline != null; // high contrast: no gradient, no glint
     final colors = flat ? [look.colors[look.colors.length ~/ 2]] : look.colors;
+    final insets = InsetShadowPainter(
+      shape: shape,
+      shadows: [
+        for (final s in look.inner) s.scaled(1 - t),
+        if (t > 0) for (final s in look.down) s.scaled(t),
+      ],
+      glint: flat ? 0 : look.glint * (1 - t),
+      glintRadius: radius,
+      dim: dim * t,
+      outline: outline,
+    );
     Widget body = DecoratedBox(
       position: DecorationPosition.background,
       decoration: ShapeDecoration(
@@ -161,17 +181,8 @@ class MatSurface extends StatelessWidget {
         shadows: t == 0 ? look.outer : [for (final s in look.outer) BoxShadow(color: s.color.withValues(alpha: s.color.a * (1 - t)), blurRadius: s.blurRadius, offset: s.offset)],
       ),
       child: CustomPaint(
-        foregroundPainter: InsetShadowPainter(
-          shape: shape,
-          shadows: [
-            for (final s in look.inner) s.scaled(1 - t),
-            if (t > 0) for (final s in look.down) s.scaled(t),
-          ],
-          glint: flat ? 0 : look.glint * (1 - t),
-          glintRadius: radius,
-          dim: dim * t,
-          outline: outline,
-        ),
+        painter: overChild ? null : insets,
+        foregroundPainter: overChild ? insets : null,
         child: padding == null ? child : Padding(padding: padding!, child: child),
       ),
     );
@@ -181,9 +192,10 @@ class MatSurface extends StatelessWidget {
 
 /// Glazed ceramic (see [CeramicLook.surface]).
 class CeramicSurface extends StatelessWidget {
-  const CeramicSurface({super.key, required this.radius, this.smooth = true, this.press = 0, this.padding, this.child});
+  const CeramicSurface({super.key, required this.radius, this.smooth = true, this.press = 0, this.overChild = true, this.padding, this.child});
   final double radius;
   final bool smooth;
+  final bool overChild;
   final double press;
   final EdgeInsetsGeometry? padding;
   final Widget? child;
@@ -196,6 +208,7 @@ class CeramicSurface extends StatelessWidget {
         look: CeramicLook.surface(c),
         smooth: smooth,
         press: press,
+        overChild: overChild,
         outline: c.highContrast ? c.text : null,
         padding: padding,
         child: child);
@@ -204,8 +217,9 @@ class CeramicSurface extends StatelessWidget {
 
 /// The groove (well). [press] sinks a cell inside it: 1 dp down, scale 97 % (motion.md 1).
 class CeramicWell extends StatelessWidget {
-  const CeramicWell({super.key, required this.radius, this.smooth = true, this.press = 0, this.moves = true, this.padding, this.child});
+  const CeramicWell({super.key, required this.radius, this.smooth = true, this.press = 0, this.moves = true, this.overChild = true, this.padding, this.child});
   final double radius;
+  final bool overChild;
   final bool smooth;
   final double press;
   final bool moves;
@@ -223,6 +237,7 @@ class CeramicWell extends StatelessWidget {
         dropDp: 1,
         pressScale: 0.97,
         moves: moves,
+        overChild: overChild,
         outline: c.highContrast ? c.text : null,
         padding: padding,
         child: child);

@@ -224,11 +224,12 @@ class FoldInfo extends StatelessWidget {
           final room = cons.maxHeight - headerH - Sp.s;
           if (headerOnly) return Padding(padding: const EdgeInsets.only(top: Sp.s), child: header);
           if (room < Sp.m + Sp.xs + 24) return SingleChildScrollView(physics: const ClampingScrollPhysics(), child: Padding(padding: const EdgeInsets.only(top: Sp.s), child: header));
+          // the title row and its readout sit directly under the categories; the histogram takes the height that is left, down to the
+          // card's bottom margin, so no empty band stands under the readout (step C: a fixed header above a flexible plot)
           return Column(children: [
-            Expanded(child: Padding(padding: const EdgeInsets.fromLTRB(Sp.l, Sp.m, Sp.l, 0), child: HistogramCard(ctl: ctl))),
             const SizedBox(height: Sp.xs),
             header,
-            const SizedBox(height: Sp.s),
+            Expanded(child: Padding(padding: const EdgeInsets.fromLTRB(Sp.l, Sp.xs, Sp.l, Sp.m), child: HistogramCard(ctl: ctl))),
           ]);
         });
       },
@@ -407,7 +408,7 @@ class FoldColumn extends StatelessWidget {
             final stripH = strip ? toolStripH(r.width - 16) : 0.0;
             const handleBand = 10.0;
             final catsH = padDockH(textScale);
-            final bodyMin = kPadMinH + kPanelTopGap + kPanelBottomPad;
+            final bodyMin = kPadLowMinH + kPanelTopGap + kPanelBottomPad;
             final sideH = PanelHeader.heightOf(textScale: textScale, side: true, subTappable: true, lines: lines) + Sp.xs;
             final compH = PanelHeader.heightOf(textScale: textScale, side: false, lines: lines);
             final h = cons.maxHeight;

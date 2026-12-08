@@ -1576,12 +1576,12 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
                       item('还原为自动结果', const ValueKey('menu-restore'), () {
                         close();
                         app.restoreAuto(id);
-                      }, danger: true, sub: '清除所有调整，含裁切和局部区域'),
+                      }, sub: '清除所有调整，含裁切和局部区域'), // undoable (C3): normal text colour, only the irreversible item is red
                       // to 最近删除 with an undo toast (C2); only the permanent delete below asks
                       item('删除这张', const ValueKey('menu-trash'), () async {
                         close();
                         if (await app.trashPhotos([ph]) && mounted && context.mounted) Navigator.of(context).pop();
-                      }, danger: true),
+                      }),
                       item('彻底删除…', const ValueKey('menu-delete'), () {
                         close();
                         final route = ModalRoute.of(context);
