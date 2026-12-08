@@ -1,5 +1,8 @@
-package com.dapple.dapple
+package com.dapple.dapple.receiver
 
+import com.dapple.dapple.R
+import com.dapple.dapple.LocalAddresses
+import com.dapple.dapple.CameraOriginals
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager

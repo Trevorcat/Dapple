@@ -4,8 +4,8 @@ import Network
 import NetworkExtension
 
 /// Temporary camera Wi-Fi only. Never creates a phone hotspot or logs credentials.
-final class DappleSonyWifiConnection {
-    private let leases = DappleSonyWifiLeaseGuard.processShared
+final class CameraWifiConnection {
+    private let leases = CameraWifiLeaseGuard.processShared
     private var leaseId: String?
     private let addresses: () -> [[String: String]]
     private let event: ([String: String]) -> Void

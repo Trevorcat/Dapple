@@ -75,7 +75,7 @@
         </provider>
         <!-- Camera FTP receiver (dataSync: the user's own photos are being transferred). -->
         <service
-            android:name=".FtpService"
+            android:name=".receiver.FtpService"
             android:exported="false"
             android:foregroundServiceType="dataSync"/>
         <!-- Don't delete the meta-data below.

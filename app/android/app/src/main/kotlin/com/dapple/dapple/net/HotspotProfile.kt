@@ -16,11 +16,13 @@ internal class HotspotProfileStore(
     private val read: () -> HotspotCredentials?,
     private val write: (HotspotCredentials) -> Unit,
     private val legacy: () -> HotspotCredentials?,
+    /** The identity under the storage key of the first release; copied to the current key once. */
+    private val previous: () -> HotspotCredentials? = { null },
     private val generate: () -> HotspotCredentials,
 ) {
     fun loadOrCreate(): HotspotCredentials {
         read()?.let { return it.validated() }
-        val chosen = (legacy() ?: generate()).validated()
+        val chosen = (previous() ?: legacy() ?: generate()).validated()
         write(chosen)
         return chosen
     }

@@ -1,4 +1,4 @@
-package com.dapple.dapple
+package com.dapple.dapple.receiver
 
 import java.io.Closeable
 import java.net.ServerSocket

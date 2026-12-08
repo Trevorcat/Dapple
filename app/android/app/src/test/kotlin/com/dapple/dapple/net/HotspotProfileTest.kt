@@ -25,6 +25,20 @@ class HotspotProfileTest {
         assertSame(legacy, store().loadOrCreate())
     }
 
+    @Test fun identityStoredUnderTheFirstReleasesKeyIsCopiedToTheCurrentKeyOnce() {
+        var saved: HotspotCredentials? = null
+        val old = HotspotCredentials("Dapple-from-first-release", "old-password")
+        var writes = 0
+        fun store() = HotspotProfileStore(
+            read = { saved }, write = { saved = it; writes++ }, legacy = { error("Must prefer the previous key") },
+            previous = { old }, generate = { error("Must not create a new AP") },
+        )
+        assertSame(old, store().loadOrCreate())
+        assertSame(old, saved)
+        assertSame(old, store().loadOrCreate())
+        assertEquals(1, writes)
+    }
+
     @Test fun newInstallationGeneratesAndPersistsExactlyOneIdentity() {
         var saved: HotspotCredentials? = null
         var generated = 0

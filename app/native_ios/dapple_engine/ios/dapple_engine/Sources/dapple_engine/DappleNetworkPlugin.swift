@@ -3,10 +3,10 @@ import Flutter
 import Foundation
 
 /// Channel 'dapple/net': local addresses and camera Wi-Fi leases (split out of
-/// the Sony BLE plugin; the code is moved, not rewritten).
+/// the BLE plugin; the code is moved, not rewritten).
 final class DappleNetworkPlugin: NSObject, FlutterStreamHandler {
     private var sink: FlutterEventSink?
-    private lazy var cameraWifi = DappleSonyWifiConnection(addresses: Self.addresses) { [weak self] value in
+    private lazy var cameraWifi = CameraWifiConnection(addresses: Self.addresses) { [weak self] value in
         self?.sink?(value)
     }
 

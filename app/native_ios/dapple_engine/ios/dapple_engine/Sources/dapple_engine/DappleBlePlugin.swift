@@ -239,6 +239,8 @@ final class DappleBlePlugin: NSObject, FlutterStreamHandler, CBCentralManagerDel
         finish(error == nil && c.isNotifying == expectedNotify ? nil : self.error("gatt_notify", "Camera notification subscription failed"))
     }
 
+    // "dapple.sony" is the Keychain service of the first release (it held only Sony credentials). The string
+    // is persisted data: it must keep its byte value or stored credentials are lost.
     private func secret(_ method: String, _ args: [String: Any], _ result: FlutterResult) {
         guard let key = args["key"] as? String, !key.isEmpty else { result(error("args", "A secret key is required")); return }
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,

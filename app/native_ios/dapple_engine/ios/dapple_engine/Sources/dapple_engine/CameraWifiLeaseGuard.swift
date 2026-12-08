@@ -2,9 +2,9 @@ import Foundation
 
 /// A cancelled system join may still complete. Keep its apply slot until then,
 /// so cleanup from that request cannot remove a newer request's configuration.
-final class DappleSonyWifiLeaseGuard {
+final class CameraWifiLeaseGuard {
     // Multiple Flutter engines still share one app's NEHotspot configuration.
-    static let processShared = DappleSonyWifiLeaseGuard()
+    static let processShared = CameraWifiLeaseGuard()
     private(set) var current: String?
     private(set) var applying: String?
 

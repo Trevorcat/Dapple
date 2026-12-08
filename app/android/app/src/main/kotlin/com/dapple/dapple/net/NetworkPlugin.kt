@@ -1,5 +1,6 @@
 package com.dapple.dapple
 
+import com.dapple.dapple.receiver.FtpBus
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
@@ -209,6 +210,14 @@ class NetworkPlugin(private val activity: Activity, messenger: BinaryMessenger, 
                 HotspotCredentials(saved.getString("ssid"), saved.getString("password"))
             }
         },
+        previous = {
+            // One-time migration: the first release stored the identity under a brand-named key. It is copied to
+            // HOTSPOT_PROFILE_KEY by loadOrCreate (the old entry is left in place, so a downgrade still finds it).
+            secrets.read(PREVIOUS_HOTSPOT_PROFILE_KEY)?.let { raw ->
+                val saved = JSONObject(raw)
+                HotspotCredentials(saved.getString("ssid"), saved.getString("password"))
+            }
+        },
         write = { credentials ->
             secrets.write(HOTSPOT_PROFILE_KEY, JSONObject().put("ssid", credentials.ssid).put("password", credentials.password).toString())
         },
@@ -252,9 +261,10 @@ class NetworkPlugin(private val activity: Activity, messenger: BinaryMessenger, 
     }
     companion object {
         private const val PERMISSION_REQUEST = 7514
+        private const val HOTSPOT_PROFILE_KEY = "camera.hotspot.stable.v1"
         // Storage names written by the first release (it only knew one brand). Kept byte for byte so the hotspot choice,
         // the capability cache and the pre-driver profile of a phone that already paired keep working.
-        private const val HOTSPOT_PROFILE_KEY = "sony.hotspot.stable.v1"
+        private const val PREVIOUS_HOTSPOT_PROFILE_KEY = "sony.hotspot.stable.v1"
         private const val CAPABILITY_PREFS = "sony_platform_capabilities"
         private const val LEGACY_PROFILE_KEY = "sony.alpha7rv.profile.v1"
     }

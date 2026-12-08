@@ -1,4 +1,4 @@
-package com.dapple.dapple
+package com.dapple.dapple.receiver
 
 import java.io.BufferedReader
 import java.io.File

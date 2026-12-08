@@ -1,9 +1,9 @@
 import XCTest
 @testable import dapple_engine
 
-final class SonyWifiLeaseGuardTests: XCTestCase {
+final class CameraWifiLeaseGuardTests: XCTestCase {
     func testCancelledApplyMustSettleBeforeAnotherJoin() {
-        let guardState = DappleSonyWifiLeaseGuard()
+        let guardState = CameraWifiLeaseGuard()
         let old = guardState.begin()!
         XCTAssertEqual(guardState.release(old), old)
         XCTAssertNil(guardState.begin())
@@ -12,7 +12,7 @@ final class SonyWifiLeaseGuardTests: XCTestCase {
     }
 
     func testOldReleaseAndCallbackCannotAffectNewLease() {
-        let guardState = DappleSonyWifiLeaseGuard()
+        let guardState = CameraWifiLeaseGuard()
         let old = guardState.begin()!
         XCTAssertTrue(guardState.settleApply(old))
         guardState.release(old)
@@ -24,7 +24,7 @@ final class SonyWifiLeaseGuardTests: XCTestCase {
     }
 
     func testExplicitStopIsIdempotentAndRejectsLateCompletion() {
-        let guardState = DappleSonyWifiLeaseGuard()
+        let guardState = CameraWifiLeaseGuard()
         let id = guardState.begin()!
         XCTAssertNotNil(guardState.release())
         XCTAssertNil(guardState.release())
