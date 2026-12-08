@@ -1,6 +1,6 @@
 // Generates the paper texture tiles (docs/design/ui/material.md 1.4) from the recipe of the design repository's `paper.js`:
 // a cloud-like base (fractal noise), short random fibres, and a fine grain, as a tileable image. Two tiles, light and dark, drawn at
-// 2x (520 px for 260 dp) so they stay sharp on dense screens.
+// 1x (260 px for 260 dp); colour 6 bit and alpha 7 bit so both files stay under 300 KB together.
 //
 //   dart run tool/gen_paper_texture.dart      (from app/; writes assets/design/paper_light.png and paper_dark.png)
 //
@@ -12,7 +12,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 const int w = 260; // logical tile size
-const int s = 2; // supersampling = output scale
+const int s = 1; // output scale (1 keeps both PNGs under 300 KB together; the tile is drawn at 1 px per dp)
 const int px = w * s;
 
 class Opt {
@@ -153,9 +153,9 @@ Uint8List encode(Float32List c) {
       final i = (y * px + x) * 4;
       final a = c[i + 3];
       for (var k = 0; k < 3; k++) {
-        raw.addByte(a <= 0 ? 0 : ((c[i + k] / a).clamp(0.0, 1.0) * 255).round());
+        raw.addByte(a <= 0 ? 0 : (((c[i + k] / a).clamp(0.0, 1.0) * 63).round() * 255 ~/ 63)); // 6-bit colour: invisible under this alpha, halves the PNG
       }
-      raw.addByte((a.clamp(0.0, 1.0) * 255).round());
+      raw.addByte(((a.clamp(0.0, 1.0) * 127).round() * 255 ~/ 127)); // 7-bit alpha
     }
   }
   final out = BytesBuilder();

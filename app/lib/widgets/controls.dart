@@ -449,7 +449,7 @@ class DCheckbox extends StatelessWidget {
             radius: 7,
             on: value,
             thin: true,
-            child: Center(child: DIcon(DI.check, size: size - 6, color: c.glaze.on.ink, stroke: 3.4)),
+            child: value ? Center(child: DIcon(DI.check, size: size - 6, color: c.glaze.on.ink, stroke: 3.4)) : null,
           ),
         ),
       ]),
