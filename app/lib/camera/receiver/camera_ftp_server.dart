@@ -50,6 +50,7 @@ class CameraFtpServer implements FtpBackend {
     _emit(FtpEvent('state', running: _listener != null, error: _error));
   }
 
+  @override
   void clearError() {
     if (_error == null) return;
     _error = null;

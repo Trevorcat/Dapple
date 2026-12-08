@@ -164,7 +164,7 @@ class AppState extends ChangeNotifier {
   set ftpBackend(FtpBackend value) => receiver.backend = value;
   @visibleForTesting
   bool ftpPlatform = Platform.isAndroid || Platform.isIOS;
-  late final FtpIngestSource ftpSource = FtpIngestSource(ftpBackend);
+  late final FtpIngestSource ftpSource = FtpIngestSource(ftpBackend, events: receiver.events);
   StreamSubscription<FtpEvent>? _ftpSub;
   CameraSession? _camera;
   /// Existing camera state for status widgets; reading it has no native effects.
@@ -2721,7 +2721,9 @@ class AppState extends ChangeNotifier {
 
   Future<void> initFtp() async {
     if (isDemo || !ftpPlatform) return;
-    _ftpSub ??= ftpBackend.events.listen(_onFtpEvent, onError: (Object e) => ingestLog('FTP event stream failed: $e'));
+    // The receiver is the one subscriber of the backend; ingest listens to what it publishes.
+    receiver.attach(onError: (Object e) => ingestLog('FTP event stream failed: $e'));
+    _ftpSub ??= receiver.events.listen(_onFtpEvent);
     await refreshFtpStatus();
     if (settings.ftpEnabled && !ftpRunning) await setFtpEnabled(true, persist: false);
     await scanFtpInbox();
@@ -2757,7 +2759,6 @@ class AppState extends ChangeNotifier {
 
   void _onFtpEvent(FtpEvent e) {
     if (_ftpClosed) return;
-    receiver.applyEvent(e);
     switch (e.type) {
       // Receiver state events: the receiver folds them in (see _onReceiverChanged).
       case 'state':
@@ -2833,7 +2834,10 @@ class AppState extends ChangeNotifier {
   }
 
   @visibleForTesting
-  void simulateFtpEventForTest(FtpEvent event) => _onFtpEvent(event);
+  void simulateFtpEventForTest(FtpEvent event) {
+    receiver.applyEvent(event);
+    _onFtpEvent(event);
+  }
 
   /// Adds everything the service finished receiving that the library does not know yet.
   Future<void> scanFtpInbox() {

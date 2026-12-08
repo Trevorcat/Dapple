@@ -2,8 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../net/trace.dart';
 import '../net/local_network.dart';
-import 'camera_ftp_server.dart';
 import 'ftp_backend.dart';
 
 /// Login the camera uses to upload, taken from the user's settings.
@@ -77,7 +77,7 @@ class ReceiverState {
 /// files into the library stays with the app.
 class PhotoReceiver extends ChangeNotifier {
   PhotoReceiver({
-    required this.backend,
+    required FtpBackend backend,
     required this.credentials,
     required this.network,
     this.demo = _never,
@@ -86,10 +86,24 @@ class PhotoReceiver extends ChangeNotifier {
     this.blockedReason,
     this.describeError,
     this.toast,
-  });
+  }) : _backend = backend; // ignore: prefer_initializing_formals
   static bool _never() => false;
 
-  FtpBackend backend;
+  FtpBackend _backend;
+  FtpBackend get backend => _backend;
+
+  /// Swapping the backend (tests, platform wiring before start) moves the one
+  /// event subscription to the new backend.
+  set backend(FtpBackend value) {
+    if (identical(_backend, value)) return;
+    _backend = value;
+    if (_sub != null) {
+      unawaited(_sub!.cancel());
+      _sub = null;
+      attach(onError: _onError);
+    }
+  }
+
   final LocalNetwork network;
   final ReceiverCredentials Function() credentials;
   final bool Function() demo;
@@ -111,8 +125,34 @@ class PhotoReceiver extends ChangeNotifier {
   StreamSubscription<FtpEvent>? _sub;
   bool _closed = false;
 
-  /// Transfer events of the backend, for the app's ingest.
-  Stream<FtpEvent> get events => backend.events;
+  void Function(Object error)? _onError;
+
+  // The one event path: this receiver is the only subscriber of the backend's
+  // events. It folds state events into [state] and re-publishes every event on
+  // [events], which the app's ingest listens to (nothing else subscribes to
+  // the backend).
+  final StreamController<FtpEvent> _events = StreamController<FtpEvent>.broadcast();
+
+  /// Every backend event, after the receiver has folded it into its state.
+  Stream<FtpEvent> get events => _events.stream;
+
+  /// Starts consuming the backend's events (idempotent). [onError] hears
+  /// stream failures.
+  void attach({void Function(Object error)? onError}) {
+    _onError = onError ?? _onError;
+    _sub ??= _backend.events.listen(publish, onError: (Object e, StackTrace st) {
+      traceSwallowed('PhotoReceiver.events', e, st);
+      _onError?.call(e);
+    });
+  }
+
+  /// Folds [e] into the state and publishes it on [events]: what the backend
+  /// subscription does for every event (tests and demo call it directly).
+  void publish(FtpEvent e) {
+    if (_closed) return;
+    applyEvent(e);
+    _events.add(e);
+  }
 
   void _set(ReceiverState next) {
     _state = next;
@@ -137,10 +177,6 @@ class PhotoReceiver extends ChangeNotifier {
       addresses: addresses,
     ),
   );
-
-  void listen({void Function(Object error)? onError}) {
-    _sub ??= backend.events.listen(applyEvent, onError: onError);
-  }
 
   /// Folds a backend event into the state; refreshes from the backend where the
   /// event only says something changed.
@@ -183,7 +219,7 @@ class PhotoReceiver extends ChangeNotifier {
 
   Future<void> refresh() async {
     try {
-      final st = await backend.status();
+      final st = await _backend.status();
       _set(
         _state.copyWith(
           running: st.running,
@@ -195,52 +231,94 @@ class PhotoReceiver extends ChangeNotifier {
           root: st.root,
         ),
       );
-    } catch (_) {}
+    } catch (e, st) {
+      traceSwallowed('PhotoReceiver.refresh', e, st);
+      _set(_state.copyWith(error: describeError?.call(e) ?? '$e'));
+    }
   }
 
+  // ------------------------------------------------------------ lifecycle
+  // Start/stop requests are serialised and coalesced: while one is being
+  // applied, newer requests replace each other (only the latest on/off intent
+  // counts) and run right after it. Every caller's future completes when the
+  // queue has drained, so nobody is silently dropped.
+  bool? _pendingOn;
+  bool? _persistOn; // the user's latest remembered choice not yet written
+  bool? _lastIntentOn;
+  Future<void>? _worker;
+
   /// Turns the receiver on or off. [persist] remembers the choice.
-  Future<void> setEnabled(bool on, {bool persist = true}) async {
+  Future<void> setEnabled(bool on, {bool persist = true}) {
     final blocked = on ? blockedReason?.call() : null;
     if (blocked != null) {
       _set(_state.copyWith(error: blocked));
       toast?.call(blocked);
-      return;
+      return Future.value();
     }
-    if (_state.busy) return;
+    _pendingOn = on;
+    _lastIntentOn = on;
+    if (persist) _persistOn = on;
+    return _worker ??= _drain();
+  }
+
+  Future<void> _drain() async {
+    await null; // the caller stores this future before any of the body runs
     _set(_state.copyWith(busy: true));
     try {
-      if (persist) await persistEnabled?.call(on);
-      if (demo()) {
-        _set(_state.copyWith(running: on));
-        return;
+      while (_pendingOn != null) {
+        final on = _pendingOn!;
+        _pendingOn = null;
+        await _apply(on);
       }
-      try {
-        if (on) {
-          await beforeStart?.call();
-          final c = credentials();
-          await backend.start(port: c.port, user: c.user, pass: c.password);
-          await Future<void>.delayed(const Duration(milliseconds: 400));
-        } else {
-          await backend.stop();
-          await Future<void>.delayed(const Duration(milliseconds: 200));
-        }
-      } catch (e) {
-        _set(_state.copyWith(error: describeError?.call(e) ?? '$e'));
-        toast?.call('无法启动相机无线接收');
-      }
-      await refresh();
     } finally {
+      _worker = null;
       _set(_state.copyWith(busy: false));
     }
   }
 
-  /// Applies a changed password to a running receiver.
-  Future<void> restart() async {
-    if (_state.running && !demo()) await setEnabled(true, persist: false);
+  Future<void> _apply(bool on) async {
+    final remember = _persistOn;
+    _persistOn = null;
+    try {
+      if (remember != null) await persistEnabled?.call(remember);
+    } catch (e, st) {
+      traceSwallowed('PhotoReceiver.persist', e, st);
+    }
+    if (demo()) {
+      _set(_state.copyWith(running: on));
+      return;
+    }
+    try {
+      if (on) {
+        await beforeStart?.call();
+        final c = credentials();
+        await _backend.start(port: c.port, user: c.user, pass: c.password);
+        await Future<void>.delayed(const Duration(milliseconds: 400));
+      } else {
+        await _backend.stop();
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+      }
+    } catch (e) {
+      _set(_state.copyWith(error: describeError?.call(e) ?? '$e'));
+      toast?.call('无法启动相机无线接收');
+    }
+    await refresh();
+  }
+
+  /// Applies a changed password to a running receiver: starts it again with
+  /// the new credentials, unless the latest intent is to be off.
+  Future<void> restart() {
+    final wantOn = _worker != null ? _lastIntentOn == true : _state.running;
+    if (!wantOn || demo()) return _worker ?? Future.value();
+    return setEnabled(true, persist: false);
   }
 
   /// Starts the receiver if needed and reports where the camera should upload.
+  /// Waits for a start/stop in flight first.
   Future<ReceiverInfo> acquire() async {
+    while (_worker != null) {
+      await _worker;
+    }
     final wasRunning = _state.running;
     if (!_state.running) await setEnabled(true);
     await refresh();
@@ -260,8 +338,7 @@ class PhotoReceiver extends ChangeNotifier {
   Future<void> pause() => setEnabled(false, persist: false);
 
   void clearError() {
-    final b = backend;
-    if (b is CameraFtpServer) b.clearError();
+    _backend.clearError();
     _set(_state.copyWith(error: null));
   }
 
@@ -269,6 +346,7 @@ class PhotoReceiver extends ChangeNotifier {
   void dispose() {
     _closed = true;
     unawaited(_sub?.cancel());
+    unawaited(_events.close());
     super.dispose();
   }
 }

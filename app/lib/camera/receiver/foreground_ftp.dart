@@ -24,6 +24,8 @@ class ForegroundFtp implements FtpBackend {
   int _generation = 0;
 
   @override
+  void clearError() {}
+  @override
   Stream<FtpEvent> get events => _events.stream;
   @override
   Future<void> start({

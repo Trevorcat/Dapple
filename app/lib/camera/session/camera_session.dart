@@ -17,7 +17,7 @@ import '../core/camera_driver.dart';
 import '../core/camera_registry.dart';
 import '../vendors/vendors.dart';
 import '../core/secret_store.dart';
-import '../core/trace.dart';
+import '../net/trace.dart';
 import 'paired_cameras.dart';
 import '../viewfinder/viewfinder_controller.dart';
 

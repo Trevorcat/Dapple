@@ -55,6 +55,8 @@ class LocalFtpBackend implements FtpBackend {
   }
 
   @override
+  void clearError() {}
+  @override
   Stream<FtpEvent> get events => _events.stream;
   void _emit(FtpEvent e) => _events.add(e);
   @override

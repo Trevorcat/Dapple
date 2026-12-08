@@ -205,6 +205,8 @@ class NullFtpBackend implements FtpBackend {
   Future<List<IncomingFile>> listInbox() async => const [];
   @override
   Stream<FtpEvent> get events => const Stream.empty();
+  @override
+  void clearError() {}
 }
 
 class NullVideoPlatform implements VideoPlatform {

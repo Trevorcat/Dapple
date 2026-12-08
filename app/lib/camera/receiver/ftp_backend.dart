@@ -90,6 +90,9 @@ abstract class FtpBackend {
   Future<FtpStatus> status();
   Future<List<IncomingFile>> listInbox();
   Stream<FtpEvent> get events;
+
+  /// Forgets a sticky error the backend reports (default: none to forget).
+  void clearError() {}
 }
 
 class ChannelFtpBackend implements FtpBackend {
@@ -153,6 +156,8 @@ class ChannelFtpBackend implements FtpBackend {
     ];
   }
 
+  @override
+  void clearError() {}
   @override
   Stream<FtpEvent> get events => _events;
 

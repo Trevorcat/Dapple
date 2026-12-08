@@ -64,6 +64,8 @@ class _NoBackend implements FtpBackend {
   Future<void> stop() async {}
   @override
   Future<FtpStatus> status() async => FtpStatus();
+  @override
+  void clearError() {}
 }
 
 
@@ -160,7 +162,7 @@ SessionParts sessionParts({
       peers: initialReceiverStatus.peers,
     );
   }
-  receiverEvents?.listen(photoReceiver.applyEvent);
+  receiverEvents?.listen(photoReceiver.publish);
   final profiles = PairedCameraStore(secrets, legacy: legacyProfiles);
   final resolver =
       networkService ??

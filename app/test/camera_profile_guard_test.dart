@@ -1,4 +1,3 @@
-import 'package:dapple/camera/session/camera_session.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'support/camera_fakes.dart';

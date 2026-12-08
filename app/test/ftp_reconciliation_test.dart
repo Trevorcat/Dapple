@@ -30,6 +30,8 @@ class InboxBackend implements FtpBackend {
   }
 
   @override
+  void clearError() {}
+  @override
   Stream<FtpEvent> get events => const Stream.empty();
   @override
   Future<FtpStatus> status() async => FtpStatus();

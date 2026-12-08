@@ -9,8 +9,13 @@ import 'ingest.dart';
 /// Camera uploads over FTP: the foreground service writes finished files (never partial ones) into its inbox;
 /// this source lists them and signals every completed upload.
 class FtpIngestSource implements IngestSource {
-  FtpIngestSource(this.backend);
+  // ignore: prefer_initializing_formals
+  FtpIngestSource(this.backend, {Stream<FtpEvent>? events}) : _events = events;
   final FtpBackend backend;
+
+  /// The receiver's published events (the one subscriber of the backend);
+  /// the backend's own stream is used only when none is given (tests).
+  final Stream<FtpEvent>? _events;
 
   @override
   String get id => 'ftp';
@@ -32,7 +37,7 @@ class FtpIngestSource implements IngestSource {
 
   @override
   Stream<void> get changes =>
-      backend.events.where((e) => e.type == 'done').map((_) {});
+      (_events ?? backend.events).where((e) => e.type == 'done').map((_) {});
 }
 
 /// Where a RAW and a JPEG of the same exposure meet: same name without extension (DSC01234.ARW / DSC01234.JPG).
