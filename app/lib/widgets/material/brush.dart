@@ -1,6 +1,7 @@
 // The brush stroke of motion (docs/design/ui/motion.md 2; MAT-07): an indicator crossing cells and a knob gliding to a new value
 // follow `BrushCurve` (slow start, fast middle, blunt end), and the indicator leaves a dry-brush trail behind it. Dragging is never
 // animated: it follows the finger 1:1. Reduce motion: the state switches at once.
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import '../../theme/tokens.dart';
@@ -77,9 +78,12 @@ class _Streak {
 /// Paints the dry-brush trail of one move. [t] is the trail's own progress 0..1 (it lasts 1.15 x the indicator's time); [right] is
 /// the direction; [span] the number of cells under the trail (distance + 1). Colour = the raised-ceramic gradient, peak opacity 0.55.
 class DryBrushTrail extends CustomPainter {
-  DryBrushTrail({required this.t, required this.right, required this.span, required this.top, required this.bottom});
+  DryBrushTrail({required this.t, required this.right, required this.span, required this.top, required this.bottom, this.vertical = false});
   final double t;
   final bool right;
+
+  /// The move runs down the track (right = down): the same trail, painted turned a quarter.
+  final bool vertical;
   final int span;
   final Color top, bottom;
 
@@ -112,8 +116,15 @@ class DryBrushTrail extends CustomPainter {
   }
 
   @override
-  void paint(Canvas canvas, Size size) {
+  void paint(Canvas canvas, Size box) {
     if (t <= 0 || t >= 1) return;
+    var size = box;
+    if (vertical) {
+      size = Size(box.height, box.width);
+      canvas.save();
+      canvas.translate(box.width, 0);
+      canvas.rotate(math.pi / 2);
+    }
     final (leadPct, tailPct, op) = _at(t, 100 / span);
     if (op <= 0) return;
     final left = (right ? tailPct : leadPct) / 100 * size.width;
@@ -128,17 +139,21 @@ class DryBrushTrail extends CustomPainter {
       canvas.drawRect(Rect.fromLTWH(r.x * sx, r.y * sy, r.w * sx, r.h * sy), p);
     }
     canvas.restore();
+    if (vertical) canvas.restore();
   }
 
   @override
-  bool shouldRepaint(DryBrushTrail old) => old.t != t || old.right != right || old.span != span;
+  bool shouldRepaint(DryBrushTrail old) => old.t != t || old.right != right || old.span != span || old.vertical != vertical;
 }
 
 /// The sliding raised block under a row of [count] equal cells, with its dry-brush trail. Fill the track with it (a
 /// `Positioned.fill` in a Stack under the labels). It moves 370 ms + 60 ms per cell crossed along the brush curve.
 class BrushIndicator extends StatefulWidget {
-  const BrushIndicator({super.key, required this.count, required this.index, required this.radius, this.inset = 3, this.gap = 0});
+  const BrushIndicator({super.key, required this.count, required this.index, required this.radius, this.inset = 3, this.gap = 0, this.vertical = false});
   final int count, index;
+
+  /// The cells are stacked top to bottom (a vertical dock): the block slides down/up instead of left/right.
+  final bool vertical;
 
   /// Corner radius of the raised block (the inner radius, concentric with the track).
   final double radius;
@@ -201,9 +216,9 @@ class _BrushIndicatorState extends State<BrushIndicator> with TickerProviderStat
     final c = context.c;
     final look = CeramicLook.raised(c);
     return LayoutBuilder(builder: (context, cons) {
-      final inner = cons.maxWidth - 2 * widget.inset;
-      final cell = inner / widget.count;
-      final h = cons.maxHeight - 2 * widget.inset;
+      final v = widget.vertical;
+      final cell = ((v ? cons.maxHeight : cons.maxWidth) - 2 * widget.inset) / widget.count;
+      final cross = (v ? cons.maxWidth : cons.maxHeight) - 2 * widget.inset;
       return AnimatedBuilder(
         animation: Listenable.merge([_move, _trail]),
         builder: (context, _) {
@@ -212,21 +227,21 @@ class _BrushIndicatorState extends State<BrushIndicator> with TickerProviderStat
           return Stack(clipBehavior: Clip.none, children: [
             if (_trail.isAnimating && !c.highContrast)
               Positioned(
-                left: widget.inset + lo * cell,
-                width: spanCells * cell,
-                top: widget.inset,
-                height: h,
+                left: v ? widget.inset : widget.inset + lo * cell,
+                width: v ? cross : spanCells * cell,
+                top: v ? widget.inset + lo * cell : widget.inset,
+                height: v ? spanCells * cell : cross,
                 child: IgnorePointer(
                   child: CustomPaint(
-                    painter: DryBrushTrail(t: _trail.value, right: _right, span: spanCells, top: look.colors.first, bottom: look.colors.last),
+                    painter: DryBrushTrail(t: _trail.value, right: _right, span: spanCells, top: look.colors.first, bottom: look.colors.last, vertical: v),
                   ),
                 ),
               ),
             Positioned(
-              left: widget.inset + pos * cell + widget.gap / 2,
-              width: cell - widget.gap,
-              top: widget.inset,
-              height: h,
+              left: v ? widget.inset : widget.inset + pos * cell + widget.gap / 2,
+              width: v ? cross : cell - widget.gap,
+              top: v ? widget.inset + pos * cell + widget.gap / 2 : widget.inset,
+              height: v ? cell - widget.gap : cross,
               child: IgnorePointer(child: CeramicRaised(radius: widget.radius)),
             ),
           ]);

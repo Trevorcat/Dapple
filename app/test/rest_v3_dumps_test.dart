@@ -46,7 +46,7 @@ class _FailApp extends AppState {
   @override
   Future<String> exportJpeg(Photo ph, {int? longEdge, String? cropOverride, bool hdr = false, bool? stripLocation, bool wideGamut = false}) async {
     final first = editable.where((p) => p.status == PhotoStatus.done).take(3).toList();
-    if (first.length > 1 && first[1].id == ph.id) throw Exception('磁盘空间不足');
+    if (first.length > 1 && first[1].id == ph.id) throw Exception('No space left on device');
     return '/demo/${ph.id}.jpg';
   }
 }

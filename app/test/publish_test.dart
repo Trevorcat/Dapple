@@ -429,7 +429,7 @@ void main() {
       // nothing was handed over; the card is in the page and names the photo and the reason
       expect(fake.shared, isNull);
       expect(find.byKey(const ValueKey('publish-failed')), findsOneWidget);
-      expect(find.textContaining('第 2 张没导出成功：disk full'), findsOneWidget);
+      expect(find.textContaining('第 2 张：存储空间不足。'), findsOneWidget);
       expect(find.text('1 张没导出成功，其余 2 张已导出'), findsOneWidget);
       expect(app.exported, [ids[0], ids[1], ids[2]]);
       // retry exports only the failed one, then the whole set goes to the share sheet in the original order

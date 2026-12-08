@@ -40,10 +40,11 @@ void main() {
     CameraCapabilitiesBuilder? caps,
     bool fail = false,
     bool frame = true,
+    List<Duration>? delays,
   }) async {
     setWindow(t, size);
     await loadTestFonts();
-    final rig = Rig(settings: settings);
+    final rig = Rig(settings: settings, reconnectDelays: delays ?? const [Duration(milliseconds: 5), Duration(milliseconds: 5)]);
     if (fail) rig.networkError = StateError('x');
     await t.pumpWidget(RepaintBoundary(
       key: shotKey,
@@ -219,6 +220,21 @@ void main() {
     await t.tap(find.byKey(const ValueKey('viewfinder-retry')));
     await t.pump(const Duration(milliseconds: 100));
     expect(rig.networkOpens, 2);
+  });
+
+  testWidgets('reconnecting: a named state, the attempt we are on, one action; the last picture stays dimmed', (t) async {
+    final rig = await open(t, phone412, delays: const [Duration(seconds: 30), Duration(seconds: 30)]);
+    expect(rig.controller.value.phase, ViewfinderPhase.streaming);
+    rig.link.source.addError(StateError('dropped'));
+    await t.runAsync(() => rig.until(() => rig.controller.value.phase == ViewfinderPhase.reconnecting));
+    await t.pump(const Duration(milliseconds: 100));
+    expect(find.textContaining('正在重新连接（第 1 次）'), findsOneWidget);
+    expect(find.byKey(const ValueKey('viewfinder-image')), findsOneWidget);
+    expect(find.byKey(const ValueKey('viewfinder-retry')), findsOneWidget);
+    expect(find.textContaining(RegExp('PTP|SSDP|BLE|CC0B|dropped')), findsNothing);
+    await camShot(t, 'vf_reconnecting_phone412');
+    await t.pumpWidget(const SizedBox());
+    await t.pump(const Duration(seconds: 40));
   });
 
   testWidgets('waiting for the first frame', (t) async {

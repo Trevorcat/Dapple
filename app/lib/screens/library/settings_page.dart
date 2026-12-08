@@ -37,7 +37,7 @@ class SettingsPage extends StatefulWidget {
 /// Shown on 关于 (keep in step with pubspec.yaml).
 const kAppVersion = '1.0.0';
 
-const _cats = ['相机', '相机无线接收', '自动处理', '发布', '编辑', '关于'];
+const _cats = ['相机与相册', '接收设置', '自动处理', '发布', '编辑', '关于'];
 
 class _SettingsPageState extends State<SettingsPage> {
   late int _cat = app.usesDesktopFiles ? 1 : 0;

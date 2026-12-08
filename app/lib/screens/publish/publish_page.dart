@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../../model/catalog.dart';
 import '../../models.dart';
+import '../../services/export_error.dart';
 import '../../services/share_service.dart';
 import '../../state/app_state.dart';
 import '../../theme/tokens.dart';
@@ -14,7 +15,6 @@ import '../../widgets/material/ceramic.dart';
 import '../../widgets/material/ceramic_dialogs.dart';
 import '../../widgets/material/paper.dart';
 import '../../widgets/photo_art.dart';
-import '../../widgets/tile_grid.dart';
 import 'publish_done_page.dart';
 
 /// Opens the publish sheet for [ids] (in order). Resolves when the whole flow closes; true when the
@@ -72,7 +72,8 @@ class _PublishPageState extends State<PublishPage> {
   // gallery). Valid only for the options in [_exportKey] and the hand-off kind in [_exportFallback]; any change of option clears it.
   final Map<String, String> _exported = {};
   // Photo id -> why it did not come out. Shown in the page (the failure card and a marked thumbnail), not only in a toast.
-  final Map<String, String> _failed = {};
+  final Map<String, ExportFailure> _failed = {};
+  bool _failDetails = false;
   String _exportKey = '';
   bool _exportFallback = false;
 
@@ -310,17 +311,10 @@ class _PublishPageState extends State<PublishPage> {
               longEdge: _size, cropOverride: _ratio, hdr: _hdr && _hdrAvailable, stripLocation: _strip, wideGamut: _p3 && _p3Available);
         }
       } catch (e) {
-        _failed[ph.id] = _reason(e);
+        _failed[ph.id] = classifyExportError(e);
       }
       progress.value = (i + 1) / todo.length;
     }
-  }
-
-  static String _reason(Object e) {
-    var t = e.toString().replaceFirst(RegExp(r'^(Exception|StateError|Error): '), '').trim();
-    if (t.isEmpty) return '没有给出原因';
-    if (t.length > 60) t = '${t.substring(0, 60)}…';
-    return t;
   }
 
   // ------------------------------------------------------------ build
@@ -481,35 +475,49 @@ class _PublishPageState extends State<PublishPage> {
     );
   }
 
+  /// A single choice (selection.md): the options sit flat in one well and the chosen one is the raised white-ceramic block with a bold label.
   Widget _presetGrid() {
     final c = context.c;
+    final big = MediaQuery.textScalerOf(context).scale(15) / 15 > 1.3; // two columns once the text is large
+    final cols = big ? 2 : 3;
+    final th = (60 * math.max(1.0, MediaQuery.textScalerOf(context).scale(15) / 15 * 0.92)).toDouble();
+    Widget cell(Preset p) {
+      final on = p == _preset;
+      return Semantics(
+        button: true,
+        selected: on,
+        label: '${p.name}，${p.spec}',
+        excludeSemantics: true,
+        child: GestureDetector(
+          key: ValueKey('preset-${p.id}'),
+          behavior: HitTestBehavior.opaque,
+          onTap: () => _pick(p),
+          child: SizedBox(
+            height: th,
+            child: Stack(children: [
+              if (on) const Positioned.fill(child: CeramicRaised(radius: MatRadii.tile - 2)),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: Column(mainAxisAlignment: MainAxisAlignment.center, crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text(p.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: T.body(c.text, w: on ? FontWeight.w600 : FontWeight.w400)),
+                  Text(p.spec.split(' · ').first, maxLines: 1, overflow: TextOverflow.ellipsis, style: T.small(c.text2)),
+                ]),
+              ),
+            ]),
+          ),
+        ),
+      );
+    }
+    final rows = <Widget>[];
+    for (var i = 0; i < presets.length; i += cols) {
+      rows.add(Row(children: [
+        for (var j = i; j < i + cols; j++) Expanded(child: j < presets.length ? cell(presets[j]) : const SizedBox.shrink()),
+      ]));
+    }
     return Semantics(
       label: '平台预设',
       container: true,
-      child: LayoutBuilder(builder: (context, cons) {
-        // two columns once the text is large (three would cut the platform names)
-        final big = MediaQuery.textScalerOf(context).scale(15) / 15 > 1.3;
-        final w = TileGrid.tileWidth(cons.maxWidth, big ? 2 : 3, max: double.infinity);
-        // the tile grows with the text size (at 200 % the two lines no longer fit in 64 dp)
-        final th = (64 * math.max(1.0, MediaQuery.textScalerOf(context).scale(15) / 15 * 0.92)).toDouble();
-        // the shared tile (audit U7): text tiles; the chosen preset is the raised block
-        return TileGrid(alignment: WrapAlignment.start, children: [
-          for (final p in presets)
-            DTile(
-              key: ValueKey('preset-${p.id}'),
-              label: p.name,
-              // one item (the ratio), not the whole spec: a long second item was cut off on a small phone
-              note: p.spec.split(' · ').first,
-              alignStart: true,
-              fill: c.surface,
-              width: w,
-              height: th,
-              state: p == _preset ? TileState.selected : TileState.normal,
-              semantics: '${p.name}，${p.spec}',
-              onTap: () => _pick(p),
-            ),
-        ]);
-      }),
+      child: CeramicWell(radius: MatRadii.card - 2, moves: false, padding: const EdgeInsets.all(4), child: Column(children: rows)),
     );
   }
 
@@ -560,9 +568,16 @@ class _PublishPageState extends State<PublishPage> {
     final ps = _photos;
     final rows = <Widget>[];
     for (var i = 0; i < ps.length; i++) {
-      final why = _failed[ps[i].id];
-      if (why == null) continue;
-      rows.add(Padding(padding: const EdgeInsets.only(top: 2), child: Text('第 ${i + 1} 张没导出成功：$why', style: T.smallL(c.paperText))));
+      final f = _failed[ps[i].id];
+      if (f == null) continue;
+      rows.add(Padding(
+          padding: const EdgeInsets.only(top: 2),
+          child: Text('第 ${i + 1} 张：${f.reason}。${f.hint}', key: ValueKey('failed-row-$i'), style: T.smallL(c.paperText))));
+      if (_failDetails) {
+        rows.add(Padding(
+            padding: const EdgeInsets.only(top: 1),
+            child: Text('详情：${f.detail}', maxLines: 3, overflow: TextOverflow.ellipsis, style: T.cap(c.paperText.withValues(alpha: .7)))));
+      }
     }
     final ok = ps.length - _failed.length;
     return Semantics(
@@ -585,6 +600,7 @@ class _PublishPageState extends State<PublishPage> {
         const SizedBox(height: 8),
         Wrap(spacing: 8, children: [
           IntrinsicWidth(child: ActionChip32('重试这 ${_failed.length} 张', key: const ValueKey('failed-retry'), onPressed: () => _run(_exportFallback))),
+          IntrinsicWidth(child: ActionChip32(_failDetails ? '收起详情' : '详情', key: const ValueKey('failed-details'), onPressed: () => setState(() => _failDetails = !_failDetails))),
           if (ok > 0) IntrinsicWidth(child: ActionChip32('跳过，只发其余 $ok 张', key: const ValueKey('failed-skip'), onPressed: _skipFailed)),
         ]),
       ]),

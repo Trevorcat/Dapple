@@ -26,8 +26,8 @@ class DockEntry {
 }
 
 /// A ceramic capsule of parameter items (selection.md): the items sit in a well and one raised block marks the open one (value over
-/// label). Horizontal, the block slides with the brush curve (370 ms + 60 ms per cell, dry-brush trail); in the side column it fades in
-/// behind the item. An item that cannot be set stays at 38 %.
+/// label). The block slides with the brush curve (370 ms + 60 ms per cell, dry-brush trail), across the dock or down the side column.
+/// An item that cannot be set stays at 38 %.
 class ParamDock extends StatelessWidget {
   const ParamDock({
     super.key,
@@ -69,17 +69,15 @@ class ParamDock extends StatelessWidget {
       child: CeramicWell(
         radius: wellR,
         overChild: false,
-        child: vertical
-            ? Column(mainAxisSize: MainAxisSize.min, children: items)
-            : Stack(children: [
+        child: Stack(children: [
                 Positioned.fill(
                   child: AnimatedOpacity(
                     opacity: idx < 0 ? 0 : 1,
                     duration: const Duration(milliseconds: 150),
-                    child: BrushIndicator(key: const ValueKey('param-indicator'), count: entries.length, index: idx < 0 ? 0 : idx, radius: wellR - 3),
+                    child: BrushIndicator(key: const ValueKey('param-indicator'), count: entries.length, index: idx < 0 ? 0 : idx, radius: wellR - 3, vertical: vertical),
                   ),
                 ),
-                Row(children: [for (final i in items) Expanded(child: i)]),
+                if (vertical) Column(mainAxisSize: MainAxisSize.min, children: items) else Row(children: [for (final i in items) Expanded(child: i)]),
               ]),
       ),
     );
@@ -109,14 +107,6 @@ class _DockItem extends StatelessWidget {
         child: Opacity(
           opacity: entry.settable ? 1 : .38,
           child: Stack(children: [
-            // vertical: the raised block of the open item (horizontal: the sliding indicator of the dock)
-            if (vertical)
-              Positioned.fill(
-                child: Padding(
-                  padding: const EdgeInsets.all(3),
-                  child: AnimatedOpacity(opacity: on ? 1 : 0, duration: const Duration(milliseconds: 150), child: CeramicRaised(radius: MatRadii.dock - 4 - 3)),
-                ),
-              ),
             Container(
               constraints: BoxConstraints(minHeight: compact ? 52 : 56, minWidth: vertical ? 72 : 48),
               padding: const EdgeInsets.symmetric(horizontal: Sp.xs, vertical: Sp.xs),

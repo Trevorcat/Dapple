@@ -31,7 +31,8 @@ class ViewfinderCanvas extends StatelessWidget {
   String? get _line => switch (state.phase) {
     ViewfinderPhase.idle || ViewfinderPhase.connecting => '正在连接 $brand',
     ViewfinderPhase.waitingForFrame => '等待取景画面',
-    ViewfinderPhase.reconnecting => '正在重新连接',
+    // the picture stays (dimmed) and the count is honest: the attempt we are on, not a made-up total
+    ViewfinderPhase.reconnecting => '连接中断，正在重新连接（第 ${state.reconnectAttempt < 1 ? 1 : state.reconnectAttempt} 次）',
     ViewfinderPhase.failed => state.message ?? '取景没有连上',
     ViewfinderPhase.streaming => null,
   };
@@ -89,11 +90,11 @@ class ViewfinderCanvas extends StatelessWidget {
                           )
                         else
                           Text(spaced(line), key: const ValueKey('viewfinder-line'), textAlign: TextAlign.center, style: T.body(c.text2)),
-                        if (state.phase == ViewfinderPhase.failed) ...[
+                        if (state.phase == ViewfinderPhase.failed || state.phase == ViewfinderPhase.reconnecting) ...[
                           const SizedBox(height: Sp.l),
                           SizedBox(
                             width: 160,
-                            child: SecondaryButton('重试', key: const ValueKey('viewfinder-retry'), onPressed: onRetry),
+                            child: SecondaryButton(state.phase == ViewfinderPhase.failed ? '重试' : '立即重试', key: const ValueKey('viewfinder-retry'), onPressed: onRetry),
                           ),
                         ],
                       ],
