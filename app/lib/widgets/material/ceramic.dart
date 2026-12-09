@@ -89,9 +89,8 @@ class CeramicLook {
                 BoxShadow(color: Color(0x4D000000), blurRadius: 6, offset: Offset(0, 2)),
               ]
             : [
-                // the prototype's own values (0 1 2 .18, 0 2 6 .08) leave the white block 1.26:1 against the groove; a hairline of shade
-                // hugging the edge (the knob's trick, softer) makes the shape read without touching the colours (step C)
-                BoxShadow(color: _lo.withValues(alpha: 0.30), blurRadius: 1, spreadRadius: 0.5),
+                // the prototype's raiseSh as it is (0 1 2 .18, 0 2 6 .08), per the owner's 2026-12-09 decision: the extra edge hairline added
+                // in step C is gone, the block reads by its white-to-groove step and the soft shadow
                 BoxShadow(color: _lo.withValues(alpha: 0.18), blurRadius: 2, offset: const Offset(0, 1)),
                 BoxShadow(color: _lo.withValues(alpha: 0.08), blurRadius: 6, offset: const Offset(0, 2)),
               ],
