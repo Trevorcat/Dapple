@@ -635,14 +635,29 @@ class PadCursor extends StatefulWidget {
 
 class _PadCursorState extends State<PadCursor> with TickerProviderStateMixin {
   late BrushGlide _x, _y;
+  late final GlideSlot _slot;
   late final AnimationController _grow = AnimationController(vsync: this, duration: const Duration(milliseconds: 150));
 
   @override
   void initState() {
     super.initState();
     final v = widget.source.view;
-    _x = BrushGlide(this, value: v.x);
-    _y = BrushGlide(this, value: v.y);
+    // a copy replacing another (the category changed) starts where that one stood and glides to its own value
+    _slot = GlideSlot.open('pad-cursor', () => [_x.value, _y.value]);
+    final from = _slot.start;
+    _x = BrushGlide(this, value: from?[0] ?? v.x);
+    _y = BrushGlide(this, value: from?[1] ?? v.y);
+    if (from != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        if (_slot.replaced) {
+          _sync();
+        } else {
+          _x.jump(widget.source.view.x);
+          _y.jump(widget.source.view.y);
+        }
+      });
+    }
     widget.source.changes.addListener(_sync);
     widget.drag.addListener(_held);
   }
@@ -682,6 +697,7 @@ class _PadCursorState extends State<PadCursor> with TickerProviderStateMixin {
 
   @override
   void dispose() {
+    _slot.close('pad-cursor');
     widget.source.changes.removeListener(_sync);
     widget.drag.removeListener(_held);
     _x.dispose();
@@ -717,12 +733,23 @@ class _StripView extends StatefulWidget {
 }
 
 class _StripViewState extends State<_StripView> with TickerProviderStateMixin {
-  late final BrushGlide _a = BrushGlide(this, value: widget.source.view.a);
+  late final GlideSlot _slot = GlideSlot.open('strip', () => [_a.value]);
+  late final BrushGlide _a = BrushGlide(this, value: _slot.start?[0] ?? widget.source.view.a);
   late final AnimationController _press = AnimationController(vsync: this, duration: MatMotion.pressDown, reverseDuration: MatMotion.pressUp);
 
   @override
   void initState() {
     super.initState();
+    if (_slot.start != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        if (_slot.replaced) {
+          _sync();
+        } else {
+          _a.jump(widget.source.view.a);
+        }
+      });
+    }
     widget.source.changes.addListener(_sync);
     widget.drag.addListener(_held);
   }
@@ -751,6 +778,7 @@ class _StripViewState extends State<_StripView> with TickerProviderStateMixin {
 
   @override
   void dispose() {
+    _slot.close('strip');
     widget.source.changes.removeListener(_sync);
     widget.drag.removeListener(_held);
     _a.dispose();

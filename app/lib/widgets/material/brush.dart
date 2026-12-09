@@ -250,3 +250,34 @@ class _BrushIndicatorState extends State<BrushIndicator> with TickerProviderStat
     });
   }
 }
+
+/// Carries a control's shown value to the copy that replaces it. The editor builds a new pad and strength bar when the category
+/// changes; the prototype keeps one pad whose handle glides to the new category's value (0.46 s, brush curve). The new copy opens a
+/// slot, starts where the old one stood and glides to its own value; if the old one turns out to be still on screen (a second pad,
+/// not a replacement) it jumps to its own value after the frame instead.
+class GlideSlot {
+  GlideSlot._(this.values, this.prior, this.start);
+  final List<double> Function() values;
+  final GlideSlot? prior;
+
+  /// Where the control that this one replaces was standing when it was built (null: nothing to carry).
+  final List<double>? start;
+  bool _gone = false;
+
+  static final Map<String, GlideSlot> _open = {};
+
+  static GlideSlot open(String name, List<double> Function() values) {
+    final prior = _open[name];
+    final s = GlideSlot._(values, prior, prior == null || prior._gone ? null : prior.values());
+    _open[name] = s;
+    return s;
+  }
+
+  /// True when the control this one replaced is gone after the first frame (a replacement, so the glide stands).
+  bool get replaced => prior != null && prior!._gone;
+
+  void close(String name) {
+    _gone = true;
+    if (identical(_open[name], this)) _open.remove(name);
+  }
+}
