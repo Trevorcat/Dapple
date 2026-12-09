@@ -95,6 +95,7 @@ SEL-02：下列状态可以同时存在，不以一个 `active` 代表。
 - 未做（页面改版时做）：坞 `DockItem`（`screens/editor/pad_dock.dart`）还是旧画法，色已随 `DC` 换；坞里“已改动”的点要换成 `ChangedDot`（6 dp 红琉璃、无白圈，件已写）。飞白遮罩、内阴影的开销、暗色亮边的画法都未在设备上看。
 
 - **坞（步骤 B，2026-12-08 已接入）**：`pad_dock.dart` 的 `DockRow`：陶瓷胶囊（`PadDock`，半径 30、内边距 4）里一个凹槽（`CeramicWell`，26）、一个 `BrushIndicator`（23，离边 3）和五个 `DockItem`；折叠版式的类别行（`FoldCatGrid`）用同一个 `DockRow`（没有外层胶囊），所以“同一个 DockItem”不变。与文档的差别：文档写胶囊圆角 26、项圆角 21，按负责人的任务说明改成整圆胶囊套凹槽（半径 30 / 26 / 23 同心，高仍是 60）。当前项字与图标用 `ceramic.raisedText`、字重 600（项目的字重规则不许 > 600，文档写“加粗”按 600）；已改动 = `ChangedDot`（6 dp 红琉璃，无白圈）；局部的区域数是同色小数字。按住弹出盘面时凸起块跟着被按的那项走。没有选中项（面板全关）时凸起块淡出。`PadSwitch`（局部的光线 / 颜色 / 质地）与 `AddRemoveSwitch` 是凹槽 + `BrushIndicator`；区域芯片：当前 = `CeramicRaised`，其它 = `CeramicWell`，当前且开启在左上角多一枚 8 dp tertiary 琉璃点；`PanelChip` 与磁贴 `DTile`：未选陶瓷 / 凹槽，开 = tertiary 琉璃，当前 = 凸起白瓷。区域芯片的长按“看范围”仍是自己的手势，没套 `Pressable`，所以没有按压下沉。
+- **坞对齐原型（2026-12-09，设备截图反馈）**：`PadDock` 去掉外层陶瓷胶囊，坞本身就是凹槽（`DockRow` = `CeramicWell`，半径 26、内边距 5，高 64，字号随系统字体放大时在 `capsuleH` 上加 4）舞台上只有“凹槽 + 一块凸起”两层，与原型 `.dock.well` 一致；不再有胶囊，所以坞下面不垫任何层（坞浮在舞台色上，舞台色就是页面底色）。凸起块离边 5、半径 21（同心），`BrushIndicator(inset: 0)` 放在凹槽的内边距里。宽度算法：五项平分“宽 − 2×5”，只有每项不足 48 dp 才横向滚动（旧版用 `maxWidth/5` 乘 5 项超出内宽，误入滚动分支，右端被切平）。飞白拖尾与凸起块一起被凹槽的形状裁住。当前项字色 200 ms 渐变（`TweenAnimationBuilder`），字重 600 随之切换（实测中文字重切换不引起版面跳动）；“已改动”红点 7 dp，在项顶下 9 dp、中心右 10 dp（原型 9 dp 对应 22 dp 图标，这里图标 24），200 ms 以 cubic-bezier(.2,.8,.3,1) 放大出现，复位时立即消失；字号保持 12（中文最小 12，原型 11 不用）。运笔曲线与拖尾关键帧与原型逐点相同（`editor_dock_motion_test.dart` 有数值检查）。证据：`app/test/goldens/dock_motion/{before,after}_*`。
 
 ## 示例与反例
 

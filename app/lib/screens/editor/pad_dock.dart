@@ -12,10 +12,11 @@ import '../../model/pad_model.dart';
 import '../../model/params.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/controls.dart' show ChangedDot, kHit;
-import '../../widgets/float_bar.dart' show capsuleH, kFloatBarRadius;
+import '../../widgets/float_bar.dart' show capsuleH;
 import '../../widgets/icons.dart';
 import '../../widgets/material/brush.dart';
 import '../../widgets/material/ceramic.dart';
+import '../../widgets/material/smooth_shape.dart';
 import 'editor_controller.dart';
 import '../../model/local_pad.dart' show localStripPercent, localUiOf;
 import 'pad_widgets.dart';
@@ -47,37 +48,22 @@ class PadDock extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final dh = padDockH(MediaQuery.textScalerOf(context).scale(15) / 15);
+    // the dock IS the well, standing straight on the stage (prototype `.dock.well`): no ceramic capsule under it
     return ListenableBuilder(
       listenable: Listenable.merge([ctl.wm, ctl.app.editTick, ctl.hold, ctl.local]),
-      builder: (context, _) => LayoutBuilder(builder: (context, cons) {
-        final n = padDockOrder.length;
-        // five items of at least 48 dp (the touch target, guidelines 6); a still narrower window scrolls the dock (guidelines 15.2.2)
-        // rather than shrinking the items
-        final iw = (cons.maxWidth / n).clamp(kHit, 76.0).toDouble();
-        final dh = padDockH(MediaQuery.textScalerOf(context).scale(15) / 15);
-        final row = SizedBox(
-          width: iw * n,
-          height: dh - 2 * kDockPad,
-          child: DockRow(ctl: ctl, itemKey: (g) => ValueKey('dock-$g')),
-        );
-        // a ceramic capsule; the items sit in a well inside it and one raised block slides between them (selection.md)
-        return CeramicSurface(
-          radius: kFloatBarRadius,
-          overChild: false,
-          padding: const EdgeInsets.all(kDockPad),
-          child: iw * n <= cons.maxWidth - 2 * kDockPad + 0.5 ? row : SizedBox(width: cons.maxWidth - 2 * kDockPad, child: SingleChildScrollView(scrollDirection: Axis.horizontal, child: row)),
-        );
-      }),
+      builder: (context, _) => SizedBox(height: dh, child: DockRow(ctl: ctl, itemKey: (g) => ValueKey('dock-$g'))),
     );
   }
 }
 
-/// Space between the dock capsule's edge and its well.
-const double kDockPad = 4;
+/// The dock's padding (well edge to raised block, all round) and corner radius; the block's radius is concentric (26 - 5 = 21).
+const double kDockPad = 5, kDockRadius = 26;
 
 /// The well of the five categories with the one raised indicator that slides under the current one (370 ms + 60 ms per cell, the
-/// brush curve, a dry-brush trail behind it). The phone's dock and the fold layouts' category row are both this, so the item is the same
-/// everywhere. Fills the height it is given.
+/// brush curve, a dry-brush trail behind it clipped to the well). The phone's dock and the fold layouts' category row are both this, so the
+/// item is the same everywhere. Fills the size it is given; the items fill the width inside the padding, and only a window too narrow
+/// for five 48 dp items scrolls.
 class DockRow extends StatelessWidget {
   const DockRow({super.key, required this.ctl, required this.itemKey, this.holdToAdjust = true});
   final EditorController ctl;
@@ -93,23 +79,33 @@ class DockRow extends StatelessWidget {
         final held = ctl.hold.value?.cat;
         var idx = held == null ? -1 : padDockOrder.indexWhere((g) => PadCatX.ofGroup(g) == held);
         if (idx < 0) idx = padDockOrder.indexWhere((g) => ctl.wm.windowOf(g) != null);
-        const wellR = kFloatBarRadius - kDockPad;
-        return CeramicWell(
-          radius: wellR,
-          overChild: false,
-          child: Stack(children: [
+        final n = padDockOrder.length;
+        return LayoutBuilder(builder: (context, cons) {
+          final content = Stack(children: [
             Positioned.fill(
               child: AnimatedOpacity(
                 opacity: idx < 0 ? 0 : 1,
                 duration: const Duration(milliseconds: 150),
-                child: BrushIndicator(key: const ValueKey('dock-indicator'), count: padDockOrder.length, index: idx < 0 ? 0 : idx, radius: wellR - 3),
+                child: BrushIndicator(key: const ValueKey('dock-indicator'), count: n, index: idx < 0 ? 0 : idx, radius: kDockRadius - kDockPad, inset: 0),
               ),
             ),
             Row(children: [
               for (final g in padDockOrder) Expanded(child: KeyedSubtree(key: itemKey(g), child: DockItem(ctl: ctl, group: g, holdToAdjust: holdToAdjust))),
             ]),
-          ]),
-        );
+          ]);
+          final scrolls = (cons.maxWidth - 2 * kDockPad) / n < kHit - 0.5;
+          return CeramicWell(
+            radius: kDockRadius,
+            overChild: false,
+            child: SmoothClip(
+              radius: kDockRadius,
+              child: Padding(
+                padding: const EdgeInsets.all(kDockPad),
+                child: scrolls ? SingleChildScrollView(scrollDirection: Axis.horizontal, child: SizedBox(width: kHit * n, child: content)) : content,
+              ),
+            ),
+          );
+        });
       },
     );
   }
@@ -242,9 +238,11 @@ class _DockItemState extends State<DockItem> {
   }
 }
 
-/// What a dock item shows: the icon over the word; selected = `accentSoft` ground and `accent` (guidelines 10.2); greyed = the icon at
-/// 38 % (the word stays readable); at the icon's top right corner a 6 dp `accent` dot when the category is changed from its default, or
-/// the number of areas ([count], 局部). Static: nothing in it follows a value while it is dragged.
+/// What a dock item shows: the icon over the word; the current item's icon and word cross-fade from `text2` to the block's ink over
+/// 200 ms (prototype `transition: color .2s`) while the block travels to it, the word going bold; greyed = the icon at 38 % (the word
+/// stays readable). A category changed from its default carries the 7 dp red glaze dot at top 9, 9 dp right of the item's centre, which
+/// scales in over 200 ms on (.2, .8, .3, 1) (it appears when the category becomes changed, and goes at once when it is reset) (the prototype's 9 dp is for a 22 dp icon; 10 dp here for the 24 dp icon); 局部 shows the number of areas at the icon's corner instead ([count]). Static: nothing in it
+/// follows a value while it is dragged.
 class DockItemFace extends StatelessWidget {
   const DockItemFace({super.key, required this.icon, required this.label, this.on = false, this.dim = false, this.changed = false, this.count, this.iconSize = 24, this.iconKey, this.markKey});
   final DI icon;
@@ -254,43 +252,67 @@ class DockItemFace extends StatelessWidget {
   final double iconSize;
   final Key? iconKey, markKey;
 
+  static const Duration fade = Duration(milliseconds: 200);
+  static const Curve dotCurve = Cubic(.2, .8, .3, 1);
+
   @override
   Widget build(BuildContext context) {
     final c = context.c;
-    // the current item stands on the raised white-ceramic block: its icon and word in the block's own ink, the word bold
-    final fg = on ? c.ceramic.raisedText : c.text2;
     final k = iconSize / 24;
-    Widget? mark;
-    if (count != null) {
-      mark = Text('$count', key: markKey, maxLines: 1, textScaler: TextScaler.noScaling,
-          style: _scaled(T.mini(fg, w: FontWeight.w600), k).copyWith(height: 1, fontFeatures: const [FontFeature.tabularFigures()]));
-    } else if (changed) {
-      mark = ChangedDot(key: markKey, size: 6 * k);
-    }
-    return Center(
-      // the column sits 1 dp below the centre (10 dp above the icon, 8 below the label), as in the float bar
-      child: Column(mainAxisAlignment: MainAxisAlignment.center, mainAxisSize: MainAxisSize.min, children: [
-        SizedBox(height: 2 * k),
-        SizedBox(
-          width: iconSize,
-          height: iconSize,
-          child: Stack(clipBehavior: Clip.none, children: [
-            Opacity(opacity: dim && !on ? 0.38 : 1, child: DIcon(icon, key: iconKey, size: iconSize, color: fg)),
-            if (mark != null) Positioned(left: iconSize + k, top: -1 * k, child: mark),
+    final d = (MediaQuery.maybeDisableAnimationsOf(context) ?? false) ? Duration.zero : fade;
+    return TweenAnimationBuilder<Color?>(
+      tween: ColorTween(end: on ? c.ceramic.raisedText : c.text2),
+      duration: d,
+      builder: (context, fg0, _) {
+        final fg = fg0 ?? c.text2;
+        Widget? mark;
+        if (count != null) {
+          mark = Text('$count', key: markKey, maxLines: 1, textScaler: TextScaler.noScaling,
+              style: _scaled(T.mini(fg, w: FontWeight.w600), k).copyWith(height: 1, fontFeatures: const [FontFeature.tabularFigures()]));
+        }
+        return Stack(alignment: Alignment.center, fit: StackFit.expand, children: [
+          // the column sits 1 dp below the centre (10 dp above the icon, 8 below the label), as in the float bar
+          Column(mainAxisAlignment: MainAxisAlignment.center, mainAxisSize: MainAxisSize.min, children: [
+            SizedBox(height: 2 * k),
+            SizedBox(
+              width: iconSize,
+              height: iconSize,
+              child: Stack(clipBehavior: Clip.none, children: [
+                Opacity(opacity: dim && !on ? 0.38 : 1, child: DIcon(icon, key: iconKey, size: iconSize, color: fg)),
+                if (mark != null) Positioned(left: iconSize + k, top: -1 * k, child: mark),
+              ]),
+            ),
+            SizedBox(height: 2 * k),
+            // one line at any text size: a long word shrinks to the item rather than wrapping under it (text scale 2.0)
+            FittedBox(fit: BoxFit.scaleDown, child: Text(label, maxLines: 1, softWrap: false, style: _scaled(T.cap(fg, w: on ? FontWeight.w600 : FontWeight.w400), k))),
           ]),
-        ),
-        SizedBox(height: 2 * k),
-        // one line at any text size: a long word shrinks to the item rather than wrapping under it (text scale 2.0)
-        FittedBox(fit: BoxFit.scaleDown, child: Text(label, maxLines: 1, softWrap: false, style: _scaled(T.cap(fg, w: on ? FontWeight.w600 : FontWeight.w400), k))),
-      ]),
+          if (count == null && changed)
+            Positioned.fill(
+              child: Align(
+                alignment: Alignment.topCenter,
+                child: Padding(
+                  padding: EdgeInsets.only(top: 9 * k, left: 27 * k),
+                  child: TweenAnimationBuilder<double>(
+                    tween: Tween(begin: 0, end: 1),
+                    duration: d,
+                    curve: dotCurve,
+                    builder: (context, s, dot) => Transform.scale(scale: s, child: dot),
+                    child: ChangedDot(key: markKey, size: 7 * k),
+                  ),
+                ),
+              ),
+            ),
+        ]);
+      },
     );
   }
 }
 
 TextStyle _scaled(TextStyle s, double k) => k == 1 ? s : s.copyWith(fontSize: (s.fontSize ?? 12) * k);
 
-/// Dock height: the float bar's 60, taller when the label (12 / 16, guidelines 3.2) grows with the system text size (one formula, [capsuleH]).
-double padDockH(double textScale) => capsuleH(textScale);
+/// Dock height: the prototype's 64 (the float bar's 60 plus 4: the block's 5 dp inset all round), taller when the label (12 / 16, guidelines 3.2)
+/// grows with the system text size (the float bar's formula [capsuleH], plus the same 4).
+double padDockH(double textScale) => capsuleH(textScale) + 4;
 
 /// The popup above the dock while an item is held: the pad at full size, the photo stays where it is.
 class HoldPopupLayer extends StatelessWidget {
