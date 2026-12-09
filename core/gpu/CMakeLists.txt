@@ -24,7 +24,9 @@ endif()
 if(NOT DAPPLE_GLSLC)
   file(GLOB _glslc_hint "${PROJECT_SOURCE_DIR}/tools/android-sdk/ndk/*/shader-tools/windows-x86_64"
                         "${PROJECT_SOURCE_DIR}/tools/android-sdk/ndk/*/shader-tools/linux-x86_64"
-                        "${PROJECT_SOURCE_DIR}/tools/android-sdk/ndk/*/shader-tools/darwin-x86_64")
+                        "${PROJECT_SOURCE_DIR}/tools/android-sdk/ndk/*/shader-tools/darwin-x86_64"
+                        # the NDK this build uses ships glslc too (any SDK location)
+                        "${ANDROID_NDK}/shader-tools/windows-x86_64" "${ANDROID_NDK}/shader-tools/linux-x86_64" "${ANDROID_NDK}/shader-tools/darwin-x86_64")
   find_program(DAPPLE_GLSLC glslc HINTS ${_glslc_hint} NO_CMAKE_FIND_ROOT_PATH)
 endif()
 if(NOT DAPPLE_GLSLC)
