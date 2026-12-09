@@ -18,21 +18,61 @@ Future<void> _settle(WidgetTester t) async {
 Finder _k(String key) => find.byKey(ValueKey(key));
 
 void main() {
-  testWidgets('the filter row has the five resident chips and a pinned 更多筛选 (C6)', (t) async {
+  testWidgets('the filter row shows whole chips only and a pinned 更多筛选 (C6)', (t) async {
+    for (final w in [const Size(360, 780), const Size(412, 900), const Size(700, 900)]) {
+      useWindow(t, w);
+      final app = AppState.demo();
+      await pumpDapple(t, app);
+      final more = t.getRect(_k('filter-more'));
+      expect(more.right, lessThanOrEqualTo(w.width), reason: '${w.width}');
+      expect(more.height, greaterThanOrEqualTo(48));
+      var shown = 0;
+      for (final key in ['filter-favourite', 'filter-edited', 'filter-raw', 'filter-camera']) {
+        final f = _k(key);
+        if (f.evaluate().isEmpty) {
+          shown = -1; // from here on nothing else is shown: the order is kept
+          continue;
+        }
+        expect(shown, isNot(-1), reason: '$key shown after a hidden one');
+        final r = t.getRect(f);
+        expect(r.left, greaterThanOrEqualTo(0));
+        expect(r.right, lessThan(more.left), reason: '$key is whole and clear of 更多筛选 at ${w.width}');
+      }
+      expect(_k('filter-all'), findsOneWidget);
+      // the ones that do not fit head the sheet
+      await t.tap(_k('filter-more'));
+      await _settle(t);
+      for (final key in ['favourite', 'edited', 'raw', 'camera']) {
+        expect(_k('filter-$key').evaluate().length + _k('more-$key').evaluate().length, 1, reason: '$key is on the row or in the sheet, once');
+      }
+      for (final f in ['unedited', 'exported', 'jpeg', 'motion', 'composite', 'flagged']) {
+        expect(_k('filter-$f'), findsNothing, reason: f);
+      }
+      await t.tap(find.text('完成'));
+      await _settle(t);
+    }
+    // a wide window holds all five
+    useWindow(t, const Size(1400, 900));
+    await pumpDapple(t, AppState.demo());
+    expect(_k('filter-raw'), findsOneWidget);
+    expect(_k('filter-camera'), findsOneWidget);
+  });
+
+  testWidgets('a filter that overflowed the row and is on shows on 更多筛选 (C6)', (t) async {
     useWindow(t, const Size(360, 780));
     final app = AppState.demo();
     await pumpDapple(t, app);
-    expect(_k('filter-favourite'), findsOneWidget);
-    expect(_k('filter-edited'), findsOneWidget);
-    expect(_k('filter-raw'), findsOneWidget);
-    expect(_k('filter-camera'), findsOneWidget);
-    // the others are not on the row
-    for (final f in ['unedited', 'exported', 'jpeg', 'motion', 'composite', 'flagged']) {
-      expect(_k('filter-$f'), findsNothing, reason: f);
+    app.selectFilter(LibraryFilter.flagged);
+    await _settle(t);
+    // either its own chip fits whole, or 更多筛选 carries it as an on chip with the count
+    if (_k('filter-flagged').evaluate().isEmpty) {
+      expect(find.descendant(of: _k('filter-more'), matching: find.textContaining(' 1')), findsOneWidget);
     }
-    final more = t.getRect(_k('filter-more'));
-    expect(more.right, lessThanOrEqualTo(360));
-    expect(more.height, greaterThanOrEqualTo(48));
+    app.selectFilter(LibraryFilter.raw);
+    await _settle(t);
+    if (_k('filter-raw').evaluate().isEmpty) {
+      expect(find.descendant(of: _k('filter-more'), matching: find.textContaining(' ')), findsOneWidget);
+    }
   });
 
   testWidgets('更多筛选 holds the rest; one that is on shows on the row; clearing empties both', (t) async {
@@ -54,8 +94,8 @@ void main() {
     await _settle(t);
     await t.tap(find.text('完成'));
     await _settle(t);
-    // a filter that is on is always visible on the row
-    expect(_k('filter-flagged'), findsOneWidget);
+    // a filter that is on is always visible: on the row, or on 更多筛选 (on, with the count)
+    expect(_k('filter-flagged').evaluate().isNotEmpty || find.descendant(of: _k('filter-more'), matching: find.textContaining(' 1')).evaluate().isNotEmpty, isTrue);
     expect(app.filtered, isTrue);
   });
 
@@ -139,7 +179,7 @@ void main() {
     useWindow(t, const Size(360, 780));
     final app = AppState.demo();
     await pumpDapple(t, app);
-    for (final k in ['capture-button', 'import-button', 'select-toggle', 'filter-favourite', 'filter-more', 'nav-0', 'nav-1', 'nav-2']) {
+    for (final k in ['capture-button', 'import-button', 'select-toggle', 'filter-all', 'filter-more', 'nav-0', 'nav-1', 'nav-2']) {
       final r = t.getRect(_k(k));
       expect(r.width, greaterThanOrEqualTo(44), reason: k);
       expect(r.height, greaterThanOrEqualTo(44), reason: k);

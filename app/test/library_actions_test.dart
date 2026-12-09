@@ -241,7 +241,7 @@ void main() {
       addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
       final demo = AppState.demo();
       await pumpDapple(t, demo);
-      await t.tap(find.byKey(const ValueKey('filter-favourite')));
+      demo.selectFilter(LibraryFilter.favourite);
       await t.pump();
       expect(find.text('清除筛选'), findsOneWidget);
       await t.tap(find.text('清除筛选'));

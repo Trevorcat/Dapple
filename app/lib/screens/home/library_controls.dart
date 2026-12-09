@@ -1,5 +1,3 @@
-import 'dart:math' as math;
-
 import 'package:flutter/material.dart';
 
 import '../../models.dart';
@@ -49,62 +47,103 @@ class LibraryFilters extends StatelessWidget {
     if (chosen != null) app.selectCamera(chosen.isEmpty ? null : chosen);
   }
 
-  Future<void> _more(BuildContext context) => showCeramicSheet<void>(
+  Future<void> _more(BuildContext context, List<_RowChip> hidden) => showCeramicSheet<void>(
         context: context,
-        builder: (ctx) => _MoreFilters(app: app),
+        builder: (ctx) => _MoreFilters(
+          app: app,
+          hidden: hidden,
+          onCamera: () {
+            Navigator.of(ctx).pop();
+            _camera(context);
+          },
+        ),
       );
+
+  /// The width a chip takes (padding 14 + 14, the check 16 + 6 when on, the label at the system text size); measured, so the row can
+  /// show whole chips only.
+  static double _chipW(BuildContext context, String label, bool on) {
+    final tp = TextPainter(
+      text: TextSpan(text: label, style: T.small(Colors.black, w: FontWeight.w500)),
+      textDirection: TextDirection.ltr,
+      textScaler: MediaQuery.textScalerOf(context),
+      maxLines: 1,
+    )..layout();
+    return tp.width + 28 + (on ? 22 : 0) + 2;
+  }
 
   @override
   Widget build(BuildContext context) {
     final counts = _counts();
-    final active = [for (final f in LibraryFilter.values) if (!f.resident && app.filters.contains(f)) f];
-    // "更多筛选" is pinned at the right end: on a narrow window the chips scroll, the way to the sheet never does
-    return Row(children: [
-      Expanded(
-        child: ShaderMask(
-        blendMode: BlendMode.dstIn,
-        // a 56 dp fade: a chip cut by the pinned button dissolves instead of reading as a stub
-        shaderCallback: (r) => LinearGradient(colors: const [Colors.black, Colors.black, Colors.transparent], stops: [0, math.max(0.0, 1 - 56 / r.width), 1]).createShader(r),
-        child: SingleChildScrollView(
-      key: const ValueKey('filter-row'),
-      scrollDirection: Axis.horizontal,
-      padding: const EdgeInsets.only(left: Sp.l, right: Sp.s),
-      child: Row(
-        spacing: Sp.s,
-        children: [
-          FilterChip32('全部 ${app.photos.length}', selected: !app.filtered, onTap: () => app.selectFilter(null)),
-          for (final f in LibraryFilter.values)
-            if (f.resident)
-              FilterChip32('${f.label} ${counts[f] ?? 0}', key: ValueKey('filter-${f.name}'), selected: app.filters.contains(f), onTap: () => app.selectFilter(f)),
-          FilterChip32(app.cameraFilter ?? '相机', key: const ValueKey('filter-camera'), selected: app.cameraFilter != null, onTap: () => _camera(context)),
-          for (final f in active) FilterChip32('${f.label} ${counts[f] ?? 0}', key: ValueKey('filter-${f.name}'), selected: true, onTap: () => app.selectFilter(f)),
-        ],
-      ),
-        ),
-        ),
-      ),
-      // the scrolling chips fade out under the pinned button, with a gap of its own
-      const SizedBox(width: Sp.s),
-      Padding(
-        padding: const EdgeInsets.only(right: Sp.l),
-        // at large text the word shrinks to 更多 (the screen reader still says 更多筛选), so the chips keep room to scroll in
-        child: Semantics(
-          label: '更多筛选',
-          button: true,
-          excludeSemantics: true,
-          onTap: () => _more(context),
-          child: FilterChip32(MediaQuery.textScalerOf(context).scale(1) > 1.3 ? '更多' : '更多筛选', key: const ValueKey('filter-more'), selected: false, onTap: () => _more(context)),
-        ),
-      ),
-    ]);
+    // the candidates in order; as many as fit WHOLE stand on the row, the rest move to the head of the 更多筛选 sheet
+    final all = <_RowChip>[
+      _RowChip('filter-all', '全部 ${app.photos.length}', !app.filtered, () => app.selectFilter(null), null),
+      for (final f in LibraryFilter.values)
+        if (f.resident) _RowChip('filter-${f.name}', '${f.label} ${counts[f] ?? 0}', app.filters.contains(f), () => app.selectFilter(f), f),
+      _RowChip('filter-camera', app.cameraFilter ?? '相机', app.cameraFilter != null, () => _camera(context), null, camera: true),
+      for (final f in LibraryFilter.values)
+        if (!f.resident && app.filters.contains(f)) _RowChip('filter-${f.name}', '${f.label} ${counts[f] ?? 0}', true, () => app.selectFilter(f), f),
+    ];
+    final big = MediaQuery.textScalerOf(context).scale(1) > 1.3;
+    return LayoutBuilder(builder: (context, cons) {
+      // 更多筛选 is pinned at the right end. Lay the chips out with its plain width reserved; if a hidden filter is on it turns on
+      // (wider: the check and a count), so lay out again with that width
+      int fit(double moreW) {
+        var room = cons.maxWidth - 2 * Sp.l - moreW - Sp.s;
+        var n = 0;
+        for (final ch in all) {
+          final w = _chipW(context, ch.label, ch.on) + (n == 0 ? 0 : Sp.s);
+          if (w > room && n > 0) break;
+          room -= w;
+          n++;
+        }
+        return n;
+      }
+
+      var shown = fit(_chipW(context, big ? '更多' : '更多筛选', false));
+      if (all.skip(shown).any((h) => h.on)) shown = fit(_chipW(context, big ? '更多 9' : '更多筛选 9', true));
+      final hidden = all.sublist(shown);
+      final hiddenOn = hidden.where((h) => h.on).length;
+      final moreLabel = (big ? '更多' : '更多筛选') + (hiddenOn > 0 ? ' $hiddenOn' : '');
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: Sp.l),
+        child: Row(key: const ValueKey('filter-row'), children: [
+          for (var i = 0; i < shown; i++) ...[
+            if (i > 0) const SizedBox(width: Sp.s),
+            FilterChip32(all[i].label, key: ValueKey(all[i].key), selected: all[i].on, onTap: all[i].onTap),
+          ],
+          const Spacer(),
+          // at large text the word shrinks to 更多 (the screen reader still says 更多筛选); a hidden filter that is on shows here
+          Semantics(
+            label: hiddenOn > 0 ? '更多筛选，已开 $hiddenOn 项' : '更多筛选',
+            button: true,
+            excludeSemantics: true,
+            onTap: () => _more(context, hidden),
+            child: FilterChip32(moreLabel, key: const ValueKey('filter-more'), selected: hiddenOn > 0, onTap: () => _more(context, hidden)),
+          ),
+        ]),
+      );
+    });
   }
+}
+
+/// One candidate chip of the row: what it says, whether it is on, what a tap does, the filter behind it (null for 全部 and 相机).
+class _RowChip {
+  const _RowChip(this.key, this.label, this.on, this.onTap, this.filter, {this.camera = false});
+  final String key, label;
+  final bool on, camera;
+  final VoidCallback onTap;
+  final LibraryFilter? filter;
 }
 
 /// The body of the "更多筛选" sheet: the filters that have no chip of their own, with their counts. Toggling applies at once (the grid
 /// behind shows it); "完成" closes, "清除筛选" clears every filter.
 class _MoreFilters extends StatelessWidget {
-  const _MoreFilters({required this.app});
+  const _MoreFilters({required this.app, required this.hidden, required this.onCamera});
   final AppState app;
+
+  /// The row chips that did not fit whole: they head the sheet, in the row's order.
+  final List<_RowChip> hidden;
+  final VoidCallback onCamera;
 
   @override
   Widget build(BuildContext context) {
@@ -128,8 +167,11 @@ class _MoreFilters extends StatelessWidget {
             ]),
             const SizedBox(height: Sp.s),
             Wrap(spacing: Sp.s, runSpacing: 0, children: [
+              for (final h in hidden)
+                if (h.filter != null || h.camera)
+                  IntrinsicWidth(child: FilterChip32(h.label, key: ValueKey('more-${h.camera ? 'camera' : h.filter!.name}'), selected: h.on, onTap: h.camera ? onCamera : h.onTap)),
               for (final f in LibraryFilter.values)
-                if (!f.resident)
+                if (!f.resident && !hidden.any((h) => h.filter == f))
                   IntrinsicWidth(child: FilterChip32('${f.label} ${counts[f] ?? 0}', key: ValueKey('more-${f.name}'), selected: app.filters.contains(f), onTap: () => app.selectFilter(f))),
             ]),
             if (app.selectMode)
