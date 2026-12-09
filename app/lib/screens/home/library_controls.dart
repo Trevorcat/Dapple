@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import '../../models.dart';
@@ -61,7 +63,8 @@ class LibraryFilters extends StatelessWidget {
       Expanded(
         child: ShaderMask(
         blendMode: BlendMode.dstIn,
-        shaderCallback: (r) => const LinearGradient(colors: [Colors.black, Colors.black, Colors.transparent], stops: [0, .94, 1]).createShader(r),
+        // a 56 dp fade: a chip cut by the pinned button dissolves instead of reading as a stub
+        shaderCallback: (r) => LinearGradient(colors: const [Colors.black, Colors.black, Colors.transparent], stops: [0, math.max(0.0, 1 - 56 / r.width), 1]).createShader(r),
         child: SingleChildScrollView(
       key: const ValueKey('filter-row'),
       scrollDirection: Axis.horizontal,

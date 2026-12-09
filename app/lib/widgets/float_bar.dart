@@ -20,7 +20,7 @@ const double kFloatBarH = 60, kFloatBarGap = 12, kFloatBarRadius = kFloatBarH / 
 /// text size (icon 24 + gap 2 + label + 18 of margin and air: 10 above the icon, 8 below the label at scale 1).
 double capsuleH(double ts) => ts <= 1.0 ? kFloatBarH : 36 + 16 * ts;
 
-const double _kTabPad = 4;
+const double _kTabPad = 5;
 
 /// The height of the tab items inside the capsule's well (the capsule's own height less its padding).
 double floatBarTabH(BuildContext context) => floatBarH(context) - 2 * _kTabPad;
@@ -60,26 +60,29 @@ class FloatBar extends StatelessWidget {
       padding: EdgeInsets.only(bottom: bottom + kFloatBarGap, left: Sp.l, right: Sp.l),
       child: Center(
         heightFactor: 1,
-        child: CeramicSurface(
-          key: capsuleKey,
-          radius: kFloatBarRadius,
-          overChild: tabIndex == null,
-          padding: tabIndex == null ? null : const EdgeInsets.all(_kTabPad),
-          child: tabIndex == null
-              ? SizedBox(height: floatBarH(context), child: Row(mainAxisSize: MainAxisSize.min, children: children))
-              : SizedBox(
-                  height: floatBarTabH(context),
-                  width: tabWidth * children.length,
-                  child: CeramicWell(
-                    radius: kFloatBarRadius - _kTabPad,
-                    overChild: false,
+        child: tabIndex == null
+            ? CeramicSurface(
+                key: capsuleKey,
+                radius: kFloatBarRadius,
+                child: SizedBox(height: floatBarH(context), child: Row(mainAxisSize: MainAxisSize.min, children: children)),
+              )
+            : SizedBox(
+                // the tab bar is the dock again: ONE well on the stage and one raised block in it (no capsule under the well)
+                key: capsuleKey,
+                height: floatBarH(context),
+                width: tabWidth * children.length + 2 * _kTabPad,
+                child: CeramicWell(
+                  radius: kFloatBarRadius,
+                  overChild: false,
+                  child: Padding(
+                    padding: const EdgeInsets.all(_kTabPad),
                     child: Stack(children: [
-                      Positioned.fill(child: BrushIndicator(key: const ValueKey('nav-indicator'), count: children.length, index: tabIndex!, radius: kFloatBarRadius - _kTabPad - 3)),
+                      Positioned.fill(child: BrushIndicator(key: const ValueKey('nav-indicator'), count: children.length, index: tabIndex!, radius: kFloatBarRadius - _kTabPad, inset: 0)),
                       Row(children: children),
                     ]),
                   ),
                 ),
-        ),
+              ),
       ),
     );
   }
