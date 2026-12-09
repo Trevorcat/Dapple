@@ -135,7 +135,7 @@ class FloatBarItem extends StatelessWidget {
                 children: [
                   SizedBox(height: tab ? 0 : 2),
                   DIcon(icon, size: 24, color: fg, filled: (selected && !tab) || primary),
-                  const SizedBox(height: 2),
+                  SizedBox(height: tab ? 0.5 : 2),
                   FittedBox(fit: BoxFit.scaleDown, child: Text(label, maxLines: 1, softWrap: false, style: T.cap(fg, w: selected || primary ? FontWeight.w600 : FontWeight.w400))),
                 ],
               ),

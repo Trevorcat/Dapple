@@ -17,6 +17,7 @@ import '../model/bases.dart';
 import '../model/film_catalog.dart';
 import '../theme/tokens.dart';
 import 'film_canister_palette.dart';
+import 'material/ceramic.dart';
 
 /// flat: two-tone solid fills. soft: a little cylinder shading and highlight. outline: tinted label and body, drawn as lines.
 enum CanisterStyle { flat, soft, outline }
@@ -96,7 +97,7 @@ BaseIconData baseIconOf(FilmCatalog film, String? id, {Offset? character}) {
   return BaseIconData.film(CanisterSpec.forStock(s, character: character));
 }
 
-/// One base as an icon laid out at [size]; [selected] puts the accent tile behind it.
+/// One base as an icon laid out at [size]; [selected] stands it on a raised ceramic block.
 class BaseIcon extends StatelessWidget {
   const BaseIcon({super.key, required this.data, this.size = 40, this.style = kCanisterStyle, this.selected = false});
   final BaseIconData data;
@@ -108,17 +109,25 @@ class BaseIcon extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.c;
     final dpr = MediaQuery.maybeDevicePixelRatioOf(context) ?? 2.0;
+    final paint = CustomPaint(size: Size.square(size), painter: _IconPainter(data, style, c.dark, dpr, DefaultTextStyle.of(context).style.fontFamily));
+    // the current one stands on the raised ceramic block (docs: current = raised, not a ring); the icon shrinks inside it so the block shows
+    if (!selected) {
+      return SizedBox(
+        width: size,
+        height: size,
+        child: DecoratedBox(
+          decoration: BoxDecoration(shape: data.round ? BoxShape.circle : BoxShape.rectangle, borderRadius: data.round ? null : BorderRadius.circular(size * 0.26)),
+          child: paint,
+        ),
+      );
+    }
+    final inner = size * 0.82;
     return SizedBox(
       width: size,
       height: size,
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          shape: data.round ? BoxShape.circle : BoxShape.rectangle,
-          borderRadius: data.round ? null : BorderRadius.circular(size * 0.26),
-          color: selected ? c.accentSoft : null,
-          border: selected ? Border.all(color: c.accent, width: 2) : null,
-        ),
-        child: CustomPaint(size: Size.square(size), painter: _IconPainter(data, style, c.dark, dpr, DefaultTextStyle.of(context).style.fontFamily)),
+      child: CeramicRaised(
+        radius: data.round ? size / 2 : size * 0.26,
+        child: Center(child: SizedBox(width: inner, height: inner, child: CustomPaint(size: Size.square(inner), painter: _IconPainter(data, style, c.dark, dpr, DefaultTextStyle.of(context).style.fontFamily)))),
       ),
     );
   }
