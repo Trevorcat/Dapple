@@ -41,7 +41,15 @@ void main() {
     final accepted = Completer<Socket>();
     server.listen((s) {
       accepted.complete(s);
-      resetOnClose(s);
+      // Reset only once the client has written: a reset that lands before the
+      // client's connect completes fails Socket.connect itself on Linux (a bare
+      // OSError), which is a different case from the one under test.
+      var reset = false;
+      s.listen((_) {
+        if (reset) return;
+        reset = true;
+        resetOnClose(s);
+      }, onError: (_) {});
     });
     return (server, accepted.future);
   }
