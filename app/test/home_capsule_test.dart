@@ -162,6 +162,25 @@ void main() {
     h.dispose();
   });
 
+  testWidgets('cover window (376 x 391 dp, COL-05): no connection or task cards, the title row carries the status, the chips clear the bar', (t) async {
+    await _open(t, size: const Size(376, 391), bottom: 0);
+    expect(key('conn-card'), findsNothing);
+    expect(key('conn-card-compact'), findsNothing);
+    expect(find.text('视频 → 动态照片'), findsNothing, reason: 'the tool task cards are not shown on the cover');
+    expect(key('home-status'), findsOneWidget);
+    expect((t.widget(key('home-status')) as Text).data, contains(' 张'));
+    final bar = t.getRect(key('nav-bar'));
+    final row = t.getRect(key('filter-row'));
+    expect(row.overlaps(bar), isFalse, reason: 'the chip row is wholly above the floating bar at rest');
+    expect(row.bottom, lessThanOrEqualTo(bar.top));
+  });
+
+  testWidgets('a phone (not the cover) keeps the connection card and the status stays off the title row', (t) async {
+    await _open(t);
+    expect(key('conn-card'), findsOneWidget);
+    expect(key('home-status'), findsNothing);
+  });
+
   testWidgets('content scrolls underneath: the last grid row can be scrolled clear of the capsule and tapped', (t) async {
     final app = await _open(t);
     final scroll = find.byKey(const ValueKey('home-scroll'));

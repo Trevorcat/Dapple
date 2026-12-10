@@ -7,6 +7,7 @@ import '../../services/detection.dart';
 import '../../services/tool_models.dart';
 import '../../state/app_state.dart';
 import '../../theme/tokens.dart';
+import '../../editor/fold_layout.dart' show isCoverSize;
 import '../../widgets/controls.dart';
 import '../../widgets/float_bar.dart';
 import '../../widgets/icons.dart';
@@ -157,7 +158,7 @@ class _HomePageState extends State<HomePage> {
     return ColoredBox(
       color: c.bg,
       child: Column(children: [
-        _TopBar(app: app, wide: widget.wide, top: top),
+        _TopBar(app: app, wide: widget.wide || isCoverSize(MediaQuery.sizeOf(context)), top: top),
         Expanded(
           child: Stack(children: [
             _body(context),
@@ -191,16 +192,18 @@ class _HomePageState extends State<HomePage> {
     final rows = {for (final g in groups) g: g.photos.where((ph) => !byMember.containsKey(ph.id) || coverIds.contains(ph.id)).toList()};
     // the floating capsule (tabs, or the selection actions) covers the bottom edge: the last row ends above it
     final bottomPad = widget.wide && !app.selectMode ? 24.0 : floatBarClearance(context);
+    final cover = isCoverSize(MediaQuery.sizeOf(context));
     return CustomScrollView(
       key: const ValueKey('home-scroll'),
       controller: _scroll,
       slivers: [
         const SliverToBoxAdapter(child: SizedBox(height: Sp.s)),
-        // Camera actions remain reachable on wide mobile layouts as well.
-        if (!widget.wide || app.connState != ConnState.connected || app.usbCardActive || cameraActionsAvailable(app)) SliverToBoxAdapter(child: ConnCard(app: app, compact: app.selectMode)),
-        if (app.hasBackgroundJob) SliverToBoxAdapter(child: _TaskBar(job: app.job!)),
-        if (app.importing) const SliverToBoxAdapter(child: _ImportBar()),
-        if (!app.isEmpty && !app.selectMode && !app.filtered) SliverToBoxAdapter(child: _EntryCards(app: app)),
+        // Camera actions remain reachable on wide mobile layouts as well. The cover window (COL-05, adaptive.md) only browses, selects, deletes
+        // and publishes: no connection or task cards there, the title row carries the compact status; the work behind them keeps running.
+        if (!cover && (!widget.wide || app.connState != ConnState.connected || app.usbCardActive || cameraActionsAvailable(app))) SliverToBoxAdapter(child: ConnCard(app: app, compact: app.selectMode)),
+        if (!cover && app.hasBackgroundJob) SliverToBoxAdapter(child: _TaskBar(job: app.job!)),
+        if (!cover && app.importing) const SliverToBoxAdapter(child: _ImportBar()),
+        if (!cover && !app.isEmpty && !app.selectMode && !app.filtered) SliverToBoxAdapter(child: _EntryCards(app: app)),
         if (!app.isEmpty || app.filtered) SliverToBoxAdapter(child: LibraryFilters(app)),
         if (app.recentlyDeleted.isNotEmpty) SliverToBoxAdapter(child: _TrashEntry(app: app)),
         if (groups.isEmpty && app.filtered)
@@ -269,17 +272,26 @@ class _TopBar extends StatelessWidget {
       height: top + 64,
       child: Row(children: [
         Text('照片', style: T.title(c.text)),
-        const Spacer(),
-        if (wide && !app.isEmpty) ...[
-          Dot(app.processingCount > 0 ? c.accent : c.okIcon),
-          const SizedBox(width: 8),
-          Text(
-              app.processingCount > 0
-                  ? '${app.sourceLabel} · 处理中 ${app.processingCount} 张'
-                  : '${app.sourceLabel} · 已处理 ${app.processedCount} 张',
-              style: T.body(c.text2, tabular: true)),
-          const SizedBox(width: 8),
-        ],
+        const SizedBox(width: Sp.m),
+        Expanded(
+          child: wide && !app.isEmpty
+              ? Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+                  Dot(app.processingCount > 0 ? c.accent : c.okIcon),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                        app.processingCount > 0
+                            ? '${app.sourceLabel} · 处理中 ${app.processingCount} 张'
+                            : '${app.sourceLabel} · 已处理 ${app.processedCount} 张',
+                        key: const ValueKey('home-status'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: T.body(c.text2, tabular: true)),
+                  ),
+                  const SizedBox(width: 8),
+                ])
+              : const SizedBox.shrink(),
+        ),
         if (app.isDemo || app.captureBackend.available)
           KeyedSubtree(
             key: const ValueKey('capture-button'),
