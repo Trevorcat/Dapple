@@ -281,7 +281,9 @@ void main() {
                   SizedBox(key: ValueKey('p$i'), width: 130, child: SecondaryButton('保存', height: 52, onPressed: () {})),
                   const SizedBox(height: 4),
                   SizedBox(width: 130, child: PrimaryButton('分享', height: 44, onPressed: () {})),
-                  Text(labels[i], style: T.mini(Colors.black87)),
+                  // A fixed-width label: where no CJK/Latin test font is installed (CI) the
+                  // fallback glyphs are wider, and the column must not grow with the text.
+                  SizedBox(width: 130, child: Text(labels[i], maxLines: 1, overflow: TextOverflow.ellipsis, style: T.mini(Colors.black87))),
                 ]),
               ),
           ]),
