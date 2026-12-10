@@ -6,6 +6,8 @@
 //           wider than tall after crop and rotation: the photo whole at the top edge, under it a workbench with two halves.
 //   column  the same window and a portrait photo: the photo beside one column of controls on the holding side.
 //   half    a horizontal fold, half opened (flip style, a book standing): the photo above the fold, every control below it.
+//   book    a vertical fold, half opened (a book standing): the column mode, with the photo on the half away from the holding hand and the
+//           controls on the holding hand's half; nothing lies across the hinge (docs/design/ux/adaptive.md, 2026-12-10).
 //   none    everything else: the existing phone layout (tall phones, a flip opened flat, small windows).
 import 'dart:math' as math;
 import 'dart:ui';
@@ -60,6 +62,15 @@ bool isNearSquareLarge(Size s) {
   return r >= 0.66 && r <= 1.52;
 }
 
+/// A vertical fold, half opened, with a window half at least as wide as the narrowest column: the photo and the controls stand on
+/// either side of the hinge instead of the photo lying across it.
+bool isBookPosture(Size s, FoldCrease? crease) {
+  if (crease == null || !crease.vertical || !crease.halfOpened || isCoverSize(s)) return false;
+  final cx = crease.bounds.center.dx;
+  final half = math.max(kBenchGap / 2, crease.bounds.width / 2 + kCreaseClear);
+  return cx - half >= kColumnMin && s.width - cx - half >= kColumnMin;
+}
+
 /// A wide, low window (a slab phone held in landscape): at least 1.6 times as wide as high, short side under 600 dp, at least 560 dp wide. A workbench under the
 /// photo is impossible at this height; the controls stand in a column at the holding hand's short edge (owner's decision, 2026-11-16).
 bool isWideLow(Size s) => s.width >= s.height * kWideLowRatio && s.shortestSide < 600 && s.width >= kWideLowMinW && !isCoverSize(s);
@@ -77,6 +88,7 @@ FoldMode foldModeOf(Size size, FoldCrease? crease, double aspect, {double topIns
     final y = crease.bounds.center.dy;
     if (y > size.height * 0.25 && y < size.height * 0.8) return FoldMode.half;
   }
+  if (isBookPosture(size, crease)) return FoldMode.column;
   if (isNearSquareLarge(size)) {
     // Not by the photo's orientation alone: on a given window the layout that shows this photo larger wins. A landscape photo
     // naturally takes the workbench and a portrait one the column; the other is chosen when it shows the photo clearly larger
@@ -206,6 +218,18 @@ class FoldPlan {
           final col = hr ? Rect.fromLTWH(w - outerC - cw, top + 4, cw, bottom - top - 8) : Rect.fromLTWH(outerC, top + 4, cw, bottom - top - 8);
           final ar = hr ? Rect.fromLTRB(outerP, top, col.left, bottom) : Rect.fromLTRB(col.right, top, w - outerP, bottom);
           return FoldPlan(mode: mode, photo: Rect.fromLTWH(ar.left, ar.top, ar.width, math.min(ar.height, ar.width / aspect)), controls: col, low: true);
+        }
+        if (isBookPosture(size, crease)) {
+          // the hinge stands between the two halves: the controls fill the holding hand's half, the photo sits whole in the other, centred
+          final cx = crease!.bounds.center.dx;
+          final half = math.max(kBenchGap / 2, crease.bounds.width / 2 + kCreaseClear);
+          final holdR = hand == Hand.right;
+          final holdSide = holdR ? Rect.fromLTRB(cx + half, top, w - edge, bottom) : Rect.fromLTRB(edge, top, cx - half, bottom);
+          final photoSide = holdR ? Rect.fromLTRB(edge, top, cx - half, bottom) : Rect.fromLTRB(cx + half, top, w - edge, bottom);
+          final cw = math.min(holdSide.width, kColumnMax);
+          final col = holdR ? Rect.fromLTWH(holdSide.left, top + 8, cw, bottom - top - 16) : Rect.fromLTWH(holdSide.right - cw, top + 8, cw, bottom - top - 16);
+          final ph = math.min(photoSide.height, photoSide.width / aspect);
+          return FoldPlan(mode: mode, photo: Rect.fromLTWH(photoSide.left, top + (bottom - top - ph) / 2, photoSide.width, ph), controls: col);
         }
         // the photo is shown whole at the full height; the column takes the width it leaves (within its limits), on the holding side, so
         // no empty strip is left beside the photo: only when the column is at its widest does the photo sit in the middle of the rest

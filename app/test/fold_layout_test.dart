@@ -77,8 +77,37 @@ void main() {
       expect(foldModeOf(const Size(412, 1004), half, 1.5), FoldMode.half);
       // flat: the flip opened flat is a tall phone
       expect(foldModeOf(const Size(412, 1004), FoldCrease(hFold(const Size(412, 1004)), halfOpened: false), 1.5), FoldMode.none);
-      // a vertical fold half opened (a book held like a book) keeps the near-square layouts
-      expect(foldModeOf(big, FoldCrease(vFold(big), halfOpened: true), 1.5), FoldMode.bench);
+      // a vertical fold half opened (a book standing): the photo and the controls on either side of the hinge (adaptive.md, 2026-12-10);
+      // flat it keeps the near-square layouts
+      expect(foldModeOf(big, FoldCrease(vFold(big), halfOpened: true), 1.5), FoldMode.column);
+      expect(foldModeOf(big, FoldCrease(vFold(big), halfOpened: false), 1.5), FoldMode.bench);
+    });
+
+    test('book posture: the photo on the half away from the hand, the controls on the handed half, nothing across the hinge', () {
+      const size = Size(840, 673);
+      final crease = FoldCrease(vFold(size), halfOpened: true);
+      final cx = crease.bounds.center.dx;
+      for (final hand in [Hand.right, Hand.left]) {
+        for (final aspect in [1.5, 1.0, 0.667]) {
+          final p = FoldPlan.compute(mode: foldModeOf(size, crease, aspect), size: size, pad: const EdgeInsets.only(top: 36), bottomInset: 20, crease: crease, aspect: aspect, hand: hand);
+          expect(p.mode, FoldMode.column);
+          final photo = p.photoRect(aspect), c = p.controls;
+          final handed = hand == Hand.right;
+          expect(handed ? c.left : c.right, handed ? greaterThan(cx + kCreaseClear - 1) : lessThan(cx - kCreaseClear + 1), reason: 'the controls stand on the handed half, clear of the hinge');
+          expect(handed ? photo.right : photo.left, handed ? lessThan(cx - kCreaseClear + 1) : greaterThan(cx + kCreaseClear - 1), reason: 'the photo stands on the other half');
+          expect(photo.width, greaterThan(0));
+          expect(c.width, greaterThanOrEqualTo(kColumnMin));
+          expect(c.width, lessThanOrEqualTo(kColumnMax));
+        }
+      }
+    });
+
+    test('book posture needs two halves wide enough for the column, and not a cover window', () {
+      const narrow = Size(480, 800);
+      expect(isBookPosture(narrow, FoldCrease(vFold(narrow), halfOpened: true)), isFalse);
+      const cover = Size(400, 480);
+      expect(isBookPosture(cover, FoldCrease(vFold(cover), halfOpened: true)), isFalse);
+      expect(isBookPosture(const Size(840, 673), FoldCrease(hFold(const Size(840, 673)), halfOpened: true)), isFalse, reason: 'only a vertical fold');
     });
 
     test('creaseOf reads folds and hinges only, and ignores slivers', () {
@@ -186,6 +215,21 @@ void main() {
   });
 
   group('the page', () {
+    testWidgets('book standing (vertical fold, half opened): the photo on the half away from the hand, the controls on the handed half', (t) async {
+      const size = Size(904, 832);
+      for (final hand in [0, 1]) {
+        await openFold(t, size, fold: vFold(size), half: true, handedness: hand);
+        final cx = size.width / 2;
+        final photo = rectOf(t, 'zoom-stage'), col = rectOf(t, 'fold-column');
+        // handedness 0 is automatic = right hand here; 1 forces the other side (whichever it is, the two halves differ)
+        final controlsRight = col.center.dx > cx;
+        expect(photo.center.dx > cx, isNot(controlsRight), reason: 'photo and controls on different halves');
+        expect(controlsRight ? col.left : col.right, controlsRight ? greaterThan(cx) : lessThan(cx));
+        expect(controlsRight ? photo.right : photo.left, controlsRight ? lessThan(cx) : greaterThan(cx), reason: 'the photo does not span the hinge');
+        expect(k('pad-light'), findsOneWidget);
+      }
+    });
+
     testWidgets('book inner, landscape photo: bench controls stay below the photo and clear of the fold', (t) async {
       const size = Size(904, 832);
       await openFold(t, size, fold: vFold(size));
