@@ -1,8 +1,8 @@
 // The floating capsule of the home shell (docs/design/ui/components/selection.md, actions.md): the editor dock's own surface (a ceramic
 // capsule, radius 30, 60 dp high). The tab bar is the dock again: the items sit in a well and one raised block slides to the current tab
 // (370 ms + 60 ms per cell, brush curve, dry-brush trail). The selection bar has no well: its items are plain and the one main action
-// (发布) is a primary glaze pill. The shell ends the pages above it ([floatBarReserve]), so no content, however short the window, sits under the bar;
-// the pages end with [floatBarClearance] of air.
+// (发布) is a primary glaze pill. Pages scroll underneath it and end with [floatBarClearance] of space, so the last row and any bottom
+// action clear it.
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -38,11 +38,8 @@ double floatBarBase(BuildContext context) {
   return math.max(mq.padding.bottom, mq.systemGestureInsets.bottom);
 }
 
-/// The band the shell keeps for the bar: the scrolling pages end above it, so nothing (a chip row, a section header) sits under the bar at rest.
-double floatBarReserve(BuildContext context) => floatBarBase(context) + kFloatBarGap + floatBarH(context);
-
-/// Air a page keeps at its own end, above the reserved band.
-double floatBarClearance(BuildContext context) => Sp.l;
+/// Space a scrolling page keeps at its end so nothing stays under the capsule: the inset, the gap, the capsule and a little air.
+double floatBarClearance(BuildContext context) => floatBarBase(context) + kFloatBarGap + floatBarH(context) + Sp.l;
 
 /// The capsule: centred above the bottom inset; the empty space beside it passes touches through to the page.
 class FloatBar extends StatelessWidget {
