@@ -210,7 +210,7 @@ extension LibraryActions on AppState {
   void _show(_TrashRecord t) {
     _trash.remove(t.photo.id);
     _photos[t.photo.id] = t.photo;
-    unawaited(_persistLibraryNow());
+    _persistLibraryDetached();
     if (t.folder != null && _bucket(t).existsSync()) _bucket(t).deleteSync();
     if (!isDemo && t.photo.status == PhotoStatus.pending) _enqueue(t.photo.id);
   }
@@ -371,7 +371,7 @@ extension LibraryActions on AppState {
           .toSet();
   void _purge(_TrashRecord t) {
     t.phase = 'purging';
-    unawaited(_persistLibraryNow());
+    _persistLibraryDetached();
     if (t.folder != null) {
       final dir = _bucket(t);
       for (var i = 0; i < t.files.length; i++) {
@@ -382,7 +382,7 @@ extension LibraryActions on AppState {
     }
     _forget(t.photo);
     _trash.remove(t.photo.id);
-    unawaited(_persistLibraryNow());
+    _persistLibraryDetached();
   }
 
   void permanentlyDelete(Photo ph) {

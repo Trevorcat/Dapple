@@ -14,12 +14,20 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late Directory docs;
   late AppState app;
+  // Every AppState a test makes: all are disposed and their queued library
+  // saves finish before the folder is deleted (a save landing in a deleted
+  // folder is an error after the test has completed on Linux).
+  final extra = <AppState>[];
   setUp(() {
     docs = Directory.systemTemp.createTempSync('dapple-library-');
     app = AppState()..useFoldersForTest(docs);
   });
   tearDown(() async {
-    app.dispose();
+    for (final a in [app, ...extra]) {
+      a.dispose();
+      await a.librarySavesSettled;
+    }
+    extra.clear();
     // an async library snapshot may still hold a handle on Windows: retry briefly
     for (var i = 0; i < 20; i++) {
       try {
@@ -58,7 +66,7 @@ void main() {
       expect(File(ph.pairedJpeg!).existsSync(), isFalse);
       expect(app.allPhotos, isEmpty);
       final restarted = AppState()..useFoldersForTest(docs);
-      addTearDown(restarted.dispose);
+      extra.add(restarted);
       await restarted.loadLibraryForTest();
       final item = restarted.recentlyDeleted.single;
       expect(item.favourite, isTrue);

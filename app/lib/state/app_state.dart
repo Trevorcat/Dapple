@@ -911,6 +911,16 @@ class AppState extends ChangeNotifier {
       ]),
     );
   }
+  /// Saves without anyone waiting for the result: a failure (for example the
+  /// folder vanished) is logged here instead of surfacing as an uncaught error.
+  void _persistLibraryDetached() {
+    unawaited(_persistLibraryNow().catchError((Object e) { debugPrint('save library failed: $e'); }));
+  }
+
+  /// Completes when every library save queued so far has finished. A test
+  /// awaits this after [dispose] and before deleting its folder.
+  Future<void> get librarySavesSettled => _libraryPersistence.idle;
+
   void _saveSoon() {
     if (isDemo) return;
     _saveTimer?.cancel();

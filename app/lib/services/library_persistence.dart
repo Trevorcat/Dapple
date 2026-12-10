@@ -8,6 +8,9 @@ class LibraryPersistence {
   final Future<void> Function(File file, String text) _write;
   Future<void> _tail = Future.value();
 
+  /// Completes once every save queued so far has finished (failed or not).
+  Future<void> get idle => _tail;
+
   static Future<void> _writeFile(File file, String text) async { await file.writeAsString(text, flush: true); }
 
   Future<void> save({required String library, required String excluded}) {
