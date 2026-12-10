@@ -9,6 +9,7 @@ import 'ftp_backend.dart';
 import '../net/local_network.dart';
 import '../net/network_platform.dart';
 import '../../services/ingest.dart';
+import '../net/socket_guard.dart';
 import '../net/trace.dart';
 import 'ftp_protocol.dart';
 
@@ -49,6 +50,7 @@ class ForegroundFtp implements FtpBackend {
       _server = server;
       _error = null;
       server.listen((socket) {
+        guardSocket(socket, 'foreground_ftp');
         if (_clients.length >= 8) {
           socket.destroy();
           return;
@@ -248,6 +250,7 @@ class _Session {
     final waiting = _waiting = Completer<Socket?>();
     listener.listen(
       (socket) {
+        guardSocket(socket, 'foreground_ftp_data');
         if (socket.remoteAddress.address != control.remoteAddress.address ||
             waiting.isCompleted) {
           socket.destroy();

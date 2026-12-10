@@ -1,6 +1,9 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:io' show Socket;
 import 'dart:typed_data';
+
+import '../net/socket_guard.dart';
 
 /// Generic PTP/IP framing: packets and a bounded reader that survives any
 /// socket fragmentation. Brand-neutral; vendors add their own operations on top.
@@ -65,6 +68,9 @@ class PtpByteReader {
     this.timeout = const Duration(seconds: 10),
     this.maxBytes = 8 * 1024 * 1024,
   }) {
+    // Every PTP/IP socket is read through here, so a write to a peer that
+    // already reset cannot surface as an uncaught error (see guardSocket).
+    if (stream is Socket) guardSocket(stream, 'ptpip');
     _sub = stream.listen(
       (b) {
         if (error != null || ended) return;

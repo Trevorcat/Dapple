@@ -7,6 +7,7 @@ import 'package:dartssh2/dartssh2.dart';
 
 import '../ble/sony_gatt.dart';
 import 'sony_liveview.dart';
+import '../../../net/socket_guard.dart';
 import '../../../net/trace.dart';
 
 /// Ephemeral credentials obtained over the already paired BLE connection.
@@ -288,6 +289,7 @@ class _SonySshRouteOwner {
   ]).timeout(timeout);
 
   Future<void> bridge(Socket socket, int port) async {
+    guardSocket(socket, 'sony_ssh');
     if (closed) {
       socket.destroy();
       return;

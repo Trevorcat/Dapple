@@ -4,6 +4,8 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:dapple/camera/net/socket_guard.dart';
+
 import 'faults.dart';
 
 /// Where the camera pushes: the phone's FTP receiver.
@@ -56,7 +58,7 @@ class SimFtpClient {
   }
 
   Future<void> connect() async {
-    final socket = await Socket.connect(target.host, target.port, timeout: const Duration(seconds: 10));
+    final socket = guardSocket(await Socket.connect(target.host, target.port, timeout: const Duration(seconds: 10)), 'sim_ftp');
     socket.setOption(SocketOption.tcpNoDelay, true);
     _control = socket;
     _lines = StreamIterator(socket.cast<List<int>>().transform(utf8.decoder).transform(const LineSplitter()));
@@ -92,7 +94,7 @@ class SimFtpClient {
     if (pasv.$1 != 227) throw StateError('PASV refused: ${pasv.$2}');
     final nums = RegExp(r'\d+').allMatches(pasv.$2.split('(').last).map((m) => int.parse(m.group(0)!)).toList();
     // The camera dials the address the receiver announced; behind NAT-less Wi-Fi that is the host itself.
-    final data = await Socket.connect(target.host, nums[4] * 256 + nums[5], timeout: const Duration(seconds: 10));
+    final data = guardSocket(await Socket.connect(target.host, nums[4] * 256 + nums[5], timeout: const Duration(seconds: 10)), 'sim_ftp_data');
     final stor = await _send('STOR ${file.name}');
     if (stor.$1 != 150 && stor.$1 != 125) {
       data.destroy();

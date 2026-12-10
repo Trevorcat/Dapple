@@ -134,6 +134,7 @@ class _CameraConnection {
     final ready = incoming = Completer<Socket?>();
     listener.listen(
       (s) {
+        guardSocket(s, 'camera_ftp_data');
         if (closed || s.remoteAddress.address != control.remoteAddress.address || ready.isCompleted) {
           s.destroy();
           return;

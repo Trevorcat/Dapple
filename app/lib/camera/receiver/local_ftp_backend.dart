@@ -6,6 +6,7 @@ import 'dart:math';
 import 'package:path/path.dart' as p;import './ftp_backend.dart';
 import '../net/local_network.dart';
 import '../../services/ingest.dart';
+import '../net/socket_guard.dart';
 import '../net/trace.dart';
 import 'ftp_protocol.dart';
 
@@ -85,6 +86,7 @@ class LocalFtpBackend implements FtpBackend {
     _pass = pass;
     _server = await ServerSocket.bind(InternetAddress.anyIPv4, port);
     _server!.listen((socket) {
+      guardSocket(socket, 'local_ftp');
       if (_clients.length >= 4) {
         socket.destroy();
         return;
@@ -265,6 +267,7 @@ class _Client {
         }
         _passive = passive;
         passive.listen((s) {
+          guardSocket(s, 'local_ftp_data');
           if (_closed ||
               _accepted != accepted ||
               _data != null ||

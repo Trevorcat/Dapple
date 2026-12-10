@@ -13,6 +13,7 @@ import '../net/local_network.dart';
 import '../net/network_platform.dart';
 import 'ftp_issue.dart';
 import '../../services/ingest.dart';
+import '../net/socket_guard.dart';
 import '../net/trace.dart';
 import 'ftp_protocol.dart';
 
@@ -80,6 +81,7 @@ class CameraFtpServer implements FtpBackend {
       _error = null;
       _errorPath = null;
       listener.listen((socket) {
+        guardSocket(socket, 'camera_ftp');
         final client = _CameraConnection(this, socket, _root!);
         _clients.add(client);
         _emit(FtpEvent('clients', count: _clients.length));
