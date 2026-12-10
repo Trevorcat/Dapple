@@ -305,6 +305,10 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
 
   // ------------------------------------------------------------ adaptive panel layout (docs/design/editor-panel.md section 6)
 
+  /// The one max-width rule of the panel under the photo: the panel and the dock above the bottom edge are never wider than [kPanelMaxW]
+  /// and stand centred together (a tablet in portrait does not stretch the dock into a long strip under a narrower panel).
+  static Rect _capToPanelW(Rect r) => r.width > kPanelMaxW ? Rect.fromCenter(center: r.center, width: kPanelMaxW, height: r.height) : r;
+
   /// The current target geometry of photo region, panel and dock, and the one animated from.
   _PanelGeo? _to;
   _PanelGeo _from = _PanelGeo.empty;
@@ -348,7 +352,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
       return _PanelGeo(
         region: full,
         panel: Rect.fromLTWH(e.marginL, dockTop - 8, e.size.width - e.marginL - e.marginR, 0),
-        dock: Rect.fromLTWH(e.marginL, dockTop, e.size.width - e.marginL - e.marginR, dockH),
+        dock: _capToPanelW(Rect.fromLTWH(e.marginL, dockTop, e.size.width - e.marginL - e.marginR, dockH)),
         place: PanelPlace.bottom,
         open: false,
         group: null,
@@ -393,9 +397,11 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
       ctl.local.headerInnerW = inner;
       localHeaderExtra = LocalHeader.belowLinesFor(ctl.local, inner, e.textScale) * kHeaderH;
     }
+    // large text: crop has one button and 局部 often fewer than two, so neither reserves the header's button line
+    final buttonLine = w.group == EGroup.crop ? false : (w.group == EGroup.local ? LocalHeader.wrapsButtons(ctl) : true);
     PanelNeeds needsFor({required bool collapsed, required bool itemised, double? bodyNeed, bool shortBody = false}) => panelNeeds(
         screenW: size.width, paneW: sw - e.marginL, screenH: e.size.height, region: region, photoW: size.width - e.photoPad.horizontal, aspect: aspect,
-        textScale: e.textScale, collapsed: collapsed, itemised: itemised, headerExtra: localHeaderExtra, bodyNeed: bodyNeed, shortBody: shortBody);
+        textScale: e.textScale, collapsed: collapsed, itemised: itemised, headerExtra: localHeaderExtra, bodyNeed: bodyNeed, shortBody: shortBody, buttonLine: buttonLine);
     // heights follow the content of the layer (guidelines 15.1-7); a change between layers is animated by _retarget
     final bodyW = math.min(size.width - 2 * e.marginL, kPanelMaxW) - 2 * Sp.m;
     final localFlat = w.group == EGroup.local && !ctl.itemised;
@@ -421,7 +427,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
     final l = solve(needs(), force: _place);
     // a wide screen (the unfolded inner screen, a tablet) does not stretch the panel into a long strip
     var panel = l.panel;
-    if (l.place == PanelPlace.bottom && panel.width > kPanelMaxW) panel = Rect.fromCenter(center: panel.center, width: kPanelMaxW, height: panel.height);
+    if (l.place == PanelPlace.bottom) panel = _capToPanelW(panel);
     // 局部: the tool strip (brush, ranges, 点选, 点一下祛斑, the parts) has a line under the photo while a tool that uses it is showing:
     // the region ends above it, the strip never lies over the photo, and with no tool the photo gets the line back (animated)
     var photoRegion = l.photoRegion;
@@ -444,7 +450,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
     return _PanelGeo(
         region: photoRegion,
         panel: panel,
-        dock: l.dock,
+        dock: l.place == PanelPlace.bottom ? _capToPanelW(l.dock) : l.dock,
         place: l.place,
         open: true,
         group: w.group,

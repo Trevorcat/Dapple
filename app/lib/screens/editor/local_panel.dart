@@ -67,6 +67,17 @@ class LocalHeader extends StatelessWidget {
   /// narrow phone with several areas has no room beside them).
   static bool switchOwnLine(LocalController lc, double width, double textScale) => chipCount(lc) * kHit + PadSwitch.widthAt(textScale) > width;
 
+  /// Whether the header holds two buttons (复位 and 分项), the case where large text moves them to a line of their own; with fewer there
+  /// is no such line (the pad layer with an area selected is the only state that has two).
+  static bool wrapsButtons(EditorController ctl) {
+    final lc = ctl.local;
+    final emptyCard = lc.list.isEmpty && lc.body != LocalBody.aiParts && lc.body != LocalBody.portrait;
+    final inCard = !emptyCard && lc.body != LocalBody.pads && lc.body != LocalBody.portrait;
+    if (emptyCard || inCard || ctl.itemised) return false;
+    final shaping = lc.reshapeTool.sel != null && lc.body == LocalBody.portrait;
+    return !shaping && lc.sel != null;
+  }
+
   /// Lines of the header's content under the title line at [width] (the chips, and the switch where it has a line of its own).
   static int belowLinesFor(LocalController lc, double width, double textScale) {
     final chips = chipLines(lc, width);
@@ -182,6 +193,7 @@ class LocalHeader extends StatelessWidget {
           onBack: back,
           sub: sub,
           buttons: buttons,
+          buttonLine: buttons.length > 1,
           // the area chips: always on a line of their own (the same place in every layer and placement)
           below: below,
           belowLines: lines,

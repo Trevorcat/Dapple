@@ -88,9 +88,9 @@ double panelCollapsedH(double textScale, {bool side = false}) => kPanelHandleH +
 ///
 /// [bodyNeed]: a layer whose content is shorter than the pad (the portrait chips) says how tall its body is; the panel is as tall as that
 /// (never under the pad's least), so no empty band is left under the content.
-double bottomPanelHeight({required double region, required double photoW, required double aspect, required double screenH, double textScale = 1, bool itemised = false, double headerExtra = 0, double? bodyNeed, bool shortBody = false}) {
-  // large text: the header's button line; [headerExtra]: a header with a further line (局部's area chips)
-  final extra = math.max(0.0, textScale - 1) * 24 + (headerWraps(textScale) ? kHeaderH : 0) + headerExtra;
+double bottomPanelHeight({required double region, required double photoW, required double aspect, required double screenH, double textScale = 1, bool itemised = false, double headerExtra = 0, double? bodyNeed, bool shortBody = false, bool buttonLine = true}) {
+  // large text: the header's button line (none when the header has at most one button); [headerExtra]: a header with a further line (局部's area chips)
+  final extra = math.max(0.0, textScale - 1) * 24 + (headerWraps(textScale) && buttonLine ? kHeaderH : 0) + headerExtra;
   final hRef = math.min(photoW / aspect, region);
   final allowed = region - 8 - 0.9 * hRef; // the photo keeps 90 % of its height
   // [shortBody]: a body that is its own content (the action card) may be shorter than a pad: the panel is exactly as tall as it
@@ -131,16 +131,17 @@ PanelNeeds panelNeeds({
   double headerExtra = 0,
   double? bodyNeed,
   bool shortBody = false,
+  bool buttonLine = true,
 }) {
   // [headerExtra]: a header with a further full line (局部: the area chips are a 48 dp line of their own), in both placements
-  final extra = math.max(0.0, textScale - 1) * 24 + (headerWraps(textScale) ? kHeaderH : 0); // large text: the header's button line
+  final extra = math.max(0.0, textScale - 1) * 24 + (headerWraps(textScale) && buttonLine ? kHeaderH : 0); // large text: the header's button line
   if (collapsed) {
     return PanelNeeds(bottom: panelCollapsedH(textScale), side: panelCollapsedH(textScale, side: true), sideMin: panelCollapsedH(textScale, side: true), growBottom: 0, growSide: 0, growMin: 0, pad: false);
   }
   final sideFixed = kPanelHandleH + kSideHeaderH + kPanelTopGap + kPanelBottomPad + extra + headerExtra;
   final side = sideFixed + (itemised ? kRadarContentH : 176);
   return PanelNeeds(
-    bottom: bottomPanelHeight(region: region, photoW: photoW, aspect: aspect, screenH: screenH, textScale: textScale, itemised: itemised, headerExtra: headerExtra, bodyNeed: bodyNeed, shortBody: shortBody),
+    bottom: bottomPanelHeight(region: region, photoW: photoW, aspect: aspect, screenH: screenH, textScale: textScale, itemised: itemised, headerExtra: headerExtra, bodyNeed: bodyNeed, shortBody: shortBody, buttonLine: buttonLine),
     side: side,
     // 分项 in a short side pane (landscape phone): the radar shrinks rather than the pane giving way to a bottom panel that leaves a
     // stamp-sized photo (guidelines 15.8, editor-panel 8: the side radar is small)
@@ -487,6 +488,7 @@ class PanelHeader extends StatelessWidget {
     this.sub,
     this.subTappable = false,
     this.buttons = const [],
+    this.buttonLine = true,
     this.below,
     this.belowLines = 0,
   }) : assert(buttons.length <= 3, 'a header holds at most three buttons (U6)');
@@ -500,17 +502,21 @@ class PanelHeader extends StatelessWidget {
   final bool subTappable;
   final List<Widget> buttons;
 
+  /// Whether large text reserves a line of its own for the buttons. A header with at most one button (crop, an empty 局部) has none to
+  /// move and passes false: no blank band under its title.
+  final bool buttonLine;
+
   /// Full-width content under the header, [belowLines] lines of [kHeaderH] (局部's area chips).
   final Widget? below;
   final int belowLines;
 
   /// Height of the header: one line (two in a side pane: 22 dp readout, 48 dp when it holds buttons), the large-text button line, the
   /// extra lines.
-  static double heightOf({required double textScale, required bool side, bool subTappable = false, int lines = 0}) {
+  static double heightOf({required double textScale, required bool side, bool subTappable = false, int lines = 0, bool buttonLine = true}) {
     final extra = math.max(0.0, textScale - 1) * 24;
     final first = kHeaderH + extra;
     final second = side ? (subTappable ? kHeaderH : kSideHeaderH - kHeaderH) : 0.0;
-    return first + second + (headerWraps(textScale) ? kHeaderH : 0) + lines * kHeaderH;
+    return first + second + (headerWraps(textScale) && buttonLine ? kHeaderH : 0) + lines * kHeaderH;
   }
 
   @override
@@ -518,6 +524,7 @@ class PanelHeader extends StatelessWidget {
     final c = context.c;
     final titleStyle = T.body(c.text, w: FontWeight.w600);
     final wrap = headerWraps(textScale) && buttons.length > 1;
+    final line = headerWraps(textScale) && buttonLine;
     final extra = math.max(0.0, textScale - 1) * 24;
     final row = Row(mainAxisSize: MainAxisSize.min, children: [for (final b in buttons) ...[const SizedBox(width: Sp.xs), b]]);
     final back = onBack == null
@@ -538,7 +545,7 @@ class PanelHeader extends StatelessWidget {
       ?back,
       Text(title, key: const ValueKey('header-title'), style: titleStyle),
     ]);
-    final h = heightOf(textScale: textScale, side: side, subTappable: subTappable, lines: below == null ? 0 : belowLines);
+    final h = heightOf(textScale: textScale, side: side, subTappable: subTappable, lines: below == null ? 0 : belowLines, buttonLine: buttonLine);
     final first = Row(children: [
       titleW,
       const SizedBox(width: Sp.m),
@@ -553,7 +560,7 @@ class PanelHeader extends StatelessWidget {
           SizedBox(height: kHeaderH + extra, child: first),
           if (side) SizedBox(height: subTappable ? kHeaderH : kSideHeaderH - kHeaderH, child: Align(alignment: Alignment.centerLeft, child: sub ?? const SizedBox.shrink())),
           // large text: the buttons keep their words at full size on a line of their own (guidelines 12.6)
-          if (headerWraps(textScale))
+          if (line)
             SizedBox(height: kHeaderH, child: wrap ? Align(alignment: Alignment.centerRight, child: SingleChildScrollView(scrollDirection: Axis.horizontal, reverse: true, child: row)) : null),
           if (below != null && belowLines > 0) SizedBox(height: belowLines * kHeaderH, child: below),
         ]),
@@ -718,6 +725,7 @@ class _Header extends StatelessWidget {
       textScale: textScale,
       sub: sub,
       subTappable: stock != null,
+      buttonLine: cat != null,
       buttons: [
         reset,
         if (cat != null) HeaderButton(key: const ValueKey('items-button'), label: '分项', onTap: () => ctl.setItemised(true)),
