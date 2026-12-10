@@ -844,6 +844,13 @@ class SpecRuler extends StatelessWidget {
 
 // ------------------------------------------------------------------ crop
 
+/// How many of the six ratios stand in one row of a body [width] wide.
+int cropRatiosPerRow(double width, TextScaler scaler) => (width - Sp.s * 5) / 6 < 56 * scaler.scale(13) / 13 ? 3 : 6;
+
+/// The height the crop body needs to show all its chip rows and the ruler: the panel is this tall, and the chips scroll only when the
+/// window cannot give it (a short phone must not show half a row of 旋转 / 翻转).
+double cropBodyNeed(double width, TextScaler scaler) => (cropRatios.length / cropRatiosPerRow(width, scaler) + 1) * kHit + Sp.s + 64;
+
 class CropBody extends StatelessWidget {
   const CropBody({super.key, required this.ctl});
   final EditorController ctl;
@@ -858,7 +865,7 @@ class CropBody extends StatelessWidget {
             child: PanelChip(key: ValueKey('crop-${cropRatios[i]}'), label: cropRatioNames[i], selected: e.crop == cropRatios[i], compact: true, onTap: () => ctl.setCropRatio(cropRatios[i])));
         return LayoutBuilder(builder: (context, cons) {
           // a narrow pane puts the six ratios on two rows of three instead of clipping the words (audit F46)
-          final perRow = (cons.maxWidth - Sp.s * 5) / 6 < 56 * MediaQuery.textScalerOf(context).scale(13) / 13 ? 3 : 6;
+          final perRow = cropRatiosPerRow(cons.maxWidth, MediaQuery.textScalerOf(context));
           final rows = [
             for (var r = 0; r < cropRatios.length; r += perRow)
               Row(children: [

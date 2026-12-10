@@ -404,13 +404,15 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
     final actionsNeed = localFlat && portraitNeed == null ? actionsBodyNeed(ctl.local, bodyW, TextScaler.linear(e.textScale)) : null;
     // the shape card shows all three of its groups when the window has the room (its own scroll is for the rest)
     final cardNeed = localFlat && portraitNeed == null && actionsNeed == null ? shapeCardBodyNeed(ctl.local, bodyW, TextScaler.linear(e.textScale)) : null;
+    // the crop panel is as tall as its chip rows and ruler need (they scroll only when the window cannot give it)
+    final cropNeed = w.group == EGroup.crop ? cropBodyNeed(bodyW, TextScaler.linear(e.textScale)) : null;
     PanelNeeds needs() => needsFor(
         collapsed: w.collapsed,
         itemised: ctl.itemised && (PadCatX.ofGroup(w.group) != null || w.group == EGroup.local),
         // the portrait chips are shorter than a pad: the panel is as tall as they are, no empty band under them
-        bodyNeed: portraitNeed ?? actionsNeed ?? cardNeed,
+        bodyNeed: portraitNeed ?? actionsNeed ?? cardNeed ?? cropNeed,
         // the shape card too is its own content: on a tall photo the panel must not stop at the pad's least and cut the last group off
-        shortBody: actionsNeed != null || cardNeed != null);
+        shortBody: actionsNeed != null || cardNeed != null || cropNeed != null);
     final key = '${w.group.name}|${size.width.round()}x${size.height.round()}|${aspect.toStringAsFixed(3)}|$trailing|$id';
     if (key != _placeKey && !ctl.dragging.value) {
       _placeKey = key;

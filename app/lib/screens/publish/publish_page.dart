@@ -483,7 +483,7 @@ class _PublishPageState extends State<PublishPage> {
   /// A single choice (selection.md): the options sit flat in one well and the chosen one is the raised white-ceramic block with a bold label.
   Widget _presetGrid() {
     final c = context.c;
-    final big = MediaQuery.textScalerOf(context).scale(15) / 15 > 1.3; // two columns once the text is large
+    final big = MediaQuery.textScalerOf(context).scale(15) / 15 >= 1.25; // two columns once the text is large (1.3x already cut "Instagram" in three)
     final cols = big ? 2 : 3;
     final th = (60 * math.max(1.0, MediaQuery.textScalerOf(context).scale(15) / 15 * 0.92)).toDouble();
     Widget cell(Preset p) {
@@ -638,7 +638,7 @@ class _PublishPageState extends State<PublishPage> {
           Expanded(
               child: Column(mainAxisAlignment: MainAxisAlignment.center, crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text(label, style: T.body17(c.text)),
-            if (sub != null) Text(sub, key: ValueKey('$key-sub'), maxLines: 1, overflow: TextOverflow.ellipsis, style: T.small(c.text2)),
+            if (sub != null) Text(sub, key: ValueKey('$key-sub'), maxLines: 2, overflow: TextOverflow.ellipsis, style: T.small(c.text2)),
           ])),
           Text(value, key: ValueKey('$key-value'), style: T.body17(c.text2, w: FontWeight.w400)),
           const SizedBox(width: 4),
