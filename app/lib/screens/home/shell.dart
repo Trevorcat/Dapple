@@ -59,7 +59,11 @@ class DappleShell extends StatelessWidget {
             Positioned.fill(
               child: Row(children: [
                 if (wide && !selecting) _Rail(app: app),
-                Expanded(child: pages),
+                // the pages end above the bar (and its margin and the bottom inset): nothing sits under it at rest, on any window
+                Expanded(
+                    child: capsule
+                        ? Padding(padding: EdgeInsets.only(bottom: floatBarReserve(context)), child: MediaQuery.removePadding(context: context, removeBottom: true, child: pages))
+                        : pages),
               ]),
             ),
             Positioned(left: 0, right: 0, bottom: 0, child: bar),
