@@ -90,3 +90,27 @@ Native logs are retained locally under
 `tools/_dl/unified-gpu-audit/dsh-handoff/refactor-30min/B/` as
 `root-final-real35.log`, `root-old-real35-control.log`, `root-close-final.log`,
 and `root-close-focus4.log`. Logs and source photographs are not uploaded.
+
+
+## 2026-12-11: where the 35-frame focus stack spends its time; tile edge check
+
+Same bench binary, library (`bab2a05`) and 35 ILCE-7RM5 ARW files as 2026-11-30, `DAPPLE_PREFETCH_TIMING=1`, one run per edge, 20 s
+apart, USB-powered, battery 44 %, thermal status 0 at the end. Output checksum `8594186369833060602` in every run (tile edge does not
+change pixels).
+
+Phase split of the 2026-11-30 run (36.9 s wall, 113.7 s CPU): GPU `accumulate` 20.2 s over 34 frames (0.59 s per frame, about 14 900
+GPU passes in 426 submits per frame), `registration` 1.8 s, align stage 8.7 s wall with 35 s CPU, the one-ahead decode prefetch did
+24.6 s of work in the background.
+
+| `DAPPLE_FOCUS_TILE_EDGE` | merge wall | load / align / merge stage s | prefetched / sync (budget) | main thread blocked on decode |
+| --- | ---: | --- | --- | ---: |
+| 256 (default), 1st | 42.5 s | 36.1 / 9.1 / 20.0 | 31 / 3 | 6.9 s |
+| 1024 | 52.0 s | 39.7 / 10.0 / 9.1 | 14 / 20 | 25.5 s |
+| 512 | 41.3 s | 39.2 / 8.6 / 12.1 | 34 / 0 | 13.5 s |
+| 256, last | 42.9 s | 39.3 / 9.1 / 22.4 | 34 / 0 | 4.3 s |
+
+Reading: larger tiles cut the GPU merge stage (20-22 -> 12 -> 9 s) because the per-pass overhead dominates at 256, but the total
+does not follow: the CPU RAW decode (LibRaw, about 1 s per frame, ~33 s of loader work) is the critical path, and at 1024 the larger
+GPU working set (forecast 864 vs 719 MB) leaves no budget for the prefetch, so 20 frames decode synchronously. Wall today is 42-43 s
+vs 36.9 s on 2026-11-30 at the same code: device state differs (warm, battery), so compare only within a day. A repeat in a different
+order was cut short when the phone was disconnected. Next: decode two frames ahead / in parallel within the budget, then 512 tiles.
