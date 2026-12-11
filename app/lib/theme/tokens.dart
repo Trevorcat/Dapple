@@ -526,8 +526,9 @@ class MatMotion {
   /// Dock / segment indicator: 370 ms + 60 ms per cell crossed.
   static Duration indicator(int cells) => Duration(milliseconds: 370 + 60 * cells.abs());
 
-  /// Dry-brush trail behind an indicator: lasts 1.15 x the indicator's time, peak opacity about 0.55 (colour of the raised block).
-  static const trailFactor = 1.15, trailPeakOpacity = 0.55;
+  /// Dry-brush trail attached to the indicator's trailing edge: reaches back [trailLagMs] in time, dries over [trailDryMs] after the
+  /// move, at most [trailPeakOpacity] strong (colour of the raised block). Softened on owner feedback 2026-12-11.
+  static const trailLagMs = 110.0, trailDryMs = 120.0, trailPeakOpacity = 0.28;
 
   /// Glaze appearing (fade) and the one sheen that passes through it.
   static const glazeFade = Duration(milliseconds: 250), sheen = Duration(milliseconds: 770);

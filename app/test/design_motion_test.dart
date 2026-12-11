@@ -53,18 +53,54 @@ void main() {
       expect(at(545), closeTo(1, 0.002), reason: 'lands on the cell');
     });
 
-    testWidgets('one cell takes 430 ms (370 + 60) and the trail lives 1.15 x that', (t) async {
+    final trailFinder = find.byWidgetPredicate((w) => w is CustomPaint && w.painter is DryBrushTrail);
+    DryBrushTrail painter(WidgetTester t) => (t.widget<CustomPaint>(trailFinder).painter as DryBrushTrail);
+
+    testWidgets('one cell takes 430 ms (370 + 60); the trail is drawn while it moves and gone 120 ms after', (t) async {
       expect(MatMotion.indicator(1), const Duration(milliseconds: 430));
       expect(MatMotion.indicator(3), const Duration(milliseconds: 550));
+      expect(MatMotion.trailDryMs, 120);
       final idx = ValueNotifier(0);
       await t.pumpWidget(_host(seg(idx)));
+      expect(trailFinder, findsNothing, reason: 'nothing at rest');
       await t.tapAt(t.getCenter(find.text('b')));
       await ms(t, 1);
-      expect(find.byWidgetPredicate((w) => w is CustomPaint && w.painter is DryBrushTrail), findsOneWidget, reason: 'the trail is drawn while it moves');
-      await ms(t, 440);
-      expect(find.byWidgetPredicate((w) => w is CustomPaint && w.painter is DryBrushTrail), findsOneWidget, reason: 'the trail outlasts the indicator');
-      await ms(t, 80); // 521 ms > 430 * 1.15 = 494.5
-      expect(find.byWidgetPredicate((w) => w is CustomPaint && w.painter is DryBrushTrail), findsNothing);
+      expect(trailFinder, findsOneWidget, reason: 'the trail is drawn while it moves');
+      expect(painter(t).length, lessThan(0.5), reason: 'zero length at the start');
+      await run(t, 250);
+      expect(painter(t).length, greaterThan(2), reason: 'a trail mid-move');
+      await run(t, 200); // 451 ms: the move (430 ms) has ended, the trail is drying
+      expect(trailFinder, findsOneWidget, reason: 'the after-glow is still there');
+      await run(t, 150); // 600 ms > 430 + 120
+      expect(trailFinder, findsNothing);
+    });
+
+    testWidgets('the trail head is the block\'s trailing edge at every frame', (t) async {
+      final idx = ValueNotifier(0);
+      await t.pumpWidget(_host(seg(idx)));
+      await t.tapAt(t.getCenter(find.text('c')));
+      await ms(t, 1);
+      for (var i = 0; i < 9; i++) {
+        await ms(t, 50);
+        if (trailFinder.evaluate().isEmpty) break;
+        final p = painter(t);
+        final origin = t.getTopLeft(trailFinder).dx;
+        expect(origin + p.head, closeTo(t.getTopLeft(find.byType(CeramicRaised)).dx, 0.5), reason: 'frame $i');
+      }
+    });
+
+    testWidgets('moving back left: the head follows the block\'s right edge', (t) async {
+      final idx = ValueNotifier(2);
+      await t.pumpWidget(_host(seg(idx)));
+      await t.tapAt(t.getCenter(find.text('a')));
+      await ms(t, 1);
+      for (var i = 0; i < 9; i++) {
+        await ms(t, 50);
+        if (trailFinder.evaluate().isEmpty) break;
+        final p = painter(t);
+        final origin = t.getTopLeft(trailFinder).dx;
+        expect(origin + p.head, closeTo(t.getTopRight(find.byType(CeramicRaised)).dx, 0.5), reason: 'frame $i');
+      }
     });
 
     testWidgets('reduce motion: the indicator is there at once, no trail', (t) async {
@@ -74,16 +110,28 @@ void main() {
       await t.tapAt(t.getCenter(find.text('c')));
       await ms(t, 1);
       expect(t.getTopLeft(find.byType(CeramicRaised)).dx - x0, closeTo(196, 1));
-      expect(find.byWidgetPredicate((w) => w is CustomPaint && w.painter is DryBrushTrail), findsNothing);
+      expect(trailFinder, findsNothing);
     });
 
-    test('the trail is faint: peak opacity 0.55, nothing at the ends', () {
-      expect(DryBrushTrail.opacityAt(0), 0);
-      expect(DryBrushTrail.opacityAt(0.66), closeTo(0.55, 1e-9));
-      expect(DryBrushTrail.opacityAt(1), 0);
-      for (var i = 0; i <= 100; i++) {
-        expect(DryBrushTrail.opacityAt(i / 100), lessThanOrEqualTo(0.55 + 1e-9));
+    test('the trail is faint and tied to the motion: peak <= 0.28, nothing at start and rest, longest while fast', () {
+      expect(MatMotion.trailPeakOpacity, 0.28);
+      const dur = 430.0;
+      double maxOp = 0, maxLen = 0, lenAtMax = 0;
+      for (var e = 0.0; e <= dur + 120; e += 5) {
+        final f = TrailFrame.at(e, dur, 0, 1);
+        expect(f.opacity, lessThanOrEqualTo(0.28 + 1e-9));
+        if (f.length > maxLen) {
+          maxLen = f.length;
+          lenAtMax = e;
+        }
+        maxOp = f.opacity > maxOp ? f.opacity : maxOp;
       }
+      expect(maxOp, greaterThan(0.2), reason: 'reaches near the peak at top speed');
+      expect(lenAtMax, inInclusiveRange(150, 330), reason: 'longest while the block is fast');
+      expect(TrailFrame.at(0, dur, 0, 1).length, 0);
+      expect(TrailFrame.at(dur + 120, dur, 0, 1).opacity, 0);
+      expect(TrailFrame.at(dur + 120, dur, 0, 1).length, closeTo(0, 1e-9), reason: 'the tail has caught up with the head');
+      expect(TrailFrame.at(dur * 0.9, dur, 0, 1).opacity, lessThan(maxOp * 0.7), reason: 'fades as it slows');
     });
 
     testWidgets('BrushGlide: a knob glides 0.46 s along the curve, jumps while dragged', (t) async {

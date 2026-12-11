@@ -141,15 +141,14 @@ void protoMotion() {
       expect(MatMotion.brush.transform((x0 + x1) / 2), moreOrLessEquals((y0 + y1) / 2, epsilon: 1e-9));
     }
   });
-  test('indicator 370 + 60 ms per cell; trail 1.15 x, peak opacity .55 at 66 %', () {
+  test('indicator 370 + 60 ms per cell; trail reaches back 110 ms, dries in 120 ms, peak opacity .28', () {
     for (final d in [1, 2, 3, 4]) {
       expect(MatMotion.indicator(d).inMilliseconds, 370 + 60 * d);
     }
-    expect(MatMotion.trailFactor, 1.15);
-    expect(DryBrushTrail.opacityAt(0), 0);
-    expect(DryBrushTrail.opacityAt(0.24), moreOrLessEquals(0.25, epsilon: 1e-9));
-    expect(DryBrushTrail.opacityAt(0.66), moreOrLessEquals(0.55, epsilon: 1e-9));
-    expect(DryBrushTrail.opacityAt(0.9), moreOrLessEquals(0.3, epsilon: 1e-9));
-    expect(DryBrushTrail.opacityAt(1), 0);
+    expect(MatMotion.trailLagMs, 110);
+    expect(MatMotion.trailDryMs, 120);
+    expect(MatMotion.trailPeakOpacity, 0.28);
+    expect(TrailFrame.at(0, 430, 0, 1).length, 0);
+    expect(TrailFrame.at(430 + 120, 430, 0, 1).opacity, 0);
   });
 }
